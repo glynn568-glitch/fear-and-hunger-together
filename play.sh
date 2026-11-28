@@ -136,7 +136,9 @@ open_game() {
         sleep 0.25
     done
     # Its own profile, as on Windows: no sync, no extensions in the game window.
-    ARGS="--app=$URL --no-first-run --no-default-browser-check --disable-extensions --disable-sync --autoplay-policy=no-user-gesture-required"
+    # As on Windows (Together.exe): Skia Graphite off (under it the GPU process died now and then, 11/27),
+    # and no WebGL block for the page after a second GPU crash (the reloaded game would draw a black map).
+    ARGS="--app=$URL --no-first-run --no-default-browser-check --disable-extensions --disable-sync --autoplay-policy=no-user-gesture-required --disable-features=SkiaGraphite --disable-domain-blocking-for-3d-apis"
     # A Steam Deck plays it full screen.
     if grep -qs '^ID=steamos' "${OS_RELEASE:-/etc/os-release}"; then ARGS="$ARGS --start-fullscreen"; fi
     B=$(browser)

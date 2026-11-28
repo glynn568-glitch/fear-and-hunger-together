@@ -72,6 +72,12 @@ function runPlay() {
     const opt = { encoding: 'utf8', timeout: 30000, cwd: ROOT, windowsHide: true };
     let ran = spawnSync('sh', [file, ...args], opt);
     if (!ran.error) return ran;
+    // A gate started from PowerShell has no sh on its PATH (11/28), and WSL cannot see the Windows
+    // Steam install, so play.sh there asks for the game's folder: Git for Windows' own sh first.
+    for (const dir of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)) {
+        const gitSh = path.join(dir, 'Git', 'bin', 'sh.exe');
+        if (fs.existsSync(gitSh)) return spawnSync(gitSh, [file, ...args], opt);
+    }
     const repo = '/mnt/' + path.dirname(file).replace(/^([A-Za-z]):/, (_, d) => d.toLowerCase()).replace(/\\/g, '/');
     const name = path.basename(file);
     return spawnSync('wsl', ['-e', 'sh', repo + '/' + name, ...args], opt);

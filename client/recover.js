@@ -67,12 +67,34 @@
     }
     Coop.on('nameok', ask);
 
+    // The page reloaded itself after losing its picture (fixes.js): carry on without asking.
+    let gpuBack = null;
+    try {
+        gpuBack = JSON.parse(sessionStorage.getItem('fhcoop.gpuback') || 'null');
+        sessionStorage.removeItem('fhcoop.gpuback');
+    } catch (e) { /* no storage: the title offers the park as after any drop */ }
+    if (gpuBack && !(Date.now() - gpuBack.at < 120000)) gpuBack = null;
+
     Coop.on('parked', function (msg) {
         offer = msg.has ? { ageSec: msg.ageSec } : null;
+        if (gpuBack && !offer) {
+            if (gpuBack.inWorld) {
+                const said = 'The graphics reset and nothing was kept. The last bed save is the safe point.';
+                Coop.note(said);
+                if (Coop.toast) Coop.toast(said, 9000);
+            }
+            gpuBack = null;
+        }
     });
 
     setInterval(function () {
         const onTitle = SceneManager._scene instanceof Scene_Title;
+        // Only for someone who was in the world: one at the title or in the opening keeps the usual offer.
+        if (gpuBack && offer && onTitle && !SceneManager.isSceneChanging()) {
+            const was = gpuBack.inWorld;
+            gpuBack = null;
+            if (was) { gpuCarry = true; carryOn(); }
+        }
         if (!offer || !onTitle) { box.style.display = 'none'; return; }
         const mins = Math.max(1, Math.round(offer.ageSec / 60));
         const scale = Math.max(1, Math.min(2.4, (Graphics._realScale || 1) * 0.75));
@@ -95,6 +117,7 @@
     };
 
     let carryAsked = false;
+    let gpuCarry = false;
     function carryOn() {
         if (!offer) return;
         if (!(SceneManager._scene instanceof Scene_Title) || SceneManager.isSceneChanging()) return;
@@ -149,7 +172,9 @@
         }
         SceneManager.goto(Scene_Map);
         $gameSystem.onAfterLoad();
-        lastSent = Date.now();
+        // The room let go of the park it handed over: park again at the first safe moment, as on any
+        // way in, or a second drop soon after (a fight within 30 s) would find nothing kept (11/27).
+        lastSent = 0;
         let note = '';
         if (msg.droppedAs === 'dead') {
             // They were dead when they vanished, and still are.
@@ -164,6 +189,8 @@
         } else {
             note = 'Carrying on from where you dropped out.';
         }
+        if (gpuCarry) note = 'The graphics reset. ' + note;
+        gpuCarry = false;
         // Said once the world has answered, so it is not talked over.
         Coop.world._resumeNote = note;
     });

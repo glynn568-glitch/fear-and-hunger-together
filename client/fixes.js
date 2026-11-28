@@ -32,18 +32,53 @@
         for (const [el, z] of ours) el.style.zIndex = z;
     };
 
-    // A lost WebGL context (driver hiccup, GPU reset, long sleep) otherwise
-    // leaves a dead canvas. Reloading the page is the only real recovery, and
-    // the co-op save on the host makes that cheap, so say so instead of
-    // hanging silently.
+    // A lost WebGL context (the browser's GPU process died, a driver reset, a long sleep) cannot be
+    // drawn on again: Chrome hands back a new context, but the tilemap and the lighting keep objects
+    // of the dead one and the picture stays black (11/27: Chrome's GPU process killed under the game,
+    // with and without the scene rebuilt). So the page parks the player's place on the host, reloads,
+    // and recover.js carries on from it without asking (test/gpulost.js). In a fight nothing is parked:
+    // the drop rules of any dropped line apply. A third loss within ten minutes stops and says so,
+    // rather than reloading for ever.
     window.addEventListener('load', function () {
         const canvas = Graphics._canvas;
         if (!canvas) return;
+        // The losses of the last ten minutes, kept across this page's own reloads.
+        const losses = function () {
+            try { return JSON.parse(sessionStorage.getItem('fhcoop.gpulost') || '[]').filter((t) => Date.now() - t < 600000); } catch (err) { return []; }
+        };
+        // A browser not started by our launchers blocks WebGL for the page after a second GPU crash, and the
+        // game comes back on its canvas renderer: the people on a black map (11/27). The park waits on the host.
+        if (!Graphics.isWebGL()) {
+            if (losses().length) {
+                Graphics.printError('The browser switched its graphics off', 'Close the browser and open the game again to carry on from where you were.');
+                SceneManager.stop();
+            }
+            return;
+        }
+        let gone = false;
         canvas.addEventListener('webglcontextlost', function (e) {
             e.preventDefault();
-            Graphics.printError('The graphics driver reset', 'Reload this page to carry on from your last save.');
+            if (gone) return;
+            gone = true;
+            const times = losses();
             AudioManager.stopAll();
+            const inWorld = !!(window.Coop && Coop.world && Coop.world.live);
+            const n = window.Coop && Coop.parkNow ? (Coop.parkNow() || Coop.parkNow('leaving')) : 0;
             SceneManager.stop();
+            if (times.length >= 2) {
+                Graphics.printError('The graphics driver keeps resetting', 'Reload this page to carry on from where you were.');
+                return;
+            }
+            try {
+                sessionStorage.setItem('fhcoop.gpulost', JSON.stringify(times.concat(Date.now())));
+                sessionStorage.setItem('fhcoop.gpuback', JSON.stringify({ at: Date.now(), inWorld: inWorld }));
+            } catch (err) { /* reloads all the same; the title then offers the park */ }
+            if (window.Coop && Coop.note) Coop.note('graphics context lost: ' + (n ? 'place parked, ' : '') + 'reloading');
+            const begin = Date.now();
+            (function reload() {
+                if (!n || (Coop._parkAck || 0) >= n || Date.now() - begin > 3000) location.reload();
+                else setTimeout(reload, 100);
+            })();
         });
     });
 

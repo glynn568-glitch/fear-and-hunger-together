@@ -63,10 +63,13 @@ async function launch() {
             '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
             // Chrome's own warnings and errors, read below.
             '--enable-logging=stderr', '--log-level=1',
-            // Chrome 158 (installed here 11/23) draws its pages through Skia Graphite on Dawn/D3D. From then on
-            // its GPU process died now and then mid-gate (exit 34, the driver lost the device), 7 times in two
-            // gates, never before. This is the drawing every earlier gate had; the game's WebGL is unchanged.
-            '--disable-features=SkiaGraphite'],
+            // Chrome 158 (installed here 11/23) draws its pages through Skia Graphite on Dawn/D3D, and under it
+            // its GPU process dies now and then (exit 34; 11/27 test/gpustress.js: 7 in 717 cycles, 0 in 737
+            // without). The launchers turn it off for players too, so the tests draw as players do.
+            '--disable-features=SkiaGraphite',
+            // After a second GPU crash Chrome blocks WebGL for the site; the game then reloads into its
+            // canvas renderer, which draws the people on a black map (11/27). The launchers say this too.
+            '--disable-domain-blocking-for-3d-apis'],
         userDataDir: profile,
     });
     // What Chrome says about its GPU process goes into every page's log. On 11/24 that process died

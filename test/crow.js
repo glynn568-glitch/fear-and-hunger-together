@@ -56,7 +56,9 @@ const { twoPlayers, checker, sleep, waitFor } = require('./common');
         check('both screens have him in the same place', gap <= 2, JSON.stringify(here));
         await b.evaluate(() => { $gameSwitches.setValue(771, true); });
         await waitFor(a, () => $gameSwitches.value(771), 5000, 'A hears he is dead');
-        const dead = await a.evaluate(() => { const p = $gameMap.event(197).page(); return !!p && p.moveType === 0; });
+        // The switch lands between frames; the map picks the event's page on its next update (11/28: read
+        // at once, this failed under load, 0.1.23's client too).
+        const dead = await waitFor(a, () => { const p = $gameMap.event(197).page(); return !!p && p.moveType === 0; }, 5000, 'his body page').then(() => true, () => false);
         check('killed by one, he is a body for both', dead);
     } catch (e) { console.error(e); check('test ran to the end', false, e && e.message); }
     const code = check.finish(s ? [s.a, s.b] : []);

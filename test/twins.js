@@ -1161,6 +1161,39 @@ const TWINS = {
         suite: 'pitc', file: 'tools/bot-page.js', rests: ['test/pit.js'],
         find: "const o = pick('open') || (d.forced ? pick('item') || pick('force') : pick('force') || pick('item'));", put: "const o = pick('open') || pick('item') || pick('force');",
     },
+    // 11/27: Chrome/Edge 158's GPU process dies now and then; the page reloads and carries on by itself
+    'gpu-reload': {
+        why: '11/27: a lost WebGL context stopped the game ("Reload this page"); drawing on in place stays black',
+        suite: 'gpulost', file: 'client/fixes.js',
+        find: '                if (!n || (Coop._parkAck || 0) >= n || Date.now() - begin > 3000) location.reload();\n',
+        put: '                if (false) location.reload();\n',
+    },
+    'gpu-park-first': {
+        why: '11/27: the reload came back at the last 30 s park, not where the player stood',
+        suite: 'gpulost', file: 'client/fixes.js',
+        find: "            const n = window.Coop && Coop.parkNow ? (Coop.parkNow() || Coop.parkNow('leaving')) : 0;",
+        put: '            const n = 0;',
+    },
+    'gpu-third-stops': {
+        why: '11/27: a GPU dying again and again would reload the game for ever',
+        suite: 'gpulost', file: 'client/fixes.js',
+        find: '            if (times.length >= 2) {\n', put: '            if (false) {\n',
+    },
+    'gpu-no-webgl-said': {
+        why: '11/27: a browser that blocked WebGL after the crash brought the game back as people on a black map',
+        suite: 'gpulost', file: 'client/fixes.js',
+        find: '            if (losses().length) {\n', put: '            if (false) {\n',
+    },
+    'gpu-carry-on': {
+        why: '11/27: after the reload the player sat at the title until they found R',
+        suite: 'gpulost', file: 'client/recover.js',
+        find: '        if (gpuBack && offer && onTitle && !SceneManager.isSceneChanging()) {\n', put: '        if (false) {\n',
+    },
+    'carry-parks-again': {
+        why: '11/27: carrying on used the park up and the next came 30 s later; a fight lost in between kept nothing',
+        suite: 'gpulost', file: 'client/recover.js',
+        find: '        lastSent = 0;\n', put: '        lastSent = Date.now();\n',
+    },
 };
 
 // The twin's source for `file` (repo-relative, forward slashes), or null when the twin is not for it.

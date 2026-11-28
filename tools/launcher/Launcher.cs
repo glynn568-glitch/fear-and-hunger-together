@@ -254,7 +254,14 @@ static class Launcher
             catch (Exception e) { Note("could not set up the window profile: " + e.Message); }
         }
         Process.Start(browser, "--app=" + url + " --user-data-dir=\"" + Profile + "\" --window-size=1280,1000"
-            + " --no-first-run --no-default-browser-check --disable-features=Translate --autoplay-policy=no-user-gesture-required"
+            + " --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required"
+            // Edge and Chrome 158 draw through Skia Graphite, and under it their GPU process dies now and then
+            // (11/27: 7 deaths in 717 test runs with it, 0 in 737 without); the game then loses its picture.
+            // One switch for both, so neither depends on how a browser treats a repeated one.
+            + " --disable-features=Translate,SkiaGraphite"
+            // After a second GPU crash the browser would block WebGL for the game's page, and the reloaded game
+            // (client/fixes.js) would draw on its canvas renderer: the people on a black map.
+            + " --disable-domain-blocking-for-3d-apis"
             // No extensions: some are copied into every new profile and open windows of their own,
             // which would also keep this launcher waiting after the game window closed.
             + " --disable-extensions"
