@@ -552,7 +552,7 @@ async function press(page, code, ms) {
         await a.evaluate(() => { if (BattleManager._phase !== 'battleEnd') BattleManager.abort(); });
         // A won fight ends on its own text; Ann reads through it.
         for (let i = 0; i < 30 && !(await a.evaluate(() => SceneManager._scene instanceof Scene_Map)); i++) await press(a, 'KeyZ');
-        await waitFor(a, () => SceneManager._scene instanceof Scene_Map, 15000, 'Ann back on the map');
+        await waitFor(a, () => T.onMap(), 15000, 'Ann back on the map');
         await waitFor(bot, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'the bot back on the map');
         // The note is queued as the scenes land, and the call that records it arrives a moment later. Reading once was empty 1 of 3.
         let told = [];
@@ -572,7 +572,7 @@ async function press(page, code, ms) {
         await sleep(1000);
         await a.evaluate(() => { BattleManager.abort(); });
         for (let i = 0; i < 30 && !(await a.evaluate(() => SceneManager._scene instanceof Scene_Map)); i++) await press(a, 'KeyZ');
-        await waitFor(a, () => SceneManager._scene instanceof Scene_Map, 15000, 'Ann back on the map');
+        await waitFor(a, () => T.onMap(), 15000, 'Ann back on the map');
         await waitFor(bot, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'the bot back on the map');
 
         //--- a fight the bot starts: Ann is the guest -------------------------

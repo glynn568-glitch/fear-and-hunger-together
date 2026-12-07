@@ -392,6 +392,45 @@ Join(x) ==
     /\ line' = line \cup {x}
     /\ UNCHANGED <<conn, at, ready, away, pick, has, run, founded, body, entered>>
 
+Claim(x, p, h) ==
+    /\ x \in People
+    /\ p \in Chars \cup {NoChar}
+    /\ h \in SaveOpts(x) \cup {NoChar}
+    /\ (p # NoChar /\ h = NoChar) \/ (p = NoChar /\ h # NoChar)
+    /\ conn[x]
+    /\ at[x] = "title"
+    /\ x \notin line
+    /\ ~away[x]
+    /\ ~ready[x]
+    /\ ~founded
+    /\ line = {}
+    /\ run # "none"
+    /\ x = Host => (run = "new" /\ p # NoChar)
+    /\ LET want == IF p # NoChar THEN p ELSE h
+       IN want \notin Claimed(x) /\ want \notin Busy
+    /\ pick' = [pick EXCEPT ![x] = p]
+    /\ has' = IF p = NoChar THEN [has EXCEPT ![x] = h] ELSE has
+    /\ ready' = [ready EXCEPT ![x] = (x # Host)]
+    /\ UNCHANGED <<conn, at, away, run, line, founded, body, entered>>
+
+ClaimJoin(x, p, h) ==
+    /\ x \in People
+    /\ p \in Chars \cup {NoChar}
+    /\ h \in SaveOpts(x) \cup {NoChar}
+    /\ (p # NoChar /\ h = NoChar) \/ (p = NoChar /\ h # NoChar)
+    /\ founded
+    /\ conn[x]
+    /\ at[x] = "title"
+    /\ x \notin line
+    /\ ~away[x]
+    /\ ~ready[x]
+    /\ LET want == IF p # NoChar THEN p ELSE h
+       IN want \notin Busy
+    /\ pick' = [pick EXCEPT ![x] = p]
+    /\ has' = IF p = NoChar THEN [has EXCEPT ![x] = h] ELSE has
+    /\ line' = line \cup {x}
+    /\ UNCHANGED <<conn, at, ready, away, run, founded, body, entered>>
+
 Next ==
     \/ \E x \in Actors : Connect(x)
     \/ \E x \in Actors : Drop(x)
@@ -414,6 +453,10 @@ Next ==
     \/ PartnerRefused
     \/ \E x \in People : BackToTitle(x)
     \/ \E x \in People : Join(x)
+    \/ \E x \in People, p \in Chars : Claim(x, p, NoChar)
+    \/ \E x \in Joiners : \E h \in SaveOpts(x) : Claim(x, NoChar, h)
+    \/ \E x \in People, p \in Chars : ClaimJoin(x, p, NoChar)
+    \/ \E x \in People : \E h \in SaveOpts(x) : ClaimJoin(x, NoChar, h)
 \* mutate:end
 
 \* The room and the pages act whenever they can: someone called and here gets their 'go'

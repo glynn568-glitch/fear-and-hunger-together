@@ -88,6 +88,7 @@ const seesOthers = (a, n) => waitFor(a, (n) => Coop.othersPartySize() === n, 100
         await waitFor(b, () => !$gameSwitches.value(2611) && !$gameSwitches.value(2612), 5000, 'B hears the Void\'s flags are off');
         const alone = await voidPage3(a);
         check('alone at the Void, its two-at-once page takes in both', alone.two && alone.seven, JSON.stringify(alone));
+        await waitFor(b, () => $gameSwitches.value(2611) && $gameSwitches.value(2612), 5000, 'B hears A took both at the Void');
         await reset();
         await waitFor(b, () => !$gameSwitches.value(2611) && !$gameSwitches.value(2612), 5000, 'B hears the Void\'s flags are off again');
         await b.evaluate(() => $gameSwitches.setValue(2611, true));

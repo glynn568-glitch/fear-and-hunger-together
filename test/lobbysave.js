@@ -7,17 +7,9 @@
 const { startServer, launch, openPlayer, waitFor, sleep } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
-const { titleReady, menu, hud, hudIs, key, choose, menuIs, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
+const { titleReady, hud, hudIs, key, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
 
 const PORT = 8542;
-// The menu, each line matched in turn (a string exactly, a RegExp as a pattern).
-const menuLike = (p, want, ms) => waitFor(p, (src) => {
-    const w = SceneManager._scene && SceneManager._scene._commandWindow;
-    if (!w) return false;
-    const lines = w._list.map((c) => c.name + (c.enabled ? '' : '~'));
-    const pats = src.map((x) => (x.re ? new RegExp(x.re) : x.s));
-    return lines.length === pats.length && lines.every((l, i) => (typeof pats[i] === 'string' ? l === pats[i] : pats[i].test(l)));
-}, ms || 15000, 'the menu to read ' + want.join(' / '), want.map((x) => (x instanceof RegExp ? { re: x.source } : { s: x }))).then(() => true, () => false);
 
 (async () => {
     const check = checker();
@@ -48,41 +40,44 @@ const menuLike = (p, want, ms) => waitFor(p, (src) => {
         const saved = await waitFor(b, () => { const info = DataManager.loadGlobalInfo() || []; return info.some((i) => i && i.coopRun === Coop.world.runId); }, 20000, 'Bo saved alongside').then(() => true, () => false);
         const runId = await a.evaluate(() => Coop.world.runId);
         check('a night played and saved by both', saved && !!runId, JSON.stringify({ saved, runId }));
-        await toTitle(b);
         await toTitle(a);
+        await waitFor(a, () => Coop.lobby.isOpen() && Coop.lobby.founded, 10000, 'Ann at title with run still under way');
+        const stHostInProg = await lobbyState(a);
+        check('host at title while friend is still in says who is in and how to load a save',
+            stHostInProg.saves.length === 0
+            && /Bo still in/.test(stHostInProg.runText) && !/New run/.test(stHostInProg.runText)
+            && /Bo is still in the run.*load a save.*return to the title/i.test(stHostInProg.why),
+            JSON.stringify(stHostInProg));
+        await toTitle(b);
+        await waitFor(a, () => Coop.lobby.on && !Coop.lobby.founded, 10000, 'run ended once Bo returned to title');
 
         //--- 1. carrying a save on -------------------------------------------------
-        check('the run ended: the host chooses again', await menuIs(a, ['Run: choose...', 'As: -~', 'Start~', 'Together']), JSON.stringify(await menu(a)));
-        // A save with no character in it yet, the newest, so the load screen opens on it (11/24 review: only a buzz).
+        check('the run ended: the host chooses again', await lobbyIs(a) && (await lobbyState(a)).saves.some((s) => s.slot === '1'), JSON.stringify(await lobbyState(a)));
+        // A save with no character in it yet, the newest, so it lists at the front (11/24 review: only a buzz).
         await a.evaluate(() => {
             const chars = [661, 662, 663, 664], was = chars.map((s) => $gameSwitches._data[s]);
             for (const s of chars) $gameSwitches._data[s] = false;
             $gameSystem.onBeforeSave();
             DataManager.saveGame(5);
             chars.forEach((s, i) => { $gameSwitches._data[s] = was[i]; });
+            Coop.lobby.render();
         });
-        await choose(a, 'Run: choose...');
-        await choose(a, 'Continue');
-        await waitFor(a, () => SceneManager._scene instanceof Scene_Load && SceneManager.isCurrentSceneStarted() && !SceneManager.isSceneChanging(), 20000, 'the load screen');
+        await clickLobby(a, '[data-save-slot="5"]');
         await sleep(300);
-        await key(a, 'Enter');
-        const noChar = await a.evaluate(() => ({ load: SceneManager._scene instanceof Scene_Load, slot: SceneManager._scene.savefileId && SceneManager._scene.savefileId(), toast: (document.getElementById('coop-toast') || {}).textContent || '' }));
-        check('a save with no character in it says so, and the list stays', noChar.load && noChar.slot === 5 && /no character in it/.test(noChar.toast), JSON.stringify(noChar));
-        await a.evaluate(() => { StorageManager.remove(5); SceneManager._scene._listWindow.select(0); });
-        await sleep(300);
-        await key(a, 'Enter');
-        await waitFor(a, titleReady, 20000, 'Ann back at the title').catch(() => {});
-        check('choosing a save loads nothing: back at the title, the lines say the save', await menuLike(a, [/^Run: Continue/, 'As: Enki (the save)~', 'Start (waiting on Bo)~', 'Together']) && !(await a.evaluate(() => Coop.world.live)), JSON.stringify(await menu(a)));
-        check('the friend is asked who they come in as', await menuIs(b, ['As: choose...', 'Together']), JSON.stringify(await menu(b)));
+        const noChar = await a.evaluate(() => ({ open: Coop.lobby.isOpen(), live: Coop.world.live, toast: (document.getElementById('coop-toast') || {}).textContent || '', why: (document.querySelector('#coop-lobby [data-field=why]') || {}).textContent || '' }));
+        check('a save with no character in it says so, and the lobby stays open', noChar.open && !noChar.live && /no character in it/.test(noChar.toast), JSON.stringify(noChar));
+        await a.evaluate(() => { StorageManager.remove(5); Coop.lobby.render(); });
+        await clickLobby(a, '[data-save-slot="1"]');
+        await waitFor(a, () => !!document.querySelector('#coop-lobby [data-save-slot="1"].on'), 10000, 'Ann save 1 selected');
+        check('choosing a save loads nothing: lobby shows the save selected', !(await a.evaluate(() => Coop.world.live)) && (await lobbyState(a)).startDisabled && /waiting on Bo/.test((await lobbyState(a)).startText), JSON.stringify(await lobbyState(a)));
+        await waitFor(b, () => /Continue/.test((document.querySelector('#coop-lobby [data-part=run]') || {}).textContent || ''), 10000, 'Bo sees Continue run');
+        check('the friend sees Continue and their own save on D\'arce', !!(await lobbyState(b)).cards.find((c) => c.char === 662 && c.acts.some((x) => x.act === 'own')) && (await lobbyState(b)).cards.find((c) => c.char === 663).taken, JSON.stringify(await lobbyState(b)));
         await sleep(400);
         check('the corner list says which run, on the host\'s row', /^Ann continuing.*, Enki \| Bo choosing/.test(await hud(b)), await hud(b));
-        await choose(b, 'As: choose...');
-        await waitFor(b, () => Coop.lobby.mode === 'pick', 5000, 'Bo\'s list').catch(() => {});
-        const list = await menu(b);
-        check('As: opens the list, the cursor on their own save of this run', /^D'arce, my save, Lv \d+$/.test(list.lines[list.at] || '') && list.lines[2] === 'Enki (Ann)~', JSON.stringify(list));
-        await key(b, 'Enter');
-        check('chosen', await menuIs(a, ['Run: ' + (await menu(a)).lines[0].slice(5), 'As: Enki (the save)~', 'Start', 'Together']) && await hudIs(a, /Bo D'arce/) && await menuLike(b, [/^As: D'arce, my save, Lv \d+$/, 'Together']), await hud(a));
-        await choose(a, 'Start');
+        await clickCard(b, 'own', 662);
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled');
+        check('chosen', !(await lobbyState(a)).startDisabled && await hudIs(a, /Bo D'arce/), await hud(a));
+        await clickLobby(a, '[data-do=start]');
         const live = () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring() && SceneManager._scene.isActive();
         const loadedA = await waitFor(a, live, 40000, 'Ann in').then(() => true, () => false);
         const loadedB = await waitFor(b, live, 40000, 'Bo in').then(() => true, () => false);
@@ -96,22 +91,20 @@ const menuLike = (p, want, ms) => waitFor(p, (src) => {
         // 11/21: the joiner's PC kept nothing past "joined". Its page's notes (the lobby as it saw it) go in its own log.
         let joinerLog = '';
         try { joinerLog = require('fs').readFileSync(require('path').join(require('path').dirname(joiner.saves), 'server-' + (PORT + 100) + '.log'), 'utf8'); } catch (e) { /* none */ }
-        check('the joiner\'s own PC keeps its lobby in its log', /note Bo: lobby: on/.test(joinerLog) && /note Bo: lobby menu: /.test(joinerLog),
+        check('the joiner\'s own PC keeps its lobby in its log', /note Bo: lobby: on/.test(joinerLog) && /note Bo: lobby modal: /.test(joinerLog),
             joinerLog.split('\n').filter((l) => / note /.test(l)).slice(0, 8).join(' || '));
 
         //--- 2. the host's page reloads with a start under way -------------------------
         await toTitle(b);
         await toTitle(a);
-        await menuIs(a, ['Run: choose...', 'As: -~', 'Start~', 'Together']);
-        await choose(a, 'Run: choose...');
-        await choose(a, 'New run');
-        await choose(a, 'Cahara');
-        await menuIs(b, ['As: choose...', 'Together']);
-        await choose(b, 'As: choose...');
-        check('a new run: the friend\'s save is of another run, and the line says so', await menuLike(b, ['Cahara (Ann)~', "D'arce", 'Enki', 'Ragnvaldr', /^D'arce, other run, Lv \d+$/, 'Back']), JSON.stringify(await menu(b)));
-        await choose(b, 'Ragnvaldr');
-        await menuIs(a, ['Run: New', 'As: Cahara', 'Start', 'Together']);
-        await choose(a, 'Start');
+        await lobbyIs(a);
+        await clickCard(a, 'hostpick', 661);
+        await lobbyIs(b);
+        await waitFor(b, () => !!document.querySelector('#coop-lobby [data-card-act=other][data-char="662"]'), 10000, 'Bo sees Bring save for other run');
+        check('a new run: the friend\'s save is of another run, offered as Bring save', !!(await lobbyState(b)).cards.find((c) => c.char === 662 && c.acts.some((x) => x.act === 'other' && /Bring save/.test(x.text))), JSON.stringify(await lobbyState(b)));
+        await clickCard(b, 'pick', 664);
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start ready');
+        await clickLobby(a, '[data-do=start]');
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map, 20000, 'Bo\'s game to start').catch(() => {});
         await a.reload({ waitUntil: 'domcontentloaded' });
         const back = await waitFor(b, titleReady, 30000, 'Bo back at the title').then(() => true, () => false);
@@ -119,15 +112,13 @@ const menuLike = (p, want, ms) => waitFor(p, (src) => {
         await waitFor(a, titleReady, 90000, 'Ann at the title again');
         await a.evaluate(install);
         await a.evaluate(watch);
-        check('and the lobby starts over: the host chooses', await menuIs(a, ['Run: choose...', 'As: -~', 'Start~', 'Together']) && await menuIs(b, ['As: (Ann is choosing the run)~', 'Together']), JSON.stringify([await menu(a), await menu(b)]));
+        check('and the lobby starts over: the host chooses', await lobbyIs(a) && await lobbyIs(b) && /Waiting for Ann/.test((await lobbyState(b)).runText), JSON.stringify([await lobbyState(a), await lobbyState(b)]));
         await errors('a start called off');
 
         //--- 3. away --------------------------------------------------------------------
-        await choose(a, 'Run: choose...');
-        await choose(a, 'New run');
-        await choose(a, 'Cahara');
-        await menuIs(b, ['As: choose...', 'Together']);
-        check('someone here who has not chosen holds Start up', await menuIs(a, ['Run: New', 'As: Cahara', 'Start (waiting on Bo)~', 'Together']), JSON.stringify(await menu(a)));
+        await clickCard(a, 'hostpick', 661);
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && s.disabled && /waiting on Bo/.test(s.textContent); }, 10000, 'Start waiting on Bo');
+        check('someone here who has not chosen holds Start up', (await lobbyState(a)).startDisabled && /waiting on Bo/.test((await lobbyState(a)).startText), JSON.stringify(await lobbyState(a)));
         // What Bo's page said and what it took for a key, for the day this check fails (it did once, 11/11).
         await b.evaluate(() => {
             window.__said = [];
@@ -137,14 +128,26 @@ const menuLike = (p, want, ms) => waitFor(p, (src) => {
             for (const type of ['keydown', 'mousedown', 'touchstart']) document.addEventListener(type, (e) => window.__said.push((Date.now() - t0) + ' ' + type + ' ' + (e.code || '')), true);
             Coop.lobby.awayAfter = 1500;
         });
-        const awayOk = await menuIs(a, ['Run: New', 'As: Cahara', 'Start', 'Together'], 10000) && await hudIs(a, /Bo away/);
+        const awayOk = await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled while away').then(() => true, () => false) && await hudIs(a, /Bo away/);
         check('idle at the title: away, and Start no longer waits for them', awayOk, (await hud(a)) + ' || Bo: ' + JSON.stringify(await b.evaluate(() => ({
             said: window.__said, latest: Input._latestButton, held: Object.keys(Input._currentState).filter((k) => Input._currentState[k]), pads: Array.from(navigator.getGamepads ? navigator.getGamepads() : []).filter(Boolean).length,
             row: Coop.lobby.rows[Coop.id], on: Coop.lobby.on, host: Coop.lobby.host, id: Coop.id,
         }))) + ' || Ann: ' + JSON.stringify(await a.evaluate(() => ({ rows: Coop.lobby.rows, others: Coop.others().map((p) => [p.id, p.name, p.st, p.up]) }))));
         await b.evaluate(() => { Coop.lobby.awayAfter = 300000; });
         await key(b, 'ArrowDown');
-        check('a key: here again, and waited for', await menuIs(a, ['Run: New', 'As: Cahara', 'Start (waiting on Bo)~', 'Together'], 10000) && await hudIs(a, /Bo choosing/), await hud(a));
+        check('a key: here again, and waited for', await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && s.disabled && /waiting on Bo/.test(s.textContent); }, 10000, 'Start waiting on Bo again').then(() => true, () => false) && await hudIs(a, /Bo choosing/), await hud(a));
+        await b.evaluate(() => { Coop.lobby.awayAfter = 500; });
+        await waitFor(b, () => !!(Coop.lobby.rows[Coop.id] || {}).away, 10000, 'Bo away again');
+        await b.evaluate(() => { Coop.lobby.awayAfter = 300000; });
+        await b.evaluate(() => {
+            const btn = document.querySelector('#coop-lobby.open [data-card-act="pick"][data-char="664"]');
+            btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            btn.click();
+        });
+        const clickAwayOk = await waitFor(b, () => { const r = Coop.lobby.rows[Coop.id] || {}; return !r.away && !!r.ready; }, 3000, 'click while away clears away and readies').then(() => true, () => false);
+        check('clicking a character card while away clears away and readies on the first click', clickAwayOk, JSON.stringify(await b.evaluate(() => Coop.lobby.rows[Coop.id])));
+        await clickLobby(b, '[data-do=unready]');
+        await waitFor(b, () => !(Coop.lobby.rows[Coop.id] || {}).ready, 10000, 'Bo unready before saved-other section');
         await errors('away');
 
         //--- 4. a save of another run, brought into this one --------------------------
@@ -167,17 +170,26 @@ const menuLike = (p, want, ms) => waitFor(p, (src) => {
             const info = DataManager.loadGlobalInfo() || [];
             info[5] = Object.assign({}, info[slot], { timestamp: Date.now() });
             DataManager.saveGlobalInfo(info);
+            Coop.lobby.render();
         }, saved4.slot);
-        await choose(b, 'As: choose...');
         await sleep(300);
-        const list4 = (await menu(b)).lines;
-        check('a save made dead is not offered', list4.some((l) => /^D'arce, other run/.test(l)) && !list4.some((l) => /^Ragnvaldr, /.test(l)), JSON.stringify(list4));
-        await choose(b, list4.find((l) => /^D'arce, other run/.test(l)));
-        check('a save of another run asks first, and says what it means', await menuLike(b, [/^Bring D'arce \(Lv \d+\) into this run$/, 'Back'])
-            && await b.evaluate(() => /progress stays behind/.test(document.body.innerText)), JSON.stringify(await menu(b)));
-        await choose(b, (await menu(b)).lines[0]);
-        check('brought: the line says so, and the host can start', await menuLike(b, [/^As: D'arce, other run, Lv \d+$/, 'Together']) && await menuIs(a, ['Run: New', 'As: Cahara', 'Start', 'Together']) && await hudIs(a, /Bo D'arce/), JSON.stringify(await menu(b)));
-        await choose(a, 'Start');
+        const st4 = await lobbyState(b);
+        check('a save made dead is not offered',
+            st4.cards.find((c) => c.char === 662).acts.some((x) => x.act === 'other')
+            && !st4.cards.find((c) => c.char === 664).acts.some((x) => x.act === 'other'),
+            JSON.stringify(st4));
+        await clickCard(b, 'other', 662);
+        await sleep(200);
+        const st4Confirm = await lobbyState(b);
+        check('a save of another run asks first, and says what it means',
+            st4Confirm.cards.find((c) => c.char === 662).acts.some((x) => x.act === 'other' && x.text === 'Confirm bring')
+            && /progress stays behind/.test(st4Confirm.why),
+            JSON.stringify(st4Confirm));
+        await clickCard(b, 'other', 662);
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled after confirm');
+        await waitFor(b, () => !!(Coop.lobby.rows[Coop.id] || {}).ready, 10000, 'Bo sees D\'arce ready');
+        check('brought: card shows D\'arce ready, and the host can start', (await lobbyState(b)).cards.find((c) => c.char === 662).mine && !(await lobbyState(a)).startDisabled && await hudIs(a, /Bo D'arce/), JSON.stringify(await lobbyState(b)));
+        await clickLobby(a, '[data-do=start]');
         const ann4 = (await playIn([a], 300000))[0];
         const bo4 = await waitFor(b, () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring(), 60000, 'Bo in').then(() => true, () => false);
         const runA = await a.evaluate(() => Coop.world.runId);

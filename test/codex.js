@@ -9,6 +9,7 @@ const path = require('path');
 const { checker } = require('./common');
 
 const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'fh-codex-'));
+process.env.FH_DATA = path.join(fake, 'data');
 process.env.CODEX_HOME = path.join(fake, 'user');
 fs.mkdirSync(process.env.CODEX_HOME);
 const userAuth = path.join(process.env.CODEX_HOME, 'auth.json');
@@ -16,7 +17,7 @@ fs.writeFileSync(userAuth, JSON.stringify({ auth_mode: 'chatgpt', tokens: { acce
 // The "program" is node itself, which runs the file named app-server in its
 // working folder (the partner's own Codex work folder).
 process.env.CODEX_BIN = process.execPath;
-const work = path.join(__dirname, '..', 'data', 'partners', 'codex', 'work');
+const work = path.join(fake, 'data', 'partners', 'codex', 'work');
 fs.mkdirSync(work, { recursive: true });
 const server = path.join(work, 'app-server');
 fs.writeFileSync(server, `
@@ -61,7 +62,7 @@ const { createBrain } = require('../tools/brain');
 
 (async () => {
     const check = checker();
-    const codexDir = path.join(__dirname, '..', 'data', 'partners', 'codex');
+    const codexDir = path.join(fake, 'data', 'partners', 'codex');
     // The login copies this process has lent out right now.
     const copies = () => fs.readdirSync(codexDir).filter((n) => n.startsWith('home-' + process.pid + '-')).map((n) => path.join(codexDir, n, 'auth.json')).filter((f) => fs.existsSync(f));
     let b, b2;
@@ -95,6 +96,6 @@ const { createBrain } = require('../tools/brain');
     if (b) b.close();
     if (b2) b2.close();
     for (const f of [server, path.join(work, '..', 'model.txt')]) try { fs.unlinkSync(f); } catch (e) { /* gone */ }
-    fs.rmSync(fake, { recursive: true, force: true });
+    try { fs.rmSync(fake, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { /* windows handle releasing */ }
     process.exit(check.finish([]));
 })();

@@ -1,143 +1,120 @@
-# Fear & Hunger: Together
+# Fear & Hunger Together
 
-Co-op for Fear & Hunger (the first game), played in the browser. Up to four players share one dungeon as separate characters: split up or stick together, fight side by side, and drag each other back from death at the ritual circles. Made for playing with friends. If you want one, an AI partner drops in with one key and plays by the same rules a person does.
+Co-op mod for *Fear & Hunger* (the first game), played in your browser. Up to four players share one dungeon as separate characters: split up or stick together, fight side by side, and bring fallen teammates back at ritual circles. An optional AI partner can fill any open slot.
 
-This is a fan mod, not made or endorsed by Miro Haverinen. None of the game's files are included: every player plays from their own copy, which they need to own. Nothing in the game's folder is changed. Fear & Hunger and everything in it belong to Miro Haverinen.
-
-Folders named below are inside the download's `app` folder (in the source code, the top folder).
+This is a free fan mod, not made or endorsed by Miro Haverinen. None of the game's files are included: every player needs their own copy of *Fear & Hunger*, and your game folder is never changed. *Fear & Hunger* and everything in it belong to Miro Haverinen.
 
 ## What you need
 
-- **Fear & Hunger** from Steam or itch, for every player (Windows, Steam Deck or Linux). The mod finds it through Steam or the itch app; if it can't, it asks you for the folder once. Everyone needs the same version of the game: the mod checks, and says so if not.
-- **This mod**, for every player, the same version.
-- **Chrome, Edge, Opera or Brave** to play in.
-- For an AI partner that talks and thinks, any one of: **Claude Code**, **Codex** (the ChatGPT/Codex app or CLI, ChatGPT login) or **Grok Build** signed in on this PC, an API key from **Anthropic, xAI (Grok), OpenAI, Google (Gemini) or OpenRouter** (paste it when F8 asks), **Hermes Agent** signed in (its proxy, for your SuperGrok or Nous Portal plan), or a local model in **Ollama** or **LM Studio**. The partner finds whichever you have, and **How it thinks** in the Together panel picks another. Without any, it still follows, fights and takes orders typed in plain words; it just doesn't talk back much.
+- **Fear & Hunger** from Steam or itch.io on every player's PC (Windows, Steam Deck, or Linux), matching versions. Steam and itch installs are found automatically, or you can point the mod to the folder once.
+- **This mod**, same version for every player.
+- **Chrome, Edge, Opera, or Brave** installed.
+- **Optional talking AI partner:** Claude Code, Codex, Grok Build, an API key (Anthropic, xAI Grok, OpenAI, Google Gemini, or OpenRouter), Hermes Agent, or a local model in Ollama / LM Studio. Without one, the partner still follows, heals itself, fights using built-in tactics, and takes typed commands.
 
-Everything else comes in the box, except one thing: the first time you host online, the mod downloads Cloudflare's tunnel program (cloudflared, about 55 MB) from Cloudflare's official releases and checks it against their published checksum.
+On first online host without a custom relay, the mod downloads `cloudflared` from Cloudflare and verifies its checksum. On Linux / Steam Deck, `play.sh` also fetches Node.js on first start if Node 18+ isn't installed.
 
 ## Starting
 
-1. Unzip anywhere (or install it with the itch app and press Launch). Updating: your saves are in the old version's `app\data` folder; copy it into the new `app` folder, or unzip the new version over the old one.
-2. Double-click **Fear & Hunger Together**. The game opens in its own window. Close the window to quit.
-3. Type a name (bottom left), then New Game or Continue. With friends at the title, the menu changes. The host picks the run under **Run:** (a new one, or a save) and who they play under **As:**. Everyone else picks who they come in as under **As:**: a new character, or one of their own saves, from any run. The host's **Start** takes everybody in together. A run already under way shows Join.
+### Windows
 
-**Together** on the title screen does the rest:
+1. Unzip the Windows download anywhere (or launch through the itch app).
+2. Double-click **Fear & Hunger Together.exe** (a single ~4.7 MB standalone app; your browser opens automatically, and closing the window quits).
+3. Enter your name (bottom left), then open **Together** or choose New Game / Continue:
+   - **Host online:** gives you a 6-character **room code** (such as `K7M-2P9`) and a shareable invite link, copied automatically.
+   - **Join a friend:** enter their room code or invite link (or click an invite link directly to launch and join).
+   - **Lobby & Host Run Options:** pick a new run or a saved run, choose a character card (or load a save directly), toggle **Instanced loot**, **Balance changes**, or **Hexen anywhere**, and start when everyone is ready.
 
-- **Host online**: you get a link (already copied). Send it to your friends.
-- **Join a friend**: paste their link. Or just click the link they sent: it opens the game and offers to join.
-- **AI partner**: call one in, or send it home. F8 does the same in the game.
-
-Up to four players. Each friend needs the game and this mod. Opening a link in a plain browser only shows how to join: the game always comes from your own copy.
-
-The first time, Windows may say "Windows protected your PC" because the program isn't signed. Click **More info**, then **Run anyway**.
-
-For tinkerers, `app\Play.cmd` still starts it from a console with the old menu.
+While the executable is unsigned, Windows SmartScreen may show **"Windows protected your PC"** on first run. Click **More info**, then **Run anyway**. See [docs/code-signing.md](docs/code-signing.md) for build details.
 
 ### Steam Deck and Linux
 
-1. Fear & Hunger installed through Steam (the Windows version; Steam installs it with Proton). On a Deck it may be on the SD card.
-2. Chrome (or Chromium, Edge, Brave). On a Deck: Desktop Mode, **Discover**, install **Google Chrome**.
-3. Unzip this mod anywhere, for example into Downloads.
-4. Start **play.sh**. On a Deck, to play it from Game Mode: in Steam, **Games > Add a Non-Steam Game**, Browse, pick `play.sh`. If Steam says the file type is not supported, add any other program instead, then open that entry's **Properties** and change **Target** to the full path of `play.sh`. It opens full screen; closing it quits. If the buttons do nothing in the game, pick the **Gamepad** layout in its controller settings.
+1. Install *Fear & Hunger* through Steam (Proton), on internal storage or an SD card.
+2. Install **Google Chrome**, **Chromium**, **Microsoft Edge**, or **Brave** (on Steam Deck: Desktop Mode -> **Discover**).
+3. Unzip the Linux download anywhere (for example `~/Downloads`).
+4. Run `play.sh`. To launch from Steam Game Mode, add `play.sh` as a Non-Steam Game (**Games > Add a Non-Steam Game**, or add any program and point **Target** to `play.sh`) and select the **Gamepad** controller template if inputs aren't active.
 
-The first start fetches its own copy of Node.js (about 30 MB, checked against nodejs.org's checksums). Online hosting fetches Cloudflare's tunnel program the same way.
+## Controls & co-op rules
 
-## Playing together
-
-| Key | Controller | |
+| Key | Controller | Action |
 |---|---|---|
-| **Y** | Start | Talk to everyone. An AI partner takes orders this way. On a Deck, Steam + X brings up the keyboard. |
-| **F8** | | Call an AI partner in, or send it home (host only). **Shift+F8** calls another. |
-| **Enter**, facing a partner | A | Join their party, hand them something, use an item on them (a bandage, food), cast a skill on them (a healing prayer), or join their fight. |
+| **Y** | Start | Open chat (`Steam + X` for on-screen keyboard on Steam Deck). Type orders for the AI partner here. |
+| **F8** | | Toggle an AI partner (host only). **Shift+F8** calls an additional partner. |
+| **Enter**, facing a partner | A | Join their party line, give or use an item on them, cast a healing skill on them, or enter their battle. |
 | **F** | R3 | Follow a partner who just went through a door. |
-| **Tab** (hold) | LT (hold) | Everyone's character: health, hunger, what they wear and carry. |
-| **F1** | View | How playing together works. |
-| **F9** | | Lag meter. |
-| **R** at the title | RT | Carry on after a crash or a dropped connection. |
-| **Ctrl+Shift+U** | View + Start (hold) | Unstuck, if the game's own scripts trap you. |
-| **Ctrl+Shift+B** | | Copy a bug report (also in the Together panel). |
+| **H** (or pause menu icon) | | Open the Hexen Table anywhere when **Hexen anywhere** is enabled (works with mouse, keyboard, and controller). |
+| **Tab** (hold) | LT (hold) | View every player's health, hunger, equipment, and inventory. |
+| **F1** | View | Quick controls and co-op rules help. |
+| **F9** | | Network / frame lag meter. |
+| **R** at title | RT | Rejoin your active session after a crash or dropped connection. |
+| **Ctrl+Shift+U** | View + Start (hold) | Unstuck helper if an in-game script or screen fade traps you. |
+| **Ctrl+Shift+B** | | Copy a scrubbed bug report (also in **Together**). |
 
-On a controller the game's own keys are on buttons too: **RT** lights the torch (T), **L3** is phase (C). The Together panel works with the D-pad, A and B. Hold **B** where it says hold Esc.
+On a controller, **RT** lights a torch (`T`), **L3** swaps party formation (`C`), and **D-pad / A / B** navigate **Together** and the lobby. Hold **B** anywhere the game asks to hold Esc.
 
-- **Fights.** Whoever touches the enemy starts the fight and keeps what it drops. Anyone nearby is pulled in. Each player commands their own character.
-- **Bags** are your own. An emptied chest is empty for everyone.
-- **Party.** Four characters between all of you. Join someone's party (Enter, facing them) and you walk in their line: through every door they take and into every fight they start, from anywhere on the map. You still run your own character and menu, and their characters show in your menu lineup, where you can look at their gear but not change it. Hold a direction to step out of line.
-- **Death.** You watch through a living partner's eyes. They can call you back at a ritual circle, which spends the circle. If everyone is dead, the run is over. Hold Esc to let your character go: what you carried passes to a partner, and you can start someone new.
-- **Saves.** Sleeping in a bed saves everyone. Another day, the host picks Continue and the save, and everyone else's save from that night is found for them. Any of you can host that other day: each player's PC keeps its own copy of their saves and of the run, so nobody waits on the first night's host.
+- **Fights:** Whoever touches an enemy hosts the battle; nearby players join automatically, watch the live stream, and enter commands for their own characters.
+- **Loot & bags:** Inventories stay personal. Containers are shared by default unless **Instanced loot** is enabled.
+- **Party line:** Up to four characters total across all players. Join a partner (`Enter` / `A`) to follow through doors and battles; hold any direction key to break out.
+- **Death & revival:** Fallen players spectate living teammates and can be revived at ritual circles (or with two Soul Stones when **Balance changes** is on). Hold Esc / B to release your character and pass their inventory to a partner.
+- **Sleeping & saving:** Resting in a bed saves everyone. Next session, any player in the run can host from their local copy of the save, and everyone else's matching slot is found automatically.
 
 ## The AI partner
 
-It joins as whichever character nobody has taken, and plays them: it walks with you, fights its own turns, talks in that character's voice, and lives under the same rules you do.
+The AI partner takes an open character, walks with you, fights its own turns under player rules, treats its own bleeding/infection/poison and hunger (asking for supplies when empty), joins nearby fights, revives fallen teammates at ritual circles, and follows through doors.
 
-- **Fights.** It sees the fight the way you do (the enemy's wounds in words, never numbers; its own side's health as the numbers on the battle screen) and picks its own attack, target, skill or item.
-- **Talking.** Press Y and talk to it normally. It understands "wait here", "follow me", "join my party", "be quiet", "you can talk again", "give me your torch", "eat something", "go home". If it is dead and you tell it to let go, it gives the character up and you get its bag.
-- **Wounds.** It binds its own bleeding, treats infection and poison, and heals when it is close to death, with what it carries. When it has nothing for it, it asks you.
-- **Fights you are in.** If you are fighting close by, it comes in. It is told plainly how a fight ended, so it won't claim a kill that got away.
-- **Hunger.** It gets hungry, eats from its own bag, and asks you when it has nothing. It doesn't scavenge: it eats what you hand it and what its own fights drop. Hand it food by facing it and pressing Enter.
-- **Death.** If you die, it walks to the nearest ritual circle that still works, through the doors and whatever is in the way, and calls you back. If it can't find one, it says so in the chat. If it dies, you can call it back the same way.
-- **Doors.** When you go through a door it walks after you. If it can't find the way within a minute, it catches up the quick way.
-- **Coming back.** At a bed it saves with you, and when you Continue another day it loads its own save from that night. If the partner itself crashes or loses its connection, starting it again within 20 minutes carries on from where it was. Otherwise it joins as someone new.
-- **Food.** It eats clean food first and only touches rotten meat and the like when it is starving.
+Press **Y** for plain-language orders like `"wait here"`, `"follow me"`, `"join my party"`, `"be quiet"`, `"you can talk again"`, `"give me your torch"`, `"eat something"`, or `"go home"`.
 
-### What runs it
+Configure **How it thinks** and **Plays as** inside **Together** (or press **F8** if nothing is set up yet). Choices and API keys stay local in `partner-mind.json` inside your user-data folder:
 
-Pick it in the game: **How it thinks** in the Together panel (F8 opens the same panel when nothing is found). Choose one, paste a key if it needs one, and the model list fills from the service itself, fastest first; the key and model are checked with one short question before anything is kept. **Plays as** in the same panel picks its character (D'arce, Cahara, Enki or Ragnvaldr); one somebody already plays gives way to a free one. The picks and the keys stay on this PC in `app\data\partner-mind.json`.
-
-| Choice | What it needs | Speed and cost |
+| Choice | Needs | Notes |
 |---|---|---|
-| Claude Code | Claude Code installed and signed in (https://claude.com/claude-code) | About 1-3 s a decision. Counts against your Claude plan. |
-| Codex | The ChatGPT/Codex app or the Codex CLI, signed in with ChatGPT | About 1-3 s a decision. Counts against your ChatGPT plan. Runs from a Codex folder of its own: your AGENTS.md, settings and plugins stay out of it. |
-| Grok Build | Grok Build installed and signed in (`grok login`) | About 5 s to answer, 10-25 s a fight turn; a partner that slow fights by the same rules a careful player uses (instantly) and keeps the model for talking. Counts against your Grok plan. |
-| Anthropic, xAI Grok, OpenAI, Google Gemini, OpenRouter | An API key from that service | About 1-2 s on the fast models. Paid by use; the small models cost far less. |
-| Hermes | Hermes Agent installed and signed in to Grok (SuperGrok) or Nous Portal (`hermes model`) | Under 1 s a decision on Grok's fast model. The mod starts Hermes's proxy itself, a plain relay with no agent tools. Counts against that plan. |
-| Ollama, LM Studio | The program running on this PC with a model loaded | Free. Speed depends on your graphics card; small models play worse. |
-| Other | Any service that speaks the OpenAI chat API: its address, key and model | Depends on the service. |
-| No model | Nothing | Free. Follows, fights by the rules a careful player uses, takes orders typed in plain words. |
+| Claude Code | `claude` CLI installed and signed in | ~1-3 s per decision. Uses your Claude plan. |
+| Codex | ChatGPT/Codex app or `codex` CLI signed in | ~1-3 s per decision. Runs isolated from your personal config. |
+| Grok Build | `grok` CLI signed in (`grok login`) | Fast chat replies; slower fight turns use built-in tactics so combat stays snappy. |
+| Anthropic, xAI Grok, OpenAI, Google Gemini, OpenRouter | API key pasted in **Together** (or env var) | ~1-2 s on fast models; billed per API call. |
+| Hermes Agent | Hermes signed in and configured | Connects through Hermes's local proxy. |
+| Ollama, LM Studio, Other | Local server or OpenAI-compatible URL + model | Free locally; speed and skill depend on the model. |
+| No model (`none`) | Nothing external | Offline. Follows, takes chat orders, and uses built-in fight tactics. |
 
-Without a pick it finds its own: Claude Code, else an Anthropic key, else a key in `XAI_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) or `OPENROUTER_API_KEY`, else Codex, else Grok Build, else Ollama, else LM Studio, else Hermes's proxy if it is already running, else none. `app\settings.json` under `"partner"` overrides all of that. Leave a field empty for the default.
+CLI equivalent from source: `node tools/bot.js --model sonnet --char priest`. Only visible in-game context (battle state, nearby dialogue, chat, and relevant bag info) is sent to the model.
 
-| Field | Meaning |
-|---|---|
-| `brain` | `claude` (Claude Code), `codex-cli` (Codex), `grok-cli` (Grok Build), `anthropic`, `xai`, `openai`, `gemini`, `openrouter` (those services' APIs), `ollama`, `lmstudio` (a model on this PC), `hermes` (Hermes Agent's proxy), `openai` with a `url` (any other OpenAI-style service), or `none`. |
-| `model` | For Claude Code: `sonnet` (default, about 1 second a decision), `opus` (2 to 3 seconds, a little sharper, uses more of your plan), or `haiku` (cheapest, but slower and weaker in fights). For the Anthropic API the same short names work, or a full model name (default `claude-sonnet-5-5`). For the other services: a model name from their list; left empty, the fastest one in the service's own list is taken. |
-| `effort` | How hard the model thinks: `low` (default) to `high`. Higher is slower. Services that don't take it are asked without it. |
-| `url`, `key` | `key`: the service's key (a key pasted at F8 is kept apart, in `app\data\partner-mind.json`). `url`: for `openai`, another service's address. |
-| `name` | What it is called in the game. Default `Claude`. |
-| `character` | `knight`, `mercenary`, `priest` or `outlander`, if it is free. **Plays as** in the game wins over this. |
-| `follow` | The name of the player it sticks with, when there are several of you. |
+## Saves, settings, and user data
 
-The same options work on the command line, which overrides the file: `node tools/bot.js --model sonnet --char priest`.
+v2 stores saves, settings, partner config, and logs outside the extracted app folder so updates never wipe your progress:
 
-**Cost.** Every decision and every reply is one request to the model. With Claude Code this counts against your Claude plan's usage. With Grok Build, against your Grok plan. With an API key you pay per request; the small fast models cost far less than the big ones. A local model costs nothing but plays worse.
+- **Windows:** `%APPDATA%\FearAndHungerTogether`
+- **Linux / Steam Deck:** `~/.local/share/fh-together` (or `$XDG_DATA_HOME/fh-together`)
+- **macOS:** `~/Library/Application Support/FearAndHungerTogether`
+- **Portable mode:** place an empty `.portable` file next to the app (or set `FH_DATA`) to use a local `data/` folder instead.
 
-**What it sends.** The model is told what the partner sees: the fight, what is said in the chat, dialogue it overhears, its bag and yours as far as you mention them. Nothing else from your PC.
+On first launch after v1, existing v1 saves, settings, and `partner-mind.json` are copied over automatically without touching your old files.
 
-## Settings
-
-`app\settings.json`:
+`settings.json` layout:
 
 ```json
 {
     "game": "",
+    "relay": "",
     "partner": { "name": "Claude", "brain": "", "model": "", "effort": "low", "character": "", "follow": "", "url": "", "key": "" }
 }
 ```
 
-`game` is only needed if the game isn't found: the game's folder, for example `D:\\SteamLibrary\\steamapps\\common\\Fear & Hunger` (with doubled backslashes).
+Set `game` (doubled backslashes on Windows, like `"D:\\SteamLibrary\\steamapps\\common\\Fear & Hunger"`) only if automatic detection doesn't find your copy. Leave `relay` empty for automatic Cloudflare quick tunnels, or point it to your own relay server URL.
 
 ## Good to know
 
-- Each player's clock runs on their own machine: hunger and timed events tick for each of you separately.
-- Some special enemies (the Crow Mauler, the red man, the harvestmen, the yellow mage) and some puzzles are each player's own, not shared.
-- If the game's own scripts get you stuck, Ctrl+Shift+U frees you.
-- Hosting online uses a free Cloudflare quick tunnel. The link changes every time and dies when you close the game. **Hide my IP address** is on by default: everything goes through the tunnel, fight video included (60 pictures a second, at most 1.5 Mbit/s of upload for each player watching, less on a slow line). Turn it off and the players' browsers connect to each other directly, asking public address servers (Google's and Cloudflare's STUN servers) for a route; each player's IP address is then visible to the others.
-- Saves live in `app\data\saves` on each player's own PC, not in the game's own save folder.
-- Found a bug? Press Ctrl+Shift+B (or **Copy a bug report** in the Together panel) and paste what it copies into your report: the versions, the end of this PC's logs and what the game was doing. Link keys, API keys and your Windows user name are left out. The full logs are `app\data\server-8420.log` and `app\data\launcher.log`.
-- API keys pasted at F8 sit in `app\data\partner-mind.json` in plain text. Delete that file to forget them; don't share it.
+- Hunger and per-player timers run separately on each player's machine.
+- Special enemies (such as the Crow Mauler, the red man, harvestmen, and yellow mages) and certain puzzles stay per-player rather than shared.
+- If a script or screen fade traps you, press **Ctrl+Shift+U** to reset tone/transparency and regain control.
+- Online hosting keeps **Hide my IP address** on by default (traffic and fight video route through your Cloudflare tunnel or relay). Turning it off allows peer-to-peer WebRTC via public STUN servers, which exposes your IP to connected players.
+- Saves live in your user-data folder (`%APPDATA%\FearAndHungerTogether\saves` on Windows, `~/.local/share/fh-together/saves` on Linux) on each player's own PC, not in the game's own save folder.
+- API keys pasted in **Together** stay in plain text in `partner-mind.json` inside your user-data folder; don't share that file.
+- Found a bug? Press **Ctrl+Shift+B** (or click **Copy a bug report** in **Together**). Room keys, API keys, and your Windows username are scrubbed automatically. Logs are `server-8420.log` and `launcher.log` in your user-data folder.
 
-## For tinkerers
+## For developers & tinkerers
 
-`npm test` runs the whole test suite with headless Chrome. `node test/ai-live.js` runs the AI partner against the real model (it spends model calls). `node tools/package.js` builds the zip for itch, Node and the launcher included (`node tools/build-launcher.js` builds the launcher alone, with the C# compiler Windows ships). `node test/tour.js` walks two players through every map in the game.
-
-Without the zip, from the source: `Play.cmd` fetches a private copy of Node.js the first time if it isn't installed, and installs the rest with npm.
-
+- Run tests: `npm test` (Node) or `FH_SERVER=rust node test/run.js` (Rust)
+- Rust unit tests: `cargo test --manifest-path native/Cargo.toml`
+- Build Windows release binary & zip: `cargo build --release --manifest-path native/Cargo.toml` or `node tools/package.js`
+- Build Linux / Steam Deck zip: `node tools/package.js --linux`
+- Full 7-mode release gate: `node test/gate.js`
+- Live AI / map tests: `node test/ai-live.js` or `node test/tour.js`

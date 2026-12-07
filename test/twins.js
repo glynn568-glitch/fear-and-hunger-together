@@ -50,8 +50,8 @@ const TWINS = {
     'save-no-char-said': {
         why: '11/24 review: the host choosing a save with no character in it got a buzz and nothing said',
         suite: 'lobbysave', file: 'client/lobby.js',
-        find: "            if (Coop.toast) Coop.toast(why, 6000);\n",
-        put: "",
+        find: "                Coop.note('lobby: save ' + saveSlot + ' refused: ' + why);\n                setWhy(why);\n                if (Coop.toast) Coop.toast(why, 6000);\n",
+        put: "                Coop.note('lobby: save ' + saveSlot + ' refused: ' + why);\n",
     },
     'bed-put-back': {
         why: '11/24 review: a bed whose world the host could not keep stayed in its slot over the good save, while the page said it did not write',
@@ -257,8 +257,8 @@ const TWINS = {
     'saves-where': {
         why: '11/22: the readme still said saves live on the host\'s PC',
         suite: 'roomfix', file: 'README.md',
-        find: "- Saves live in `app\\data\\saves` on each player's own PC, not in the game's own save folder.",
-        put: "- Saves live in `app\\data\\saves` on the host's PC (a friend's saves too), not in the game's own save folder.",
+        find: "- Saves live in your user-data folder (`%APPDATA%\\FearAndHungerTogether\\saves` on Windows, `~/.local/share/fh-together/saves` on Linux) on each player's own PC, not in the game's own save folder.",
+        put: "- Saves live in your user-data folder (`%APPDATA%\\FearAndHungerTogether\\saves` on Windows, `~/.local/share/fh-together/saves` on Linux) on the host's PC (a friend's saves too), not in the game's own save folder.",
     },
     'worldfail-answered': {
         why: '11/22: a world ask that threw was only logged, and the page stayed entering',
@@ -315,16 +315,16 @@ const TWINS = {
         put: "    return !broken.length;",
     },
     'one-tunnel': {
-        why: '11/22: start.ps1 -Online started its own cloudflared, so the game stayed on this PC and Host online replaced the key',
-        suite: 'houndhold', file: 'start.ps1',
-        find: '    $state = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/coop/app/online" -Method Post -Headers @{ \'x-fh-app\' = \'1\' } -ContentType \'application/json\' -Body (@{ on = $true; private = ($env:FH_RELAY -ne \'0\') } | ConvertTo-Json) -TimeoutSec 90',
-        put: "    $state = @{ mode = 'local'; link = '' }",
+        why: '11/22: hosting online a second time replaced the key and link while already online',
+        suite: 'houndhold', file: 'server.js',
+        find: '        if (!online) {\n',
+        put: '        if (true) {\n',
     },
     'second-window': {
-        why: '11/22: a second Play while the server was up opened another game window, a second player from one PC',
-        suite: 'houndhold', file: 'start.ps1',
-        find: "if ((Get-Hello).fh -eq 'together') {",
-        put: "if ($false) {",
+        why: '11/22: a second start while the server was up started another server instead of saying already running',
+        suite: 'houndhold', file: 'play.sh',
+        find: '    *\'"fh":"together\'*|*\'"fh": "together\'*)',
+        put: '    __never_match_already_running__)',
     },
     'picker-waits': {
         why: '11/21 live: the picker held to the lobby\'s pick waited for a button; by touch on a Deck there was none ("stuck on enki")',
@@ -344,12 +344,13 @@ const TWINS = {
     'other-run-unlisted': {
         why: '11/21 live: only a save of the run being played showed; the friend\'s saves of other runs were nowhere on screen',
         suite: 'lobbysave', file: 'client/lobby.js',
-        find: '            const saves = (L.own ? [L.own] : []).concat(otherSaves().filter((o) => !L.own || o.char !== L.own.char));', put: '            const saves = L.own ? [L.own] : [];',
+        find: '            for (const o of otherSaves()) otherByChar[o.char] = o;', put: '            for (const o of []) otherByChar[o.char] = o;',
     },
     'other-run-unasked': {
         why: 'his 11/22 "we should be clear": a save of another run was brought in without saying its run\'s progress stays behind',
         suite: 'lobbysave', file: 'client/lobby.js',
-        find: '            if (save && save.other) {', put: '            if (false) {',
+        find: "            } else if (cardAct === 'other') {\n                const slot = Number(b.getAttribute('data-slot'));\n                const save = otherSaves().find((o) => o.slot === slot);\n                if (!save) return;\n                if (!L.confirm || L.confirm.slot !== save.slot) {",
+        put: "            } else if (cardAct === 'other') {\n                const slot = Number(b.getAttribute('data-slot'));\n                const save = otherSaves().find((o) => o.slot === slot);\n                if (!save) return;\n                if (false) {",
     },
     'other-run-where': {
         why: 'a character brought from another run stood where that run left them, maybe floors past the host',
@@ -364,17 +365,17 @@ const TWINS = {
     'grey-unnamed': {
         why: '11/21 live: a greyed character said nothing of whose it was ("Cahara blocked")',
         suite: 'lobby', file: 'client/lobby.js',
-        find: "            return { name: c.name + (by ? ' (' + by + ')' : ''), act: 'pick:' + c.id,", put: "            return { name: c.name, act: 'pick:' + c.id,",
+        find: "            } else if (taken) {\n                badge = 'Taken by ' + taken;", put: "            } else if (taken) {\n                badge = 'Taken';",
     },
     'start-unsaid': {
         why: 'his 11/21 "the menu system wasnt clear enough": a greyed Start did not say whom it waited on',
         suite: 'lobby', file: 'client/lobby.js',
-        find: "                { name: 'Start' + (wait.length ? ' (waiting on ' + wait.join(', ') + ')' : ''),", put: "                { name: 'Start',",
+        find: ">Start' + (wait.length ? ' (waiting on ' + esc(wait.join(', ')) + ')' : '') + '</button>'", put: ">Start</button>'",
     },
     'rechoose-stuck': {
         why: '11/22: choosing again while ready was refused (the room keeps a ready player\'s character): the ready goes first',
         suite: 'lobby', file: 'client/lobby.js',
-        find: "        if (me.ready) say('ready', { on: false });\n", put: '',
+        find: "        if (!isHost() && myRow().ready) say('ready', { on: false });\n", put: '',
     },
     'lobby-silent': {
         why: '11/21 live: the room dropped picks, readies and joins without a word, twice "nothing works"',
@@ -579,13 +580,13 @@ const TWINS = {
     },
     'rules-clickable': {
         why: 'his playtest 11/14: on the friend\'s screen the run options looked like his to change, and a click did nothing',
-        suite: 'lobby', file: 'client/together.js',
-        find: "'#coop-together label.rule.theirs { pointer-events: none; }',", put: '',
+        suite: 'lobby', file: 'client/coop.css',
+        find: '#coop-together label.rule.theirs { pointer-events: none; }', put: '',
     },
     'ready-hidden': {
-        why: 'his playtest 11/14: before the host chose the run the friend\'s menu was a lone Together, which was disorienting',
+        why: 'his playtest 11/14: before the host chose the run the friend\'s screen did not clearly say it waited on the host',
         suite: 'lobby', file: 'client/lobby.js',
-        find: "if (!L.run) return [{ name: 'As: (' + nameOf(L.host) + ' is choosing the run)', act: 'as', enabled: false }, { name: 'Together', symbol: 'together' }];", put: "if (!L.run) return [{ name: 'Together', symbol: 'together' }];",
+        find: "                ? 'Waiting for ' + esc(nameOf(L.host)) + ' to choose a run...'", put: "                ? 'Waiting...'",
     },
     'title-click': {
         why: 'his playtest 11/14: Together is worked with the mouse, and the title menu beneath it took no clicks',
@@ -600,12 +601,12 @@ const TWINS = {
     'ready-buzz': {
         why: 'his playtest 11/14: Ready with no character was greyed and only buzzed until "Come in as..." had been used',
         suite: 'lobby', file: 'client/lobby.js',
-        find: "else if (what === 'join' || what === 'as') { L.mode = 'pick'; L.pickFor = what; }", put: "else if (what === 'as') say('ready', { on: true });\n        else if (what === 'join') { L.mode = 'pick'; L.pickFor = what; }",
+        find: "            } else if (cardAct === 'pick') {\n                claimSlot(charId, null);", put: "            } else if (cardAct === 'pick') {\n                say('ready', { on: true });",
     },
     'ready-after-pick': {
         why: 'Ready opened the character list, and the pick left the friend still not ready (11/22: choosing is the ready)',
         suite: 'lobby', file: 'client/lobby.js',
-        find: "        else say('ready', { on: true, pick });\n", put: '',
+        find: "            say('claim', { pick: pick, has: 0, ready: !isHost() });\n", put: "            say('pick', { pick: pick });\n",
     },
     'lobby-heard-late': {
         why: 'gate 11/14: on a slow PC the room\'s word on the lobby came before lobby.js, and the friend sat out the lobby',
@@ -635,12 +636,131 @@ const TWINS = {
     'witch-fights': {
         why: 'his call 11/14: the black witch woke and fought on one machine only, invisible to the partner, and a room change sent her away on one screen and left her fighting on the other',
         suite: 'hounds', file: 'client/census.json',
-        find: '"swFloor":[3451,3453,3454,3457]', put: '"swFloor":[3453,3454,3457]',
+        find: '"swFloor":[772,773,774,775,779,3451,3453,3454,3457]', put: '"swFloor":[772,773,774,775,779,3453,3454,3457]',
     },
     'witch-shows': {
         why: 'his call 11/14: the black witch\'s first page (3454) left on one machine after a room change: she stood on one screen only',
         suite: 'hounds', file: 'client/census.json',
-        find: '"swFloor":[3451,3453,3454,3457]', put: '"swFloor":[3451,3453,3457]',
+        find: '"swFloor":[772,773,774,775,779,3451,3453,3454,3457]', put: '"swFloor":[772,773,774,775,779,3451,3453,3457]',
+    },
+    'crow-invisible': {
+        why: 'live playthrough: CE 104 sets Crow_nextPhase (775) on room change so keeping 775 unsynced left Crow Mauler invisible on blank Page 12 for one player',
+        suite: 'crow', file: 'client/census.json',
+        find: '"swFloor":[772,773,774,775,779,3451,3453,3454,3457]', put: '"swFloor":[772,773,774,779,3451,3453,3454,3457]',
+    },
+    'battle-unequip-bag': {
+        why: 'live playthrough: Crow Mauler Peck (CE 240) and limb loss unequip a guest\'s accessory/gear via changeEquipById -> tradeItemWithParty, which landed in the battle owner\'s bag instead of the guest\'s',
+        suite: 'battle', file: 'client/battle.js',
+        find: 'return withBagOf(this, () => _tradeItemWithParty.call(this, newItem, oldItem));',
+        put: 'return _tradeItemWithParty.call(this, newItem, oldItem);',
+    },
+    'yellow-mage-dance': {
+        why: 'live playthrough: Yellow Mage parallel overworld Hurting (EV176/172/300, sw 343) kept chopping limbs off a partner on the map while the other player was already fighting the Yellow Mage',
+        suite: 'events', file: 'client/events.js',
+        find: 'if (page && page.conditions && page.conditions.switch1Valid && page.conditions.switch1Id === YELLOW_DANCE && yellowMageHeld()) return;',
+        put: 'if (false) return;',
+    },
+    'filter-strobe': {
+        why: 'live playthrough: Map 101 EV54 forgot the sw 3520 (Filter Effects) gate, fighting CE 309 every frame and strobing the screen at 30 Hz when Filter Effects is off',
+        suite: 'uifix', file: 'client/fixes.js',
+        find: "if ((cmd === 'CREATEFILTER' || cmd === 'SETFILTER') && window.$gameSwitches && !$gameSwitches.value(3520)) return;",
+        put: 'if (false) return;',
+    },
+    'host-saves-hidden-unsaid': {
+        why: 'live playthrough: host returning to title while partner stayed in saw "Run under way: New run" and no saves with no explanation that everyone must return to title to load a save',
+        suite: 'lobbysave', file: 'client/lobby.js',
+        find: "            else if (L.founded) {\n                const active = inRunNames();\n                const who = active.length ? active.join(', ') : 'Another player';\n                whyEl.textContent = isHost()\n                    ? who + ' is still in the run. To load a save or start over, everyone must return to the title screen \\u2014 or pick a character to rejoin.'\n                    : 'Run is already in progress (' + who + ' still in). Pick an available character to join, or have everyone return to the title to load a save.';\n            }",
+        put: "            else if (L.founded) whyEl.textContent = 'Run is already in progress. Pick an available character to join.';",
+    },
+    'away-click-refused': {
+        why: 'live playthrough: clicking a lobby card button while away sent claim before the 100ms tick sent away:false, getting refused with "You were away. Press any key and try again."',
+        suite: 'lobbysave', file: 'client/lobby.js',
+        find: "    const touched = function () {\n        lastInput = Date.now();\n        if ((toldAway || myRow().away) && L.on && L.rows[Coop.id]) {\n            toldAway = false;\n            say('away', { on: false });\n        }\n    };",
+        put: '    const touched = function () { lastInput = Date.now(); };',
+    },
+    'hexen-anywhere': {
+        why: 'owner request: optional Hexen anywhere host run option opens the Hexen table on any map when pressing H',
+        suite: 'hostrun', file: 'client/fixes.js',
+        find: '        if (Coop.openHexen()) e.preventDefault();',
+        put: '        if (false) e.preventDefault();',
+    },
+    'hexen-menu-entry': {
+        why: 'owner request: Hexen anywhere must also be reachable from the pause menu for Steam Deck and controller users',
+        suite: 'hostrun', file: 'client/fixes.js',
+        find: "        if (!(Coop.rules && Coop.rules.hexen)) return;\n        const at = this._list.findIndex((c) => c.symbol === 'options');",
+        put: "        if (true) return;\n        const at = this._list.findIndex((c) => c.symbol === 'options');",
+    },
+    'taken-husk-variant': {
+        why: 'live playthrough: presence.js meetsConditions faked partner INITIAL_* switches on every page, hijacking compound protagonist-variant events (map 143 EV166, map 86 EV4)',
+        suite: 'reports', file: 'client/presence.js',
+        find: '        const taken = isTakenHidePage(page) ? Coop.takenCharacters() : [];',
+        put: '        const taken = Coop.takenCharacters();',
+    },
+    'brief-hidden-enemy': {
+        why: 'live playthrough: battleBrief included hidden second-phase parts in the enemy list',
+        suite: 'battle', file: 'client/battle.js',
+        find: '                if (e.isHidden()) return null;\n',
+        put: '',
+    },
+    'brief-ko-end': {
+        why: 'live playthrough: endsAt missed troop pages that end a fight with troop-wide Knockout (command 333)',
+        suite: 'battle', file: 'client/battle.js',
+        find: '            if (c.enemyValid && page.list.some((cmd) => (cmd.code === 331 && cmd.parameters[0] === -1 && cmd.parameters[1] === 1 && cmd.parameters[3] >= 999)\n                || (cmd.code === 333 && cmd.parameters[0] === -1 && cmd.parameters[1] === 0 && cmd.parameters[2] === 1))) {',
+        put: '            if (c.enemyValid && page.list.some((cmd) => cmd.code === 331 && cmd.parameters[0] === -1 && cmd.parameters[1] === 1 && cmd.parameters[3] >= 999)) {',
+    },
+    'brief-jam-role': {
+        why: 'live playthrough: battleBrief did not flag self-healing jam parts or exposed weakened main targets',
+        suite: 'battle', file: 'client/battle.js',
+        find: '                const jam = jamRole(i, actor);\n',
+        put: "                const jam = '';\n",
+    },
+    'bot-jam-target': {
+        why: 'live playthrough: fallbackPick ignored jam roles and kept hitting full-healing parts instead of the exposed main target',
+        suite: 'plain', file: 'tools/bot-page.js',
+        find: "        const jamHit = alive.find((e) => e.jam === 'hit');\n        if (jamHit) return { do: 'attack', target: jamHit.i };\n        const open = alive.filter((e) => e.jam !== 'skip');\n",
+        put: '        const open = alive;\n',
+    },
+    'revive-burning': {
+        why: 'live playthrough: reviving after a fire-trap death left switches 1811/1812/2086/202/410 on, menu disabled, and burning sprite stuck, instantly killing the player again on arrival',
+        suite: 'death', file: 'client/death.js',
+        find: '        for (const id of BURN_FLAGS) $gameSwitches.setValue(id, false);',
+        put: '        for (const id of []) $gameSwitches.setValue(id, false);',
+    },
+    'map160-intro-private': {
+        why: 'live playthrough: sharing map 160 EV483 self-switch A let the faster player finish the arrival fade-in and skip it on the partner, leaving them permanently black-screened and transparent',
+        suite: 'reports', file: 'client/census.json',
+        find: ',"184,336,A","160,483,A"]',
+        put: ',"184,336,A"]',
+    },
+    'wipe-hidden-parts': {
+        why: 'live playthrough: a troop-wide 9999 wipe (command 331) skipped hidden parts, so later appear commands (troop 191 p7 -> p10) brought parts into the fight alive after the body died',
+        suite: 'reports', file: 'client/fixes.js',
+        find: '        if (p[0] === -1 && p[1] === 1 && p[4] && this.operateValue(p[1], p[2], p[3]) <= -9999 && $gameTroop.isAllDead()) {\n',
+        put: '        if (false) {\n',
+    },
+    'bot-out-of-reach': {
+        why: 'live playthrough: fallbackPick swung at 0%-hit out-of-reach targets instead of guarding or hitting a reachable part',
+        suite: 'plain', file: 'tools/bot-page.js',
+        find: "        const reach = open.filter((e) => e.hit !== 0);\n        if (!reach.length && alive.length && alive.every((e) => e.hit === 0)) return { do: 'guard' };\n",
+        put: '        const reach = open;\n',
+    },
+    'ending-no-prompt': {
+        why: 'live playthrough: peerInReach and #coop-prompt still fired on map 86 and transparent cutscenes, showing the interact prompt over ending screens',
+        suite: 'reports', file: 'client/presence.js',
+        find: '        if ($gameMap.mapId() === 86 || $gamePlayer.isTransparent()) return null;\n',
+        put: '',
+    },
+    'entered-presence': {
+        why: 'gate rust lobbysoak: entering the world only cleared the local map cache without pushing live presence, leaving peers seeing title until the next animation frame',
+        suite: 'reports', file: 'client/presence.js',
+        find: "    Coop.on('entered', function () {\n        forgetHere();\n        Coop.reportPresence(true);\n    });",
+        put: "    Coop.on('entered', forgetHere);",
+    },
+    'hexen-mouse': {
+        why: 'live playthrough: Hexen Table ignored mouse hover and clicks because TouchInput only enabled mouse on title and load scenes',
+        suite: 'hostrun', file: 'client/fixes.js',
+        find: '                if (id && $gameVariables.value(166) !== id) {\n',
+        put: '                if (false && id && $gameVariables.value(166) !== id) {\n',
     },
     'witch-other-floor': {
         why: 'Grok 11/14, the known issue in the 0.1.20 and 0.1.21 notes: a wake on one of her floors woke the other floor\'s copy of the black witch for a partner standing there',
@@ -887,7 +1007,7 @@ const TWINS = {
     'quiet-handshake': {
         why: 'a try to reach the host whose handshake a dead line swallowed waited forever, so the joiner never got back',
         suite: 'quietline', file: 'server.js',
-        find: ', handshakeTimeout: 10000 });', put: ' });',
+        find: ", handshakeTimeout: 10000 }, JOIN.kind === 'code'", put: ", handshakeTimeout: 0 }, JOIN.kind === 'code'",
     },
     'own-ghost': {
         why: 'a joiner back before the host noticed its old line was dead took its own old self for another player and stayed out of the world',
@@ -1193,6 +1313,49 @@ const TWINS = {
         why: '11/27: carrying on used the park up and the next came 30 s later; a fight lost in between kept nothing',
         suite: 'gpulost', file: 'client/recover.js',
         find: '        lastSent = 0;\n', put: '        lastSent = Date.now();\n',
+    },
+    // v2 architecture & unified stream twins
+    'claim-taken': {
+        why: 'v2: atomic claim in #coop-lobby must reject characters already taken by another player',
+        suite: 'v2-e2e', file: 'room.js',
+        find: '            if (others.some((p) => (p === host || (p.lob && p.lob.ready)) && this.lobbyChar(p) === want) || this.lobbyBusy().has(want)) {',
+        put: '            if (false) {',
+    },
+    'relay-code-parse': {
+        why: 'v2: 6-character room codes must route through the configured relay server',
+        suite: 'v2-e2e', file: 'tools/relay-client.js',
+        find: "    if (code && !raw.includes('://') && !raw.includes('.')) {",
+        put: '    if (false) {',
+    },
+    'appstate-offer-push': {
+        why: 'v2: an offered join link/code must push immediately over WebSocket appstate',
+        suite: 'uifix', file: 'server.js',
+        find: "        try { offer = parseJoin(body.link).link; offerAt = Date.now(); } catch (e) { reply(200, { error: 'not a link' }); return; }\n        broadcastAppState();",
+        put: "        try { offer = parseJoin(body.link).link; offerAt = Date.now(); } catch (e) { reply(200, { error: 'not a link' }); return; }",
+    },
+    'stream-cancel-key': {
+        why: 'v2 stream.js: battle guest cancel (KeyX) must send escape and not pollute state with menu: 1',
+        suite: 'softlocks', file: 'client/stream.js',
+        find: '        for (const name in Input._currentState) if (Input._currentState[name]) state[name] = 1;',
+        put: "        for (const name in Input._currentState) if (Input._currentState[name]) state[name] = 1;\n        if (state.escape) state.menu = 1;",
+    },
+    'stream-ages': {
+        why: 'v2 stream.js: WebCodecs VP9 decoder must stamp wall-clock ages so slowlink measures frame freshness',
+        suite: 'slowlink', file: 'client/stream.js',
+        find: '                    if (Viewer.ages) Viewer.ages.push(Date.now() - frame.timestamp / 1000);',
+        put: '',
+    },
+    'stream-deaf-pace': {
+        why: 'v2 stream.js: one stalled watcher must not halve VP9 bitrate for active watchers',
+        suite: 'deafwatch', file: 'client/stream.js',
+        find: '            if (Clip.enc && Clip.want.has(id) && !Array.from(Clip.want).some(heard)) clipRate(Clip.rate * 0.7, now);',
+        put: '            if (Clip.enc && Clip.want.has(id)) clipRate(Clip.rate * 0.7, now);',
+    },
+    'midfight-lastframe': {
+        why: 'v2 stream.js: Viewer.show initializes lastFrameAt so joining mid-fight does not immediately warn No picture',
+        suite: 'midfight', file: 'client/stream.js',
+        find: '        Viewer.frames = 0;\n        Viewer.lastFrameAt = Date.now();\n        Viewer.clip = false;',
+        put: '        Viewer.frames = 0;\n        Viewer.lastFrameAt = 0;\n        Viewer.clip = false;',
     },
 };
 

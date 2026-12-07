@@ -287,6 +287,10 @@ Coop._receive = function (msg) {
         Coop.refused = 'This game is open in another tab or window.';
         Coop.emit('refused', { text: Coop.refused });
         break;
+    case 'appstate':
+        Coop.lastAppState = msg.state;
+        Coop.emit('appstate', msg);
+        break;
     default:
         Coop.emit(msg.t, msg);
     }

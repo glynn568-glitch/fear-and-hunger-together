@@ -7,31 +7,24 @@
 (function () {
     const style = document.createElement('style');
     style.textContent = [
-        '#coop-setup { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 61; display: none;',
-        '  width: min(92vw, 620px); max-height: 92vh; overflow-y: auto; box-sizing: border-box; padding: 18px 20px; background: rgba(14, 9, 8, 0.97); border: 1px solid #6b5a45;',
-        '  font: 16px/1.45 Georgia, "Times New Roman", serif; color: #e0d4bc; }',
-        '#coop-setup.open { display: block; }',
-        '#coop-setup h2 { margin: 0 0 8px; font-size: 1.15em; font-weight: normal; color: #f2d28a; }',
+        '#coop-setup { width: min(92vw, 620px); }',
         '#coop-setup p { margin: 0 0 10px; }',
-        '#coop-setup input { width: 100%; box-sizing: border-box; font: inherit; color: #e8dcc0; background: rgba(20, 12, 10, 0.9);',
-        '  border: 1px solid #6b5a45; padding: 5px 8px; outline: none; margin-top: 6px; }',
-        '#coop-setup input:focus, #coop-setup button:focus { border-color: #f2d28a; }',
+        '#coop-setup input { width: 100%; margin-top: 6px; }',
         '#coop-setup .minds { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px; }',
         '#coop-setup .minds button { text-align: left; }',
         '#coop-setup .minds button.on { background: #4a3324; border-color: #f2d28a; }',
         '#coop-setup .minds small { color: #a8957a; }',
-        '#coop-setup h3 { margin: 12px 0 6px; font-size: 1em; font-weight: normal; color: #c9b998; }',
         '#coop-setup .plays { display: flex; gap: 6px; flex-wrap: wrap; }',
         '#coop-setup .plays button.on { background: #4a3324; border-color: #f2d28a; }',
         '#coop-setup .note { margin-top: 10px; color: #c9b998; }',
         '#coop-setup .row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }',
-        '#coop-setup button { font: inherit; color: #e8dcc0; background: #2a1d17; border: 1px solid #6b5a45; padding: 4px 12px; cursor: pointer; outline: none; }',
         '#coop-setup .why { min-height: 1.4em; margin-top: 8px; color: #e7a07a; }',
     ].join('\n');
     document.head.appendChild(style);
 
     const box = document.createElement('div');
     box.id = 'coop-setup';
+    box.className = 'coop-modal';
     box.innerHTML = '<h2>How your AI partner thinks</h2>'
         + '<p class="lead"></p>'
         + '<div class="minds"></div>'

@@ -917,7 +917,7 @@ module.exports = function installBot(options) {
         const rows = [];
         rows.push('Turn ' + brief.turn + '. You choose for ' + brief.you + '.' + (err ? ' Your last choice could not be used (' + err + '); choose again.' : ''));
         rows.push('Your side: ' + brief.allies.map((a) => a.i + ' ' + a.name + (a.player ? ' (' + a.player + ')' : '') + ' ' + a.how + ' ' + a.hp + '/' + a.mhp + (a.states.length ? ' [' + a.states.join(', ') + ']' : '')).join('; '));
-        rows.push('Enemies: ' + brief.enemies.map((e) => e.i + ' ' + e.name + ' ' + e.how + (e.states.length ? ' [' + e.states.join(', ') + ']' : '') + (e.strikes ? ' (attacks)' : '') + (e.inflicts && e.inflicts.length ? ' (its blows give ' + e.inflicts.join(', ') + ' even through a guard)' : '') + (e.ends ? ' (bring it down and the enemy falls)' : '') + (e.pullsBack ? ' (it grabs every turn until it is hurt at all: then it pulls back)' : '') + ' ' + e.hit + '% to hit, about ' + Math.max(1, Math.round(e.blows)) + ' blows').join('; '));
+        rows.push('Enemies: ' + brief.enemies.map((e) => e.i + ' ' + e.name + ' ' + e.how + (e.states.length ? ' [' + e.states.join(', ') + ']' : '') + (e.strikes ? ' (attacks)' : '') + (e.inflicts && e.inflicts.length ? ' (its blows give ' + e.inflicts.join(', ') + ' even through a guard)' : '') + (e.ends ? ' (bring it down and the enemy falls)' : '') + (e.pullsBack ? ' (it grabs every turn until it is hurt at all: then it pulls back)' : '') + (e.jam === 'hit' ? ' (heals to full; one hit jams it to expose the main part)' : e.jam === 'skip' ? ' (heals to full, already jammed: do not hit)' : '') + (e.hit === 0 ? ' (out of weapon reach: plain attacks miss)' : '') + ' ' + e.hit + '% to hit, about ' + Math.max(1, Math.round(e.blows)) + ' blows').join('; '));
         if (brief.log.length) rows.push('Lately: ' + brief.log.join(' / '));
         const opts = ['attack with ' + brief.attack.weapon + ' (target an enemy number)', 'guard'];
         for (const k of brief.skills) if (k.usable) opts.push('skill ' + k.id + ' ' + k.name + (k.about ? ': ' + k.about : ''));
@@ -986,11 +986,17 @@ module.exports = function installBot(options) {
             const torso = alive.find((e) => /priest/i.test(e.name) && /\[torso\]/i.test(e.name));
             if (torso) return { do: 'attack', target: torso.i };
         }
+        const jamHit = alive.find((e) => e.jam === 'hit');
+        if (jamHit) return { do: 'attack', target: jamHit.i };
+        const open = alive.filter((e) => e.jam !== 'skip');
+        const reach = open.filter((e) => e.hit !== 0);
+        if (!reach.length && alive.length && alive.every((e) => e.hit === 0)) return { do: 'guard' };
+        const pool = reach.length ? reach : open;
         // Worth a blow: a part that strikes, or one whose loss ends the enemy (head, torso, a
         // body with no parts). Of those, the one that takes fewest blows, a striker on a tie.
         const kills = (e) => e.ends || /head|torso/i.test(e.name) || !/\[/.test(e.name);
-        const worth = alive.filter((e) => e.strikes || kills(e));
-        const target = (worth.length ? worth : alive).sort((a, b) => a.blows - b.blows || b.strikes - a.strikes)[0];
+        const worth = pool.filter((e) => e.strikes || kills(e));
+        const target = (worth.length ? worth : pool.length ? pool : alive).sort((a, b) => a.blows - b.blows || b.strikes - a.strikes)[0];
         return { do: 'attack', target: target ? target.i : 0 };
     }
 
@@ -1048,7 +1054,7 @@ module.exports = function installBot(options) {
             // bleeding, rotting limbs), only feeds them turns: the rules of thumb attack instead.
             const idle = !!fromModel && fromModel.do === 'guard' && !windUp(brief) && !chantDue(brief)
                 && !(BOT.fightOrder && BOT.fightOrder.kind === 'guard')
-                && brief.enemies.some((e) => e.how !== 'gone' && e.inflicts && e.inflicts.length);
+                && brief.enemies.some((e) => e.how !== 'gone' && e.hit !== 0 && e.inflicts && e.inflicts.length);
             const pick = fromModel && !idle ? fromModel : fallbackPick(brief);
             if (fromModel && !idle) spendFightOrder(brief, fromModel);
             BOT.picks.push({ ms: Date.now() - t0, pick, model: !!fromModel && !idle, overruled: idle });

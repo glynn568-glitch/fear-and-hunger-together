@@ -84,7 +84,15 @@ async function press(page, code) {
         check('A sees B again', await sees(a, 1));
 
         // A spent circle makes no second offer.
-        await b.evaluate(() => SceneManager.goto(Scene_Gameover));
+        await b.evaluate(() => {
+            for (const id of [202, 410, 1811, 1812, 2086]) $gameSwitches._data[id] = true;
+            $gameSystem.disableMenu();
+            $gameParty.leader().setCharacterImage('$burning2', 0);
+            $gamePlayer.setWalkAnime(false);
+            $gamePlayer.setStepAnime(true);
+            $gamePlayer.setMoveSpeed(2);
+            SceneManager.goto(Scene_Gameover);
+        });
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopDead, 8000, 'B dead again');
         await sleep(500);
         // Two soul stones call them back in the circle's place, even at a spent circle; one is not
@@ -101,6 +109,21 @@ async function press(page, code) {
         await sleep(600);
         const stone = await a.evaluate(() => ({ stones: $gameParty.numItems($dataItems[115]), spent: $gameSwitches.value(409) }));
         check('two soul stones call B back at a spent circle and are used up in its place', /soul stones/.test(stoneOffer) && stone.stones === 0 && stone.spent, stoneOffer + ' ' + JSON.stringify(stone));
+        await sleep(1500);
+        const unburned = await b.evaluate(() => ({
+            dead: Coop.dead,
+            scene: SceneManager._scene.constructor.name,
+            flags: [202, 1811, 1812, 2086].filter((id) => $gameSwitches.value(id)),
+            menu: $gameSystem.isMenuEnabled(),
+            img: $gameParty.leader().characterName(),
+            walk: $gamePlayer.hasWalkAnime(),
+            step: $gamePlayer.hasStepAnime(),
+            speed: $gamePlayer.moveSpeed(),
+            running: $gameMap.isEventRunning(),
+        }));
+        check('reviving from a fire-trap death clears burning flags, restores sprite/menu, and does not kill again',
+            !unburned.dead && unburned.scene === 'Scene_Map' && unburned.flags.length === 0 && unburned.menu && !/^\$burning/.test(unburned.img) && unburned.walk && !unburned.step && unburned.speed >= 3 && !unburned.running,
+            JSON.stringify(unburned));
 
         // The stones leave the bag when the call goes out: none to hand over while B's machine
         // answers (that was a free call at a spent circle), and a call nobody answers gives them back.
@@ -113,7 +136,15 @@ async function press(page, code) {
             await press(a, 'ArrowUp');
             await press(a, 'KeyZ');
         };
-        await b.evaluate(() => SceneManager.goto(Scene_Gameover));
+        await b.evaluate(() => {
+            for (const id of [202, 410, 1811, 1812, 2086]) $gameSwitches._data[id] = true;
+            $gameSystem.disableMenu();
+            $gameParty.leader().setCharacterImage('$burning2', 0);
+            $gamePlayer.setWalkAnime(false);
+            $gamePlayer.setStepAnime(true);
+            $gamePlayer.setMoveSpeed(2);
+            SceneManager.goto(Scene_Gameover);
+        });
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopDead, 8000, 'B dead before the stone calls');
         await sleep(500);
         await waitFor(a, (id) => Coop.peers.get(id).st === 'dead', 5000, 'A knows B is dead before the stone calls', idB);
@@ -140,7 +171,15 @@ async function press(page, code) {
         const handed = await a.evaluate(() => ({ handed: window._handed, left: $gameParty.numItems($dataItems[115]) }));
         check('no stones are left to hand over while a stone call is answered', handed.handed === 0 && handed.left === 0, JSON.stringify(handed));
 
-        await b.evaluate(() => SceneManager.goto(Scene_Gameover));
+        await b.evaluate(() => {
+            for (const id of [202, 410, 1811, 1812, 2086]) $gameSwitches._data[id] = true;
+            $gameSystem.disableMenu();
+            $gameParty.leader().setCharacterImage('$burning2', 0);
+            $gamePlayer.setWalkAnime(false);
+            $gamePlayer.setStepAnime(true);
+            $gamePlayer.setMoveSpeed(2);
+            SceneManager.goto(Scene_Gameover);
+        });
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopDead, 8000, 'B dead a third time');
         await sleep(500);
         await waitFor(a, (id) => Coop.peers.get(id).st === 'dead', 5000, 'A knows B is dead a third time', idB);

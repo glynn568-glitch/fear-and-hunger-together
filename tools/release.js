@@ -19,16 +19,20 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const REPO = 'glynn568-glitch/fear-and-hunger-together';
-// One build for both: Linux and the Steam Deck start it with play.sh.
-const ITCH = ['windows', 'linux'].map((c) => 'phosphopho/fear-and-hunger-together:' + c);
+const BUILD_WIN = path.join(ROOT, 'dist', 'FearAndHunger-Together');
+const BUILD_LINUX = path.join(ROOT, 'dist', 'FearAndHunger-Together-linux');
+const ITCH = [
+    [BUILD_WIN, 'phosphopho/fear-and-hunger-together:windows'],
+    [BUILD_LINUX, 'phosphopho/fear-and-hunger-together:linux'],
+];
 const BUTLER = process.env.BUTLER || 'D:\\Tools\\butler\\butler.exe';
 const PUBLIC = path.join(ROOT, 'dist', 'public');
-const BUILD = path.join(ROOT, 'dist', 'FearAndHunger-Together');
 const args = new Set(process.argv.slice(2));
 const dry = args.has('--dry-run');
 const sourceOnly = args.has('--source-only');
 const version = require('../package.json').version;
 const zip = path.join(ROOT, 'dist', `FearAndHunger-Together-${version}.zip`);
+const linuxZip = path.join(ROOT, 'dist', `FearAndHunger-Together-${version}-linux.zip`);
 const notes = path.join(ROOT, 'docs', 'releases', version + '.md');
 
 const run = (cmd, argv, opts) => {
@@ -56,7 +60,10 @@ if (!sourceOnly) {
 console.log(`${sourceOnly ? 'Updating the public source at' : 'Releasing'} ${version} from ${git(['rev-parse', '--short', 'HEAD'])}${dry ? ' (dry run)' : ''}`);
 
 // 1. The build.
-if (!sourceOnly) run(process.execPath, [path.join(__dirname, 'package.js')], { stdio: 'inherit' });
+if (!sourceOnly) {
+    run(process.execPath, [path.join(__dirname, 'package.js')], { stdio: 'inherit' });
+    run(process.execPath, [path.join(__dirname, 'package.js'), '--linux'], { stdio: 'inherit' });
+}
 
 // 2. The public copy: this commit's files, nothing of the working notes or history.
 if (!args.has('--no-github')) {
@@ -66,7 +73,7 @@ if (!args.has('--no-github')) {
         execFileSync(process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar', ['-xf', path.join(ROOT, 'dist', 'public.tar'), '-C', PUBLIC]);
         fs.rmSync(path.join(ROOT, 'dist', 'public.tar'));
         // Working notes, and the real saves the tests load, stay private.
-        for (const f of ['TASKS.md', 'docs/signpath-application.md', 'docs/grok', 'test/fixtures', 'test/oldsaves.js']) fs.rmSync(path.join(PUBLIC, f), { recursive: true, force: true });
+        for (const f of ['TASKS.md', 'AGENTS.md', 'CLAUDE.md', 'docs/signpath-application.md', 'docs/grok', 'test/fixtures', 'test/oldsaves.js']) fs.rmSync(path.join(PUBLIC, f), { recursive: true, force: true });
     }
     const id = dry ? '0' : execFileSync('gh', ['api', 'user', '-q', '.id'], { encoding: 'utf8' }).trim();
     const who = ['-c', 'user.name=glynn568-glitch', '-c', `user.email=${id}+glynn568-glitch@users.noreply.github.com`];
@@ -79,10 +86,10 @@ if (!args.has('--no-github')) {
     run('git', ['push', '-q', 'origin', 'main'], { cwd: PUBLIC });
 
     // 3. The GitHub release.
-    if (!sourceOnly) run('gh', ['release', 'create', 'v' + version, zip, '-R', REPO, '--title', 'Fear & Hunger Together ' + version, '--notes-file', notes, '--target', 'main', '--latest']);
+    if (!sourceOnly) run('gh', ['release', 'create', 'v' + version, zip, linuxZip, '-R', REPO, '--title', 'Fear & Hunger Together ' + version, '--notes-file', notes, '--target', 'main', '--latest']);
 }
 
 // 4. itch: the unpacked build, so the itch app can patch it.
-if (!sourceOnly && !args.has('--no-itch')) for (const target of ITCH) run(BUTLER, ['push', BUILD, target, '--userversion', version], { stdio: 'inherit' });
+if (!sourceOnly && !args.has('--no-itch')) for (const [dir, target] of ITCH) run(BUTLER, ['push', dir, target, '--userversion', version], { stdio: 'inherit' });
 
 console.log(dry ? 'Dry run done.' : sourceOnly ? 'Public source updated.' : `Released ${version}.`);

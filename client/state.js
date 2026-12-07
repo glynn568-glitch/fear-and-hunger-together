@@ -17,7 +17,7 @@
     const START = census.start;
 
     // The host's run options (Options > General), the same for everyone in the run.
-    Coop.rules = { balance: true, loot: false };
+    Coop.rules = { balance: true, loot: false, hexen: false };
     // A self switch that stays on this machine: the census's private ones and, with the host's
     // Instanced loot on, every crate, chest, body and coin marked taken. The same for the shared
     // switches that mark a container taken (chest1, bookshelf1, captains_desk).
@@ -98,6 +98,7 @@
         if (kind === 'va') return worldVa.has(key);
         if (kind === 'el') return !Coop.mapDiffers(Number(String(key).split(',')[0]));
         if (kind !== 'ss') return false;
+        if (Coop._localEvents && Coop._localEvents.has(String(key).split(',').slice(0, 2).join(','))) return false;
         return !ssLocal(String(key)) && !Coop.mapDiffers(Number(String(key).split(',')[0]));
     };
 
@@ -718,7 +719,7 @@
             $gameVariables._data[key] = value;
         } else if (kind === 'ss') {
             key = String(key);
-            if (ssLocal(key) || World.demoted.has('ss' + key)) return false;
+            if ((Coop._localEvents && Coop._localEvents.has(key.split(',').slice(0, 2).join(','))) || ssLocal(key) || World.demoted.has('ss' + key)) return false;
             if (Coop.mapDiffers(Number(key.split(',')[0]))) return false;
             if (!!$gameSelfSwitches._data[key] === !!value) return false;
             if (value) $gameSelfSwitches._data[key] = true; else delete $gameSelfSwitches._data[key];
@@ -995,6 +996,7 @@
         if (msg.on && !Coop.decides && window.ConfigManager) {
             ConfigManager.coopBalance = Coop.rules.balance;
             ConfigManager.coopLoot = Coop.rules.loot;
+            ConfigManager.coopHexen = Coop.rules.hexen;
         }
         Coop.decides = !!msg.on;
     });
@@ -1140,13 +1142,14 @@
     // (pointer.js keeps them with the game's options) are the run's.
     function myRules() {
         const c = window.ConfigManager || {};
-        return { balance: c.coopBalance !== false, loot: c.coopLoot === true };
+        return { balance: c.coopBalance !== false, loot: c.coopLoot === true, hexen: c.coopHexen === true };
     }
     // Said to everyone when the host changes one during the run (Options, General). Only then: the
     // defaults a restarted server says on the way back in are no change of the host's (Grok 11/14).
     const RULE_SAID = {
         loot: ['Instanced loot is off: an emptied chest stays empty for everyone.', 'Instanced loot is on: from now on, each of you finds your own loot.'],
         balance: ['Balance changes are off.', 'Balance changes are on.'],
+        hexen: ['Hexen anywhere is off.', 'Hexen anywhere is on: open it from the menu or press H on the map.'],
     };
     function setRules(r, say) {
         const wasOwn = Coop.rules.loot;

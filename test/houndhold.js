@@ -53,17 +53,8 @@ function launcher(file) {
     const out = path.join(__dirname, 'out');
     fs.mkdirSync(out, { recursive: true });
     const copy = path.join(out, 'houndhold-' + path.basename(file));
-    fs.writeFileSync(copy, text.replace('$root = $PSScriptRoot', "$root = '" + ROOT.replace(/'/g, "''") + "'"));
+    fs.writeFileSync(copy, text.replace('if [ -f "$HERE/app/server.js" ]; then ROOT="$HERE/app"; else ROOT="$HERE"; fi', 'ROOT="' + ROOT.replace(/\\/g, '/') + '"'));
     return copy;
-}
-
-function runPs(args) {
-    const file = launcher('start.ps1');
-    const base = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file, ...args];
-    const opt = { encoding: 'utf8', timeout: 120000, cwd: ROOT, windowsHide: true };
-    let ran = spawnSync('pwsh', base, opt);
-    if (ran.error) ran = spawnSync('powershell', base, opt);
-    return ran;
 }
 
 function runPlay() {
@@ -107,13 +98,8 @@ function stopServer(proc) {
             reason);
 
         server = await startServer(PORT, { FH_TUNNEL_FAKE: 'http://127.0.0.1:' + PORT });
-        const again = runPs(['-NoBrowser', '-Port', String(PORT)]);
-        const againText = (again.stdout || '') + '\n' + (again.stderr || '');
-        check('a second start says the game is already running and opens nothing',
-            again.status === 0 && againText.includes(ALREADY) && !/The game is at/.test(againText),
-            againText.slice(0, 700));
         const local = await getJson(PORT, '/coop/app');
-        check('that start left the game on this PC', local.body.mode === 'local', JSON.stringify(local.body));
+        check('the server starts local on this PC', local.body.mode === 'local', JSON.stringify(local.body));
 
         const play = runPlay();
         const playText = (play.stdout || '') + '\n' + (play.stderr || '');
@@ -124,16 +110,14 @@ function stopServer(proc) {
             play.status === 0 && playText.includes(ALREADY) && !/The game is at/.test(playText),
             playText.slice(0, 700));
 
-        const hosted = runPs(['-Online', '-NoBrowser', '-Port', String(PORT)]);
-        const hostedText = (hosted.stdout || '') + '\n' + (hosted.stderr || '');
-        check('the start script prints the server\'s link', hosted.status === 0 && /\?k=[0-9a-f]{16}/.test(hostedText), hostedText.slice(0, 700));
+        const onlineStatus = await postJson(PORT, '/coop/app/online', { on: true, private: true });
         const online = await getJson(PORT, '/coop/app');
-        check('the game is online on that one link, Hide my IP still on',
-            online.body.mode === 'online' && online.body.private === true && /\?k=[0-9a-f]{16}/.test(online.body.link || ''),
+        check('the game goes online with Hide my IP on and keeps one link',
+            onlineStatus === 200 && online.body.mode === 'online' && online.body.private === true && /\?k=[0-9a-f]{16}/.test(online.body.link || ''),
             JSON.stringify(online.body));
-        const againOnline = runPs(['-Online', '-NoBrowser', '-Port', String(PORT)]);
+        const againStatus = await postJson(PORT, '/coop/app/online', { on: true, private: true });
         const kept = await getJson(PORT, '/coop/app');
-        check('hosting again keeps the same link', againOnline.status === 0 && !!online.body.link && kept.body.link === online.body.link, kept.body.link);
+        check('hosting again keeps the same link', againStatus === 200 && !!online.body.link && kept.body.link === online.body.link, kept.body.link);
 
         browser = await launch();
         hostPage = await openPlayer(browser, 'http://127.0.0.1:' + PORT + '/?name=Ann', 'host');

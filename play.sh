@@ -90,9 +90,9 @@ PATH="$(dirname "$NODE"):$PATH"
 export PATH
 
 # The download comes with its packages; a source checkout fetches them once.
-if [ ! -d "$ROOT/node_modules/ws" ] || [ ! -d "$ROOT/node_modules/puppeteer-core" ]; then
+if [ ! -d "$ROOT/node_modules/ws" ]; then
     echo "Installing dependencies (first run only)..."
-    PUPPETEER_SKIP_DOWNLOAD=1 npm install --prefix "$ROOT" --omit=dev >/dev/null
+    npm install --prefix "$ROOT" --omit=dev >/dev/null
 fi
 
 #--- the game: found through Steam or the itch app, or told once and remembered ---
@@ -143,8 +143,10 @@ open_game() {
     if grep -qs '^ID=steamos' "${OS_RELEASE:-/etc/os-release}"; then ARGS="$ARGS --start-fullscreen"; fi
     B=$(browser)
     F=$(flatpak_browser)
+    DATA_DIR="${FH_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/fh-together}"
     if [ -n "$B" ]; then
-        "$B" $ARGS --user-data-dir="$ROOT/data/game-window" >/dev/null 2>&1 &
+        mkdir -p "$DATA_DIR/game-window"
+        "$B" $ARGS --user-data-dir="$DATA_DIR/game-window" >/dev/null 2>&1 &
         BROWSER_PID=$!
     elif [ -n "$F" ]; then
         # A Flatpak browser keeps the profile in its own folder, the one it may always write to.

@@ -46,8 +46,12 @@ HOME=$H PATH="/usr/bin:/bin" FH_SAVES="$T/saves" sh ${REPO}/play.sh --no-browser
 PLAY=$!
 APP=http://localhost:8547/coop/app
 for i in $(seq 1 240); do curl -fs -o /dev/null http://localhost:8547/ && break; sleep 0.5; done
-T0=$(date +%s)
-S=$(curl -s -m 90 -X POST -H 'x-fh-app: 1' -H 'content-type: application/json' -d '{"on":true,"private":true}' $APP/online)
+for try in 1 2 3 4; do
+  T0=$(date +%s)
+  S=$(curl -s -m 90 -X POST -H 'x-fh-app: 1' -H 'content-type: application/json' -d '{"on":true,"private":true}' $APP/online)
+  echo "$S" | grep -q 'gave out no link' || break
+  sleep 60
+done
 while [ $(( $(date +%s) - T0 )) -lt 120 ] && echo "$S" | grep -q '"mode":"online"' && ! echo "$S" | grep -q '"ready":true'; do sleep 2; S=$(curl -s -H 'x-fh-app: 1' $APP); done
 echo "READY_AFTER $(( $(date +%s) - T0 ))"
 echo "STATE $S"
@@ -60,7 +64,7 @@ sleep 2
 echo "LEFT $(pgrep -fc '[c]loudflared tunnel .*127.0.0.1:8547')"
 # play.sh takes its server with it when it is stopped.
 kill $PLAY; sleep 1
-echo "--- server said"; cat "$T/out"; rm -rf "$T"`, 300000);
+echo "--- server said"; cat "$T/out"; rm -rf "$T"`, 480000);
     const out = (r.stdout || '') + (r.stderr || '');
     const line = (k) => ((out.match(new RegExp('^' + k + ' (.*)$', 'm')) || [])[1] || '');
     let state = {}, hello = {};

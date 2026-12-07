@@ -361,6 +361,72 @@ function holdTraps(ids) {
             };
         });
         check('Moonless: the head that howls; Old guardian: the arms that throw; a rat: the rat', bosses.moonless === 'Moonless [head]' && bosses.guardian === 'Old guardian [left arm]' && bosses.rat === 'Rat', JSON.stringify(bosses));
+        const jamAndHead = await bot.evaluate(() => {
+            const mk = (enemies) => ({ turn: 1, you: "D'arce", attack: { weapon: 'Sword' }, skills: [], allies: [], items: [], grab: '', log: [], enemies: enemies.map((e, i) => Object.assign({ i, how: 'unhurt', hit: 95, states: [] }, e)) });
+            const phaseA = mk([
+                { name: 'Wheel [2nd]', jam: 'hit', blows: 1 / 0.95 },
+                { name: 'Wheel [3rd]', jam: 'hit', blows: 1 / 0.95 },
+                { name: 'Wheel [1st]', ends: true, blows: 30 / 0.14 },
+            ]);
+            const phaseB = mk([
+                { name: 'Wheel [2nd]', jam: 'skip', blows: 100 / 0.95 },
+                { name: 'Wheel [3rd]', jam: 'hit', blows: 1 / 0.95 },
+                { name: 'Wheel [1st]', ends: true, blows: 30 / 0.14 },
+            ]);
+            const phaseC = mk([
+                { name: 'Wheel [2nd]', jam: 'skip', blows: 1 / 0.95 },
+                { name: 'Wheel [3rd]', jam: 'skip', blows: 1 / 0.95 },
+                { name: 'Wheel [1st]', ends: true, blows: 2 / 0.95 },
+            ]);
+            const nameless = mk([
+                { name: 'Nameless [torso]', ends: true, blows: 7 / 0.95 },
+                { name: 'Nameless [head]', ends: true, blows: 4 / 0.95 },
+            ]);
+            return {
+                pickA: BOT.plainPick(phaseA).target,
+                pickB: BOT.plainPick(phaseB).target,
+                pickC: BOT.plainPick(phaseC).target,
+                textB: BOT.briefText(phaseB),
+                nameless: BOT.plainPick(nameless).target,
+            };
+        });
+        check('AI jams unjammed parts, avoids already-jammed ones, hits exposed ends target, and picks low-evasion head over torso',
+            jamAndHead.pickA === 0 && jamAndHead.pickB === 1 && jamAndHead.pickC === 2 && jamAndHead.nameless === 1
+            && /one hit jams it/.test(jamAndHead.textB) && /already jammed: do not hit/.test(jamAndHead.textB),
+            JSON.stringify(jamAndHead));
+        const outOfReach = await bot.evaluate(async () => {
+            const brain = window.fhBrain;
+            const order = BOT.fightOrder;
+            const ms = BOT.fightMs.slice();
+            const mk = (enemies) => ({ turn: 1, you: "D'arce", attack: { weapon: 'Sword' }, skills: [], allies: [{ i: 0, name: 'Ann', how: 'unhurt', hp: 100, mhp: 100, states: [] }], items: [], grab: '', log: [], enemies: enemies.map((e, i) => Object.assign({ i, how: 'unhurt', states: [] }, e)) });
+            const far = mk([{ name: 'Far foe', hit: 0, strikes: false, ends: true, blows: 40 }]);
+            const mixed = mk([
+                { name: 'High dodge [head]', hit: 0, strikes: false, ends: true, blows: 2 },
+                { name: 'High dodge [torso]', hit: 95, strikes: false, ends: true, blows: 6 },
+            ]);
+            const gnomeZero = mk([{ name: 'Far gnome', hit: 0, strikes: true, inflicts: ['Bleeding'], blows: 20 }]);
+            try {
+                BOT.fightOrder = null;
+                BOT.fightMs = [];
+                window.fhBrain = async () => ({ do: 'guard' });
+                const zeroModel = await BOT.decide(gnomeZero);
+                return {
+                    farPick: BOT.plainPick(far),
+                    farText: BOT.briefText(far),
+                    mixedPick: BOT.plainPick(mixed),
+                    zeroModel,
+                };
+            } finally {
+                window.fhBrain = brain;
+                BOT.fightOrder = order;
+                BOT.fightMs = ms;
+            }
+        });
+        check('AI guards when every enemy is out of reach (0% hit), hits reachable parts, and does not overrule guard at 0% hit',
+            outOfReach.farPick.do === 'guard' && /out of weapon reach/.test(outOfReach.farText)
+            && outOfReach.mixedPick.do === 'attack' && outOfReach.mixedPick.target === 1
+            && outOfReach.zeroModel.do === 'guard',
+            JSON.stringify(outOfReach));
         // Grok Build took 9-25 s a fight turn (10/23): a model that slow plays its fights by the same rules, at once.
         const slow = await bot.evaluate(async () => {
             const brief = { turn: 1, you: 'D\'arce', attack: { weapon: 'Sword' }, skills: [], items: [], grab: '', log: [],

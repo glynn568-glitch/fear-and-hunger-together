@@ -230,6 +230,7 @@
     help.innerHTML = '<h1>Playing together</h1><dl>' + HELP.map((row) => '<dt data-key="' + row[0] + '">' + row[0] + '</dt><dd data-row="' + row[0] + '">' + row[1] + '</dd>').join('') + '</dl>'
         + '<footer class="pad"><b>RT</b> torch &nbsp;&middot;&nbsp; <b>L3</b> phase &nbsp;&middot;&nbsp; <b>LT</b> everyone&rsquo;s gear &nbsp;&middot;&nbsp; <b>R3</b> follow &nbsp;&middot;&nbsp; <b>Start</b> talk &nbsp;&middot;&nbsp; <b>View</b> this &nbsp;&middot;&nbsp; <b>View+Start</b> held: unstuck</footer>'
         + '<footer><b>F9</b> lag meter &nbsp;&middot;&nbsp; <b>F4</b> full screen &nbsp;&middot;&nbsp; <b>Ctrl+Shift+U</b> unstuck &nbsp;&middot;&nbsp; <b>Ctrl+Shift+B</b> bug report &nbsp;&middot;&nbsp; <b>Tab</b> everyone&rsquo;s gear &nbsp;&middot;&nbsp; <b>G</b> bear trap, also from the bag &nbsp;&middot;&nbsp; <b>F1</b> close</footer>';
+    help.insertAdjacentHTML('beforeend', '<div data-row="hexen" style="display:none;margin-top:6px"><b>H</b> or pause menu (Soul Stone icon): Hexen table anywhere</div>');
     // The key column follows the last device, the way prompts do. F8 and G have no pad button (11/22).
     function fillKeys() {
         for (const dt of help.querySelectorAll('dt[data-key]')) dt.textContent = Coop.keyName(dt.getAttribute('data-key'));
@@ -240,6 +241,8 @@
         help.querySelector('[data-row=Bags]').textContent = Coop.rules.loot
             ? 'Yours alone. Instanced loot is on.'
             : 'Yours alone. An emptied chest stays empty.';
+        const hx = help.querySelector('[data-row=hexen]');
+        if (hx) hx.style.display = Coop.rules.hexen ? '' : 'none';
     }
     Coop.on('rules', function () { if (help.isConnected) fillBags(); });
     document.addEventListener('keydown', function (e) {

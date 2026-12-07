@@ -103,18 +103,17 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
         await a.keyboard.press('KeyQ');
         check('and the key again after a key is pressed', await a.evaluate(() => Coop.keyName('F')) === 'F');
 
-        // The Together panel at the title: D-pad, A and B, and the title menu stays put behind it.
+        // The lobby and Together panels at the title: D-pad, A and B navigate the HTML modals cleanly.
         t = await openPlayer(s.browser, 'http://localhost:8538/?name=Cy', 'C');
-        await waitFor(t, () => window.SceneManager && SceneManager._scene instanceof Scene_Title && SceneManager._scene._commandWindow && window.Coop && Coop.connected, 90000, 'C at the title');
+        await waitFor(t, () => window.SceneManager && SceneManager._scene instanceof Scene_Title && window.Coop && Coop.connected && Coop.lobby && Coop.lobby.isOpen() && !SceneManager.isSceneChanging(), 90000, 'C in the title lobby');
         await t.evaluate(install);
         await t.evaluate(plugIn);
-        await waitFor(t, () => { const w = SceneManager._scene._commandWindow; return w.active && w.isOpen() && !SceneManager.isSceneChanging(); }, 15000, 'the title menu of C ready');
-        await sleep(1500); // the name is taken and the menu redrawn
-        await t.evaluate(() => { const w = SceneManager._scene._commandWindow; w.select(w._list.findIndex((c) => c.symbol === 'together')); });
-        await sleep(300);
+        await sleep(800);
+        await t.evaluate(() => { const b = document.querySelector('#coop-lobby [data-do=together]'); if (b) b.focus(); });
+        await sleep(200);
         await tap(t, BTN.A);
         await waitFor(t, () => Coop.together.isOpen(), 5000, 'panel open').catch(() => {});
-        check('A on Together opens the panel', await t.evaluate(() => Coop.together.isOpen()));
+        check('A on Together inside the lobby opens the panel', await t.evaluate(() => Coop.together.isOpen()));
         await sleep(300);
         const focused = () => t.evaluate(() => { const el = document.activeElement; return el ? el.tagName + ':' + (el.type || '') + ':' + (el.textContent || el.placeholder || '') : ''; });
         const first = await focused();
@@ -127,8 +126,8 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
             check('A ticks a checkbox', await t.evaluate((was) => document.activeElement.checked === !was, was));
         }
         await tap(t, BTN.B);
-        const after = await t.evaluate(() => ({ open: Coop.together.isOpen(), scene: SceneManager._scene.constructor.name, index: SceneManager._scene._commandWindow.index(), symbol: SceneManager._scene._commandWindow.currentSymbol() }));
-        check('B closes it, back on the title menu where it was', !after.open && after.scene === 'Scene_Title' && after.symbol === 'together', JSON.stringify(after));
+        const after = await t.evaluate(() => ({ open: Coop.together.isOpen(), lobby: Coop.lobby.isOpen(), scene: SceneManager._scene.constructor.name, menuActive: !!(SceneManager._scene._commandWindow && SceneManager._scene._commandWindow.active) }));
+        check('B closes Together back to the lobby on Scene_Title', !after.open && after.lobby && after.scene === 'Scene_Title' && !after.menuActive, JSON.stringify(after));
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(s ? [s.a, s.b].concat(t ? [t] : []) : []);
     if (s) await s.close();

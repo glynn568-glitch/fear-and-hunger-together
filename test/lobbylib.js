@@ -31,10 +31,59 @@ async function choose(p, name) {
     }
     await key(p, 'Enter');
 }
-const menuIs = (p, lines, ms) => waitFor(p, (want) => {
-    const w = SceneManager._scene && SceneManager._scene._commandWindow;
-    return !!w && w._list.map((c) => c.name + (c.enabled ? '' : '~')).join('|') === want;
-}, ms || 15000, 'the menu to read ' + lines.join(' / '), lines.join('|')).then(() => true, () => false);
+const lobbyOpen = (p) => p.evaluate(() => !!(window.Coop && Coop.lobby && Coop.lobby.isOpen()));
+const lobbyIs = (p, ms) => waitFor(p, () => !!(window.Coop && Coop.lobby && Coop.lobby.isOpen() && SceneManager._scene && SceneManager._scene._commandWindow && !SceneManager._scene._commandWindow.visible), ms || 15000, 'the lobby modal to open').then(() => true, () => false);
+const lobbyState = (p) => p.evaluate(() => {
+    const box = document.getElementById('coop-lobby');
+    if (!box || !box.classList.contains('open')) return { open: false, cards: [], saves: [] };
+    const text = (sel) => ((box.querySelector(sel) || {}).textContent || '').trim();
+    const start = box.querySelector('[data-do=start]');
+    return {
+        open: true,
+        runText: text('[data-part=run] > div:first-child'),
+        why: text('[data-field=why]'),
+        startText: start ? start.textContent.trim() : '',
+        startDisabled: start ? !!start.disabled : true,
+        saves: Array.from(box.querySelectorAll('[data-save-slot], [data-run=new]')).map((b) => ({
+            slot: b.getAttribute('data-save-slot') || '',
+            run: b.getAttribute('data-run') || '',
+            on: b.classList.contains('on'),
+            text: b.textContent.trim(),
+        })),
+        cards: Array.from(box.querySelectorAll('.coop-card')).map((c) => ({
+            char: Number(c.getAttribute('data-char')),
+            name: ((c.querySelector('.card-name') || {}).textContent || '').trim(),
+            badge: ((c.querySelector('.card-badge') || {}).textContent || '').trim(),
+            mine: c.classList.contains('mine'),
+            taken: c.classList.contains('taken'),
+            acts: Array.from(c.querySelectorAll('.card-acts button')).map((b) => ({
+                act: b.getAttribute('data-card-act') || '',
+                slot: b.getAttribute('data-slot') || '',
+                text: b.textContent.trim(),
+                big: b.classList.contains('big'),
+                disabled: !!b.disabled,
+            })),
+        })),
+    };
+});
+async function clickLobby(p, sel, ms) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        await waitFor(p, (s) => {
+            const b = document.querySelector('#coop-lobby.open ' + s);
+            if (!b || b.disabled) return false;
+            const r = b.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        }, ms || 15000, 'lobby control ' + sel, sel);
+        try {
+            await p.click('#coop-lobby.open ' + sel);
+            return;
+        } catch (e) {
+            if (attempt === 2) throw e;
+            await sleep(80);
+        }
+    }
+}
+const clickCard = (p, act, charId, ms) => clickLobby(p, `[data-card-act="${act}"][data-char="${charId}"]`, ms);
 
 // In the page: script errors kept, and who the picker showed when the choice was confirmed.
 function watch() {
@@ -130,4 +179,9 @@ const toTitle = async (p) => { await p.evaluate(() => SceneManager.goto(Scene_Ti
 const who = (p) => p.evaluate(() => ({ is: [661, 662, 663, 664].filter((id) => $gameSwitches.value(id)), shown: window.__shown, founded: Coop.log.some((l) => /founded the world/.test(l)) }));
 const errorsOf = async (pages) => { const out = []; for (const p of pages) out.push(...await p.evaluate(() => (window.__errs || []).splice(0))); return out; };
 
-module.exports = { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, watch, playIn, toTitle, who, errorsOf, plugPad, tapPad };
+const menuIs = (p, lines, ms) => waitFor(p, (want) => {
+    const w = SceneManager._scene && SceneManager._scene._commandWindow;
+    return !!w && w._list.map((c) => c.name + (c.enabled ? '' : '~')).join('|') === want;
+}, ms || 15000, 'the menu to read ' + lines.join(' / '), lines.join('|')).then(() => true, () => false);
+
+module.exports = { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, lobbyOpen, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf, plugPad, tapPad };

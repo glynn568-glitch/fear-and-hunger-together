@@ -83,21 +83,15 @@ function ensureCensus(game, fp) {
     return !namesOnly;
 }
 
-// The co-op code itself: two players on different versions of this mod would
-// speak different protocols, so this has to match too.
+// The co-op protocol version: bumped only when wire messages or sync semantics
+// change incompatibly, so minor UI/launcher patches stay compatible across friends.
+const PROTOCOL_VERSION = 2;
 function modPrint() {
-    const hash = crypto.createHash('sha256');
-    const client = path.join(ROOT, 'client');
-    // Line ends ignored: a git checkout and a zip of the same code must match.
-    const text = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-    for (const name of fs.readdirSync(client).filter((n) => n.endsWith('.js')).sort()) hash.update(name + '\0').update(text(path.join(client, name)));
-    // The census rules too: two players whose mods share different flags would drift apart.
-    for (const file of ['room.js', 'tools/scan.js', 'tools/census.js']) hash.update(text(path.join(ROOT, file)));
     const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
-    return { mod: hash.digest('hex').slice(0, 12), version };
+    return { mod: 'p' + PROTOCOL_VERSION, proto: PROTOCOL_VERSION, version };
 }
 
-module.exports = { fingerprint, fileHashes, ensureCensus, modPrint };
+module.exports = { fingerprint, fileHashes, ensureCensus, modPrint, PROTOCOL_VERSION };
 
 if (require.main === module) {
     const game = require('./find-game').findGame();

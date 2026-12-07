@@ -15,6 +15,9 @@
     // and nearly every map then asks "Quit breathing / Hold on!".
     const LIMBS = { 1: [36, 37, 38, 39], 3: [248, 249, 250, 251], 4: [252, 253, 254, 255], 5: [256, 257, 258, 259] };
     const DISABLED = 41;
+    // Fire-trap deaths (sw 1811/1812/2086/202/410) disable the menu, set a $burning
+    // sprite, and trigger an autorun death loop on 13 maps until cleared.
+    const BURN_FLAGS = [202, 410, 1811, 1812, 2086];
     // How the game takes a limb: a "cut" state, then its dismemberment event.
     const CUT = { arm: 3, leg: 14 };
     const HELPLESS = 13; // "Can't do shit", put on a protagonist with nothing left
@@ -418,10 +421,16 @@
         if (limbless && !CUT[msg.limb]) { Coop.sendTo(msg.from, 'limbless', {}); return; }
         Coop.dead = false;
         Coop.deadFromSave = false;
+        for (const id of BURN_FLAGS) $gameSwitches.setValue(id, false);
+        $gameSystem.enableMenu();
         const leader = $gameParty.leader();
         if (leader) {
             leader.removeState(leader.deathStateId());
             leader.setHp(1);
+            if (/^\$burning/.test(leader.characterName())) {
+                const base = $dataActors[leader.actorId()];
+                if (base) leader.setCharacterImage(base.characterName, base.characterIndex);
+            }
             // The game keeps hunger as experience points and starves a
             // character below 58. Someone who starved comes back hungry and
             // weak, not about to starve again on the spot.
@@ -443,6 +452,9 @@
         $gameScreen.clear();
         $gameTimer.stop();
         Coop.transferTo(msg, 2); // with the caller's tileset there
+        $gamePlayer.setWalkAnime(true);
+        $gamePlayer.setStepAnime(false);
+        $gamePlayer.setMoveSpeed(4);
         $gamePlayer.refresh();
         SceneManager.goto(Scene_Map);
         Coop.sendTo(msg.from, 'revived', { limb: limbless ? msg.limb : null });

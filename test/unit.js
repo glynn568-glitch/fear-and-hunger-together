@@ -1,0 +1,418 @@
+// Fast unit tests for fh-coop v2 core modules (no browser needed).
+// Run with: node --test test/unit.js
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { WebSocket } = require('ws');
+
+const ROOT = path.join(__dirname, '..');
+
+function makeTempDir(prefix) {
+    return fs.mkdtempSync(path.join(os.tmpdir(), 'fh-unit-' + prefix + '-'));
+}
+
+function withEnv(vars, fn) {
+    const prev = {};
+    for (const k of Object.keys(vars)) {
+        prev[k] = process.env[k];
+        if (vars[k] === undefined || vars[k] === null) delete process.env[k];
+        else process.env[k] = String(vars[k]);
+    }
+    const restore = () => {
+        for (const k of Object.keys(prev)) {
+            if (prev[k] === undefined) delete process.env[k];
+            else process.env[k] = prev[k];
+        }
+    };
+    try {
+        const res = fn();
+        if (res && typeof res.then === 'function') return res.finally(restore);
+        restore();
+        return res;
+    } catch (e) {
+        restore();
+        throw e;
+    }
+}
+
+function freshRequire(relPath) {
+    const abs = path.join(ROOT, relPath);
+    delete require.cache[require.resolve(abs)];
+    return require(abs);
+}
+
+test('tools/paths.js resolves OS/env data paths and migrates non-destructively', () => {
+    const tmp = makeTempDir('paths');
+    try {
+        const customData = path.join(tmp, 'appdata');
+        withEnv({ FH_DATA: customData, FH_SAVES: null, FH_SETTINGS: null, FH_MIND_FILE: null, FH_HERMES_DIR: null, FH_PORTABLE: null }, () => {
+            const paths = freshRequire('tools/paths.js');
+            assert.equal(paths.dataDir(), path.resolve(customData));
+            assert.equal(paths.savesDir(), path.join(path.resolve(customData), 'saves'));
+            assert.equal(paths.settingsFile(), path.join(path.resolve(customData), 'settings.json'));
+            assert.equal(paths.mindFile(), path.join(path.resolve(customData), 'partner-mind.json'));
+            assert.equal(paths.partnersDir(), path.join(path.resolve(customData), 'partners'));
+
+            const legacyData = path.join(tmp, 'legacy-data');
+            const dstData = path.join(tmp, 'target-data');
+            fs.mkdirSync(path.join(legacyData, 'saves', 'players', 'ann'), { recursive: true });
+            fs.writeFileSync(path.join(legacyData, 'saves', 'players', 'ann', 'file1.rpgsave'), 'legacy-save');
+            fs.writeFileSync(path.join(legacyData, 'partner-mind.json'), '{"brain":"anthropic"}');
+
+            // Pre-existing file in target saves directory must prevent overwriting or deleting.
+            fs.mkdirSync(path.join(dstData, 'saves', 'players', 'ann'), { recursive: true });
+            fs.writeFileSync(path.join(dstData, 'saves', 'players', 'ann', 'file1.rpgsave'), 'newer-save');
+            fs.writeFileSync(path.join(dstData, 'partner-mind.json'), '{"brain":"openai"}');
+
+            assert.equal(paths.migrateLegacy(legacyData, dstData), false);
+            assert.equal(fs.readFileSync(path.join(dstData, 'saves', 'players', 'ann', 'file1.rpgsave'), 'utf8'), 'newer-save');
+            assert.equal(fs.readFileSync(path.join(dstData, 'partner-mind.json'), 'utf8'), '{"brain":"openai"}');
+
+            // Migrates cleanly into empty destination without removing source files.
+            const freshDst = path.join(tmp, 'fresh-dst');
+            assert.equal(paths.migrateLegacy(legacyData, freshDst), true);
+            assert.equal(fs.readFileSync(path.join(freshDst, 'saves', 'players', 'ann', 'file1.rpgsave'), 'utf8'), 'legacy-save');
+            assert.equal(fs.readFileSync(path.join(legacyData, 'saves', 'players', 'ann', 'file1.rpgsave'), 'utf8'), 'legacy-save');
+        });
+
+        withEnv({ FH_DATA: null, FH_PORTABLE: '1' }, () => {
+            const paths = freshRequire('tools/paths.js');
+            assert.equal(paths.dataDir(), path.join(ROOT, 'data'));
+        });
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('tools/version.js exposes PROTOCOL_VERSION 2 and p2 modPrint', () => {
+    const versionMod = freshRequire('tools/version.js');
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    assert.equal(versionMod.PROTOCOL_VERSION, 2);
+    const info = versionMod.modPrint();
+    assert.deepEqual(info, { mod: 'p2', proto: 2, version: pkg.version });
+});
+
+test('tools/brain.js Anthropic native fetch handling, fallbacks, refusal, and key checks', async () => {
+    const tmp = makeTempDir('brain');
+    const origFetch = global.fetch;
+    try {
+        await withEnv({ FH_DATA: tmp, FH_MIND_FILE: path.join(tmp, 'mind.json'), ANTHROPIC_API_KEY: 'sk-ant-test-key-123456' }, async () => {
+            const brainMod = freshRequire('tools/brain.js');
+
+            // 1. Successful reply + 400 fallback dropping fallbacks and output_config
+            const calls = [];
+            let mode = 'fallback-then-effort';
+            global.fetch = async (url, init) => {
+                const body = init && init.body ? JSON.parse(init.body) : null;
+                calls.push({ url: String(url), method: (init && init.method) || 'GET', body, headers: init && init.headers });
+                if (url.endsWith('/v1/messages')) {
+                    if (mode === 'fallback-then-effort') {
+                        if (body.fallbacks) {
+                            return { ok: false, status: 400, async text() { return JSON.stringify({ error: { message: 'unknown beta fallback parameter' } }); } };
+                        }
+                        if (body.output_config) {
+                            return { ok: false, status: 400, async text() { return JSON.stringify({ error: { message: 'output_config effort unsupported' } }); } };
+                        }
+                        return {
+                            ok: true,
+                            status: 200,
+                            async text() {
+                                return JSON.stringify({ stop_reason: 'end_turn', content: [{ type: 'text', text: '{"say":"Lead on"}' }] });
+                            },
+                        };
+                    }
+                    if (mode === 'refusal') {
+                        return {
+                            ok: true,
+                            status: 200,
+                            async text() {
+                                return JSON.stringify({ stop_reason: 'refusal', content: [{ type: 'text', text: 'cannot' }] });
+                            },
+                        };
+                    }
+                    if (mode === 'server-error') {
+                        return {
+                            ok: false,
+                            status: 500,
+                            async text() { return JSON.stringify({ error: { message: 'overloaded' } }); },
+                        };
+                    }
+                }
+                if (url.includes('/v1/models')) {
+                    if (init && init.headers && init.headers['x-api-key'] === 'good-key-123456') {
+                        return { ok: true, status: 200, async text() { return '{"data":[]}'; } };
+                    }
+                    return { ok: false, status: 401, async text() { return '{"error":{"message":"invalid x-api-key"}}'; } };
+                }
+                throw new Error('Unexpected URL: ' + url);
+            };
+
+            const b = brainMod.createBrain({ brain: 'anthropic', key: 'sk-ant-test-key-123456', log() {} });
+            const reply = await b.ask('note', 'Say hi');
+            assert.deepEqual(reply, { say: 'Lead on' });
+            assert.equal(calls.length, 3);
+            assert.ok(calls[0].body.fallbacks && calls[0].body.output_config);
+            assert.ok(!calls[1].body.fallbacks && calls[1].body.output_config);
+            assert.ok(!calls[2].body.fallbacks && !calls[2].body.output_config);
+
+            mode = 'refusal';
+            const refused = await b.ask('note', 'Blocked?');
+            assert.equal(refused, null);
+
+            mode = 'server-error';
+            const errored = await b.ask('note', 'Boom?');
+            assert.equal(errored, null);
+
+            assert.equal(await brainMod.checkMind({ brain: 'anthropic', key: 'good-key-123456' }), '');
+            assert.equal(await brainMod.checkMind({ brain: 'anthropic', key: 'bad-key-123456' }), 'That key was refused.');
+            b.close();
+        });
+    } finally {
+        global.fetch = origFetch;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+function createMockSocket() {
+    const ws = new EventEmitter();
+    ws.readyState = 1;
+    ws.bufferedAmount = 0;
+    ws.sent = [];
+    ws.send = (raw, opts) => {
+        if (!(opts && opts.binary) && typeof raw === 'string') {
+            ws.sent.push(JSON.parse(raw));
+        } else {
+            ws.sent.push(raw);
+        }
+    };
+    ws.close = () => {
+        ws.readyState = 3;
+        ws.emit('close');
+    };
+    ws.terminate = () => ws.close();
+    ws.last = (t) => {
+        for (let i = ws.sent.length - 1; i >= 0; i--) {
+            if (ws.sent[i] && ws.sent[i].t === t) return ws.sent[i];
+        }
+        return null;
+    };
+    ws.all = (t) => ws.sent.filter((m) => m && m.t === t);
+    ws.pushJson = (obj) => ws.emit('message', Buffer.from(JSON.stringify(obj)), false);
+    return ws;
+}
+
+test('room.js lobby claim, world?, ONCE dedupe, savepoint/savefail, park/park!, and chat dedupe', async () => {
+    const tmp = makeTempDir('room');
+    const { Room } = require('../room');
+    try {
+        const room = new Room(tmp);
+        const wsHost = createMockSocket();
+        const wsJoiner = createMockSocket();
+        room.accept(wsHost, true);
+        room.accept(wsJoiner, false);
+
+        wsHost.pushJson({ t: 'name', name: 'Ann', token: 'tok-ann' });
+        wsJoiner.pushJson({ t: 'name', name: 'Bo', token: 'tok-bo' });
+        assert.equal(wsHost.last('nameok').name, 'Ann');
+        assert.equal(wsJoiner.last('nameok').name, 'Bo');
+
+        // Host sets New run as Cahara (661) and picks D'arce (662) via claim
+        wsHost.pushJson({ t: 'lobby', do: 'run', run: { kind: 'new' }, pick: 661 });
+        wsHost.pushJson({ t: 'lobby', do: 'claim', pick: 662 });
+        assert.equal(wsHost.last('lobby').rows[1].pick, 662);
+
+        // Joiner tries claiming 662 (taken by host) -> refused
+        wsJoiner.pushJson({ t: 'lobby', do: 'claim', pick: 662, ready: true });
+        assert.match(wsJoiner.last('lobbyno').why, /taken/i);
+
+        // Joiner claims Enki (663) -> atomic pick + ready
+        wsJoiner.pushJson({ t: 'lobby', do: 'claim', pick: 663, ready: true });
+        assert.equal(wsJoiner.last('lobby').rows[2].pick, 663);
+        assert.equal(wsJoiner.last('lobby').rows[2].ready, true);
+
+        // Re-claiming without unready is refused; unready then claim switches cleanly
+        wsJoiner.pushJson({ t: 'lobby', do: 'claim', pick: 664, ready: true });
+        assert.match(wsJoiner.last('lobbyno').why, /Unready/);
+        wsJoiner.pushJson({ t: 'lobby', do: 'ready', on: false });
+        wsJoiner.pushJson({ t: 'lobby', do: 'claim', pick: 664, ready: true });
+        assert.equal(wsJoiner.last('lobby').rows[2].pick, 664);
+
+        // Start & world? founding + joining + clash
+        wsHost.pushJson({ t: 'lobby', do: 'start' });
+        assert.equal(wsHost.last('go').t, 'go');
+        assert.equal(wsJoiner.last('go').t, 'go');
+
+        wsHost.pushJson({ t: 'world?', how: 'new', ini: [662], rules: { loot: true } });
+        const hostWorld = wsHost.last('world');
+        assert.equal(hostWorld.founded, true);
+        assert.equal(hostWorld.mode, 'found');
+        const runId = hostWorld.runId;
+
+        wsJoiner.pushJson({ t: 'world?', how: 'new', ini: [662] });
+        assert.equal(wsJoiner.last('worldclash').name, 'Ann');
+
+        wsJoiner.pushJson({ t: 'world?', how: 'new', ini: [664] });
+        assert.equal(wsJoiner.last('world').mode, 'join');
+        assert.equal(wsJoiner.last('world').runId, runId);
+
+        // Late join via claim(join: true) for a 3rd player on founded run
+        const wsThird = createMockSocket();
+        room.accept(wsThird, false);
+        wsThird.pushJson({ t: 'name', name: 'Cy', token: 'tok-cy' });
+        wsThird.pushJson({ t: 'lobby', do: 'claim', pick: 661, join: true });
+        assert.equal(wsThird.last('go').t, 'go');
+        wsThird.pushJson({ t: 'world?', how: 'load', runId: 'other-run-id', ini: [661], stamp: 1 });
+        assert.equal(wsThird.last('world').other, true);
+
+        // ONCE variable dedupe (from client/census.json): first throw stands, second is corrected
+        const census = JSON.parse(fs.readFileSync(path.join(ROOT, 'client', 'census.json'), 'utf8'));
+        const onceVar = census.once && census.once[0];
+        assert.ok(Number.isInteger(onceVar), 'census once array has at least one variable');
+        wsHost.pushJson({ t: 'w', w: [['va', onceVar, 7]] });
+        assert.equal(room.world.va[onceVar], 7);
+        wsJoiner.pushJson({ t: 'w', w: [['va', onceVar, 99]] });
+        assert.equal(room.world.va[onceVar], 7);
+        assert.deepEqual(wsJoiner.last('w').w, [['va', onceVar, 7]]);
+
+        // Chat dedupe: same chat id delivered twice broadcasts once, ACKs both
+        const prevChatCount = wsJoiner.all('chat').length;
+        wsHost.pushJson({ t: 'chat', id: 'c1', text: 'hello' });
+        wsHost.pushJson({ t: 'chat', id: 'c1', text: 'hello' });
+        assert.equal(wsHost.all('chatok').length, 2);
+        assert.equal(wsJoiner.all('chat').length, prevChatCount + 1);
+
+        // savepoint success & savefail when runDir collides with a regular file
+        wsHost.pushJson({ t: 'savepoint', stamp: 100 });
+        assert.equal(fs.existsSync(path.join(tmp, 'runs', runId, 'world@100.json')), true);
+        assert.equal(wsJoiner.last('savepoint').stamp, 100);
+
+        fs.mkdirSync(path.join(tmp, 'runs'), { recursive: true });
+        room.runId = 'blocked-run';
+        fs.writeFileSync(path.join(tmp, 'runs', 'blocked-run'), 'not-a-dir');
+        wsHost.pushJson({ t: 'savepoint', stamp: 200 });
+        assert.equal(wsHost.last('savefail').stamp, 200);
+
+        // park / park? / park!
+        wsJoiner.pushJson({ t: 'park', runId, blob: 'state-blob-1', n: 3 });
+        assert.equal(wsJoiner.last('parkok').n, 3);
+        wsJoiner.pushJson({ t: 'park?' });
+        assert.equal(wsJoiner.last('parked').has, true);
+        wsJoiner.pushJson({ t: 'park!' });
+        assert.equal(wsJoiner.last('parkdata').blob, 'state-blob-1');
+        wsJoiner.pushJson({ t: 'park?' });
+        assert.equal(wsJoiner.last('parked').has, false);
+
+        room.persist();
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('relay/server.js and tools/relay-client.js parse targets, relay text+binary to multiple joiners, and clean up', async () => {
+    const { startRelay, normalizeCode } = require('../relay/server');
+    const { RelayHost, parseTarget } = require('../tools/relay-client');
+
+    // parseTarget cases
+    const codeTarget = parseTarget('k7m-2p9', 'https://relay.example.workers.dev/');
+    assert.deepEqual(codeTarget, {
+        kind: 'code',
+        code: 'K7M2P9',
+        display: 'K7M-2P9',
+        wsOrigin: 'wss://relay.example.workers.dev',
+        httpOrigin: 'https://relay.example.workers.dev',
+        link: 'K7M-2P9',
+    });
+    const lanDefault = parseTarget('192.168.1.42', '');
+    assert.deepEqual(lanDefault, { kind: 'url', origin: 'http://192.168.1.42:8420', key: '', link: 'http://192.168.1.42:8420/' });
+    const lanPort = parseTarget('192.168.1.42:9000/?k=abcd', '');
+    assert.deepEqual(lanPort, { kind: 'url', origin: 'http://192.168.1.42:9000', key: 'abcd', link: 'http://192.168.1.42:9000/?k=abcd' });
+    const fullUrl = parseTarget('https://abc.trycloudflare.com/?k=deadbeef', '');
+    assert.deepEqual(fullUrl, { kind: 'url', origin: 'https://abc.trycloudflare.com', key: 'deadbeef', link: 'https://abc.trycloudflare.com/?k=deadbeef' });
+    assert.equal(normalizeCode('bad!'), '');
+
+    const relay = await startRelay(0);
+    const httpOrigin = 'http://127.0.0.1:' + relay.port;
+    const getJson = (pathname) => new Promise((resolve, reject) => {
+        const req = http.get(httpOrigin + pathname, { agent: false }, (res) => {
+            let text = '';
+            res.on('data', (d) => { text += d; });
+            res.on('end', () => {
+                try { resolve({ status: res.statusCode, json: JSON.parse(text) }); }
+                catch (e) { reject(new Error(res.statusCode + ': ' + text + ' (' + e.message + ')')); }
+            });
+        });
+        req.on('error', reject);
+    });
+
+    const hostSockets = [];
+    const host = new RelayHost(relay.url, (vs) => {
+        hostSockets.push(vs);
+        vs.on('message', (data, isBinary) => {
+            if (!isBinary) vs.send('echo:' + data);
+            else vs.send(Buffer.concat([Buffer.from([99]), data]), { binary: true });
+        });
+    });
+
+    try {
+        const h1 = await getJson('/health');
+        assert.equal(h1.status, 200);
+        assert.equal(h1.json.rooms, 0);
+        const p404 = await getJson('/probe/ABCDEF');
+        assert.equal(p404.status, 404);
+
+        const formatted = await host.start();
+        assert.match(formatted, /^[A-Z2-9]{3}-[A-Z2-9]{3}$/);
+
+        const p200 = await getJson('/probe/' + host.code);
+        assert.equal(p200.status, 200);
+        assert.equal(p200.json.ok, true);
+
+        const connectJoiner = (name) => new Promise((resolve, reject) => {
+            const ws = new WebSocket(relay.url + '/join/' + host.code + '?name=' + name);
+            ws.inbox = [];
+            ws.on('message', (d, isBinary) => ws.inbox.push({ d, isBinary }));
+            ws.on('open', () => resolve(ws));
+            ws.on('error', reject);
+        });
+
+        const j1 = await connectJoiner('Ann');
+        const j2 = await connectJoiner('Bo');
+
+        const waitForMsg = (ws, pred) => new Promise((resolve, reject) => {
+            const deadline = setTimeout(() => reject(new Error('msg timeout')), 3000);
+            const check = () => {
+                const hit = ws.inbox.find(pred);
+                if (hit) { clearTimeout(deadline); resolve(hit); }
+                else setTimeout(check, 20);
+            };
+            check();
+        });
+
+        j1.send('hi-from-j1');
+        j2.send(Buffer.from([1, 2, 3]), { binary: true });
+
+        const r1 = await waitForMsg(j1, (m) => !m.isBinary);
+        assert.equal(r1.d.toString('utf8'), 'echo:hi-from-j1');
+        const r2 = await waitForMsg(j2, (m) => m.isBinary);
+        assert.deepEqual(Array.from(r2.d), [99, 1, 2, 3]);
+
+        const hostCode = host.code;
+        j1.close();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(host.clients.size, 1);
+
+        const closedPromise = new Promise((resolve) => j2.on('close', () => resolve(true)));
+        host.stop();
+        assert.equal(await closedPromise, true);
+        await new Promise((r) => setTimeout(r, 80));
+        const after = await getJson('/probe/' + hostCode);
+        assert.equal(after.status, 404);
+    } finally {
+        host.stop();
+        await relay.close();
+    }
+});

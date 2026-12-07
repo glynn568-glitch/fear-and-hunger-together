@@ -1,4 +1,4 @@
-# Builds the launcher on GitHub's own runners and has SignPath sign it.
+# Builds the standalone Windows executable on GitHub's own runners and has SignPath sign it.
 # Pattern follows SignPath's GitHub guide:
 #   https://docs.signpath.io/trusted-build-systems/github
 # (upload with actions/upload-artifact v4+, then signpath/github-action-submit-signing-request
@@ -28,12 +28,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build launcher (csc.exe from .NET Framework 4)
-        run: node tools/build-launcher.js "dist/Fear & Hunger Together.exe"
+      - name: Build native executable (Rust)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path native/Cargo.toml
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "native/target/release/fh-together.exe" "dist/Fear & Hunger Together.exe"
 
       - name: Upload unsigned launcher
         id: upload-unsigned

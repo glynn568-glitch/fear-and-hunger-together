@@ -1,5 +1,6 @@
 // The release gate: every suite, in every way the game is really played.
 //   default   as shipped: Hide my IP on, fight pictures through the host
+//   rust      standalone Rust binary (FH_SERVER=rust), Hide my IP on
 //   direct    Hide my IP off: fight video straight between browsers
 //   join      the second player on their own PC, through their own server
 //   badlink   as shipped, over a poor line: 80 ms each way and 4 Mbit/s to each player
@@ -11,7 +12,7 @@
 // A suite that fails and then passes three times alone is flaky: named, and it blocks
 // the release (his ruling 11/22). On a pass, test/out/gate.json names the commit;
 // tools/release.js ships only that commit.
-//   node test/gate.js              all six (about half an hour; FH_TEST_JOBS=4 while he plays)
+//   node test/gate.js              all seven (about half an hour; FH_TEST_JOBS=4 while he plays)
 //   node test/gate.js join badlink some of them (no gate.json is written)
 const { spawnSync, execFileSync } = require('child_process');
 const fs = require('fs');
@@ -42,10 +43,11 @@ const MODES = {
     // twins.js runs each suite as shipped before it trusts that suite's failure.
     twins: { runner: 'twins.js', FH_TWINS_CHANGED: '1' },
     default: { FH_TEST_RELAY: '1' },
+    rust: { FH_SERVER: 'rust', FH_TEST_RELAY: '1' },
     direct: { FH_TEST_LINE: '1' },
     join: { FH_TEST_RELAY: '1', FH_TEST_JOIN: '1', FH_TEST_LINE: '1' },
     badlink: { FH_TEST_RELAY: '1', FH_LAG: '80', FH_RATE: '500000', FH_TEST_LINE: '1' },
-    internet: { FH_TEST_RELAY: '1', FH_TEST_TUNNEL: '1', suites: ['humans', 'deckhost', 'lobby'] },
+    internet: { FH_TEST_RELAY: '1', FH_TEST_TUNNEL: '1', FH_TEST_JOBS: '1', suites: ['humans', 'deckhost', 'lobby'] },
 };
 const asked = process.argv.slice(2);
 const modes = asked.length ? asked : Object.keys(MODES);
@@ -75,7 +77,7 @@ for (const mode of modes) {
     const result = path.join(OUT, 'gate', mode + '.json');
     // Six at a time: a suite the full machine makes flaky is rerun alone, not the gate.
     const env = Object.assign({ FH_TEST_JOBS: '6' }, process.env, { FH_TEST_LOGS_DIR: logs, FH_TEST_RESULT: result });
-    for (const k of ['FH_TEST_RELAY', 'FH_TEST_JOIN', 'FH_LAG', 'FH_RATE', 'FH_TEST_TUNNEL', 'FH_TEST_LINE', 'FH_TWINS_CHANGED']) delete env[k];
+    for (const k of ['FH_TEST_RELAY', 'FH_TEST_JOIN', 'FH_LAG', 'FH_RATE', 'FH_TEST_TUNNEL', 'FH_TEST_LINE', 'FH_TWINS_CHANGED', 'FH_SERVER']) delete env[k];
     const { suites, runner, ...vars } = MODES[mode];
     Object.assign(env, vars);
     // A result left over from an earlier run must never stand in for this one.

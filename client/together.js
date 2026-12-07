@@ -5,48 +5,25 @@
 // reconnects through whatever it has become.
 //=============================================================================
 (function () {
-    const style = document.createElement('style');
-    style.textContent = [
-        '#coop-together { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 60; display: none;',
-        '  width: min(90vw, 600px); box-sizing: border-box; padding: 18px 22px 16px; background: rgba(14, 9, 8, 0.97); border: 1px solid #6b5a45;',
-        '  font: 16px/1.45 Georgia, "Times New Roman", serif; color: #e0d4bc; }',
-        '#coop-together.open { display: block; }',
-        '#coop-together h2 { margin: 0 0 4px; font-size: 1.25em; font-weight: normal; color: #f2d28a; }',
-        '#coop-together h3 { margin: 16px 0 6px; font-size: 1em; font-weight: normal; color: #c9a86a; }',
-        '#coop-together .status { color: #b9ad97; }',
-        '#coop-together input[type=text] { width: 100%; box-sizing: border-box; font: 14px monospace; color: #e8dcc0; background: rgba(20, 12, 10, 0.9);',
-        '  border: 1px solid #6b5a45; padding: 6px 8px; outline: none; }',
-        '#coop-together .row { display: flex; gap: 10px; margin-top: 8px; flex-wrap: wrap; align-items: center; }',
-        '#coop-together button { font: inherit; color: #e8dcc0; background: #2a1d17; border: 1px solid #6b5a45; padding: 4px 14px; cursor: pointer; }',
-        '#coop-together button.big { background: #5a2018; border-color: #a0533c; }',
-        '#coop-together button:focus { outline: 1px solid #f2d28a; }',
-        '#coop-together label { font-size: 0.9em; color: #b9ad97; cursor: pointer; }',
-        '#coop-together .why { min-height: 1.4em; margin-top: 8px; color: #b9ad97; }',
-        '#coop-together .why.bad { color: #e7a07a; }',
-        '#coop-together .row input[type=text] { flex: 1; width: auto; min-width: 0; }',
-        '#coop-together [hidden] { display: none !important; }',
-        '#coop-together label.rule { display: block; margin-top: 6px; font-size: 1em; color: #e0d4bc; }',
-        '#coop-together label.rule span { display: block; margin-left: 1.6em; font-size: 0.85em; color: #b9ad97; }',
-        // Someone else's run: the host's ticks as the host sees them (a greyed box was too faint to read), not clickable.
-        '#coop-together label.rule.theirs { pointer-events: none; }',
-        '#coop-together h3 small { margin-left: 0.6em; font-size: 0.85em; color: #8a7f6c; }',
-    ].join('\n');
-    document.head.appendChild(style);
-
     const box = document.createElement('div');
     box.id = 'coop-together';
-    box.innerHTML = '<h2>Together</h2><div class="status"></div>'
+    box.className = 'coop-modal';
+    box.innerHTML = '<div class="tog-head"><h2>Together</h2>'
+        + '<label data-part="name">Your name <input type="text" maxlength="16" spellcheck="false" autocomplete="off" placeholder="Pick a name" data-field="name"></label></div>'
+        + '<div class="status"></div>'
         + '<div data-part="host"><h3>Play with friends</h3>'
         + '<div class="row"><button class="big" data-do="online">Host online</button><button data-do="offline" hidden>Stop hosting</button>'
         + '<label><input type="checkbox" data-do="private"> Hide my IP address</label></div>'
-        + '<div class="row" data-part="link" hidden><input type="text" readonly data-field="link"><button data-do="copy">Copy</button></div></div>'
+        + '<div data-part="link" hidden><div class="row"><div class="code-banner" data-field="code" hidden></div></div>'
+        + '<div class="row"><input type="text" readonly data-field="link"><button data-do="copy">Copy</button></div></div></div>'
         + '<div data-part="join"><h3>Join a friend</h3>'
-        + '<div class="row"><input type="text" spellcheck="false" autocomplete="off" placeholder="Paste the link your friend sent" data-field="join"></div>'
+        + '<div class="row"><input type="text" spellcheck="false" autocomplete="off" placeholder="Room code (e.g. K7M-2P9) or host link" data-field="join"></div>'
         + '<div class="row"><button class="big" data-do="join">Join</button></div></div>'
         + '<div data-part="leave" hidden><div class="row"><button data-do="leave">Leave their game</button></div></div>'
         + '<div data-part="rules"><h3>Run options<small data-field="rulesby"></small></h3>'
         + '<label class="rule"><input type="checkbox" data-rule="loot"> Instanced loot<span>Each of you finds your own loot in every chest, crate, body and coin.</span></label>'
-        + '<label class="rule"><input type="checkbox" data-rule="balance"> Balance changes<span>Weapons do what their text says, and two soul stones can call a partner back.</span></label></div>'
+        + '<label class="rule"><input type="checkbox" data-rule="balance"> Balance changes<span>Weapons do what their text says, and two soul stones can call a partner back.</span></label>'
+        + '<label class="rule"><input type="checkbox" data-rule="hexen"> Hexen anywhere<span>Press H on the map to open the Hexen table from anywhere.</span></label></div>'
         + '<div data-part="import"><h3>Single-player saves</h3><div class="row"><button data-do="import">Bring mine in</button></div></div>'
         + '<div data-part="partner"><h3>AI partner</h3><div class="row"><button data-do="partner">Call one in</button><button data-do="home">Send one home</button><button data-do="mind">How it thinks</button></div></div>'
         + '<div class="why"></div>'
@@ -69,7 +46,9 @@
     function show(s) {
         state = s;
         const joined = s.mode === 'joined', online = s.mode === 'online';
-        $('.status').textContent = joined ? 'You are in a friend\'s game.' : online ? (s.ready ? 'Online. Send your friends the link.' : 'Online. Your link is being published; it is copied as soon as it works.') : 'Just you, on this PC.';
+        $('.status').textContent = joined ? 'You are in a friend\'s game.' : online ? (s.ready ? (s.code ? 'Online. Share your room code or link with friends.' : 'Online. Send your friends the link.') : 'Online. Your link is being published; it is copied as soon as it works.') : 'Just you, on this PC.';
+        const nameEl = $('[data-field=name]');
+        if (nameEl && document.activeElement !== nameEl) nameEl.value = Coop.name || Coop.loadName() || '';
         $('[data-part=host]').hidden = joined;
         $('[data-part=join]').hidden = joined || online;
         $('[data-part=leave]').hidden = !joined;
@@ -77,6 +56,8 @@
         $('[data-do=online]').hidden = online;
         $('[data-do=offline]').hidden = !online;
         $('[data-part=link]').hidden = !online || !s.ready;
+        $('[data-field=code]').textContent = s.code || '';
+        $('[data-field=code]').hidden = !online || !s.ready || !s.code;
         $('[data-field=link]').value = s.link || '';
         $('[data-do=private]').checked = !!s.private;
         $('[data-do=private]').disabled = online;
@@ -85,7 +66,7 @@
 
     // Run options. The host's ticks are the host's saved choices (pointer.js), which are the
     // run's (state.js sends them); everyone else sees the run's, ticked as the host sees them.
-    const RULE_SYMBOL = { loot: 'coopLoot', balance: 'coopBalance' };
+    const RULE_SYMBOL = { loot: 'coopLoot', balance: 'coopBalance', hexen: 'coopHexen' };
     function showRules() {
         const mine = !!Coop.decides;
         for (const input of box.querySelectorAll('[data-rule]')) {
@@ -105,7 +86,24 @@
         }
         showRules();
     });
-    for (const type of ['rules', 'nameok']) Coop.on(type, function () { if (box.classList.contains('open')) showRules(); });
+    function commitTogetherName() {
+        const nameEl = $('[data-field=name]');
+        if (!nameEl) return;
+        const next = nameEl.value.trim();
+        if (next !== (Coop.name || '')) Coop.setName(next);
+        nameEl.value = Coop.name || '';
+        const corner = document.querySelector('#coop-name input');
+        if (corner) { corner.value = Coop.name || ''; corner.classList.toggle('need', !Coop.name); }
+    }
+    $('[data-field=name]').addEventListener('change', commitTogetherName);
+    $('[data-field=name]').addEventListener('blur', commitTogetherName);
+    for (const type of ['rules', 'nameok', 'nametaken']) Coop.on(type, function () {
+        if (type !== 'rules') {
+            const nameEl = $('[data-field=name]');
+            if (nameEl && document.activeElement !== nameEl) nameEl.value = Coop.name || '';
+        }
+        if (box.classList.contains('open')) showRules();
+    });
 
     // Saves from playing alone (the game's own save folder) copied into free
     // slots here, once each. Loading one starts a co-op run from that moment.
@@ -158,8 +156,9 @@
         } else if (what === 'copy') {
             copy(state.link, 'Copied.');
         } else if (what === 'join') {
+            commitTogetherName();
             const link = $('[data-field=join]').value.trim();
-            if (!link) { why.textContent = 'Paste your friend\'s link first.'; return; }
+            if (!link) { why.textContent = 'Enter a room code or paste your friend\'s link first.'; return; }
             Coop.refused = null;
             run('Joining...', api('/join', { link, fromTitle: onTitle() }), () => { why.textContent = 'Joined. Start a new game or continue, as your friend did.'; });
         } else if (what === 'leave') {
@@ -266,41 +265,46 @@
 
     const onTitle = () => SceneManager._scene instanceof Scene_Title;
 
-    // A clicked fhtogether:// link reaches this PC's server through the
-    // launcher; it is offered here. Checked every couple of seconds.
+    // App state pushed over the local WS (no HTTP polling). A clicked fhtogether:// link
+    // or a dropped tunnel arrives here as soon as server.js broadcasts it.
     let offered = 0;
     let dropSeen = null; // null until the first answer: a drop from before this page loaded is old news
-    setInterval(function () {
+    function checkOffer(s) {
         if (!window.SceneManager || !SceneManager._scene) return;
-        api('').then(function (s) {
-            // The open panel follows what the server became (a tunnel that dropped, say).
-            if (box.classList.contains('open') && !busy) show(s);
-            // The link Cloudflare was slow to publish works now.
-            if (copyWhenReady && s.mode === 'online' && s.ready) {
-                copyWhenReady = false;
-                writeClipboard(s.link).then(() => { why.textContent = 'Your link works now and is copied: send it to your friends.'; Coop.toast('Your link works now and is copied: send it to your friends.', 8000); },
-                    () => { why.textContent = 'Your link works now. Press Copy, then send it to your friends.'; Coop.toast('Your link works now. Open Together and press Copy.', 10000); });
+        if (!s || !s.offer || s.offerAt === offered) return;
+        offered = s.offerAt;
+        if (!onTitle()) { Coop.toast('A link to join a friend arrived. Go back to the title screen to join.', 8000); return; }
+        if (s.mode === 'joined' && s.joined === s.offer) return;
+        // Focus Join, not Host online: A or Enter would otherwise start hosting (11/22).
+        open(true);
+        $('[data-field=join]').value = s.offer;
+        why.textContent = 'Press Join to play in your friend\'s game.';
+    }
+    function applyAppState(s) {
+        if (!s) return;
+        state = s;
+        if (box.classList.contains('open') && !busy) show(s);
+        // The tunnel or code was slow to publish, and works now.
+        if (copyWhenReady && s.mode === 'online' && s.ready) {
+            copyWhenReady = false;
+            writeClipboard(s.link || s.code).then(() => { why.textContent = 'Your link works now and is copied: send it to your friends.'; Coop.toast('Your link works now and is copied: send it to your friends.', 8000); },
+                () => { why.textContent = 'Your link works now. Press Copy, then send it to your friends.'; Coop.toast('Your link works now. Open Together and press Copy.', 10000); });
+        }
+        if (s.mode !== 'online') copyWhenReady = false;
+        // The tunnel dropped: the link friends have is dead, and only the host can make a new one.
+        if (s.droppedAt !== dropSeen) {
+            if (dropSeen !== null && s.droppedAt && s.mode === 'local') {
+                const said = 'Your link stopped working. Host online again and send the new link.';
+                Coop.toast(said, 15000);
+                if (box.classList.contains('open')) { why.classList.add('bad'); why.textContent = said; }
             }
-            if (s.mode !== 'online') copyWhenReady = false;
-            // The tunnel dropped: the link friends have is dead, and only the host can make a new one.
-            if (s.droppedAt !== dropSeen) {
-                if (dropSeen !== null && s.droppedAt && s.mode === 'local') {
-                    const said = 'Your link stopped working. Host online again and send the new link.';
-                    Coop.toast(said, 15000);
-                    if (box.classList.contains('open')) { why.classList.add('bad'); why.textContent = said; }
-                }
-                dropSeen = s.droppedAt;
-            }
-            if (!s.offer || s.offerAt === offered) return;
-            offered = s.offerAt;
-            if (!onTitle()) { Coop.toast('A link to join a friend arrived. Go back to the title screen to join.', 8000); return; }
-            if (s.mode === 'joined' && s.joined === s.offer) return;
-            // Focus Join, not Host online: A or Enter would otherwise start hosting (11/22).
-            open(true);
-            $('[data-field=join]').value = s.offer;
-            why.textContent = 'Press Join to play in your friend\'s game.';
-        }).catch(function () {});
-    }, 2000);
+            dropSeen = s.droppedAt;
+        }
+        checkOffer(s);
+    }
+    Coop.on('appstate', function (msg) { applyAppState(msg && msg.state); });
+    if (Coop.lastAppState) applyAppState(Coop.lastAppState);
+    api('').then(applyAppState).catch(function () {});
 
     function copy(text, said) {
         if (!text) return;
@@ -314,7 +318,7 @@
         box.classList.add('open');
         Input.clear();
         show(state); // the last known state at once, then the server's answer
-        api('').then(show).catch(() => {});
+        api('').then(applyAppState).catch(() => {});
         // A link that just arrived asks them to Join. The first big button is Host online (11/22).
         setTimeout(() => { const joinBtn = $('[data-do=join]'); const b = focusJoin && joinBtn && !joinBtn.closest('[hidden]') ? joinBtn : box.querySelector('button.big:not([hidden])'); if (b) b.focus(); }, 0);
     }
@@ -323,7 +327,7 @@
         if (document.activeElement) document.activeElement.blur();
         Input.clear();
         const scene = SceneManager._scene;
-        if (scene instanceof Scene_Title && scene._commandWindow) scene._commandWindow.activate();
+        if (scene instanceof Scene_Title && scene._commandWindow && !(Coop.lobby && Coop.lobby.isOpen && Coop.lobby.isOpen())) scene._commandWindow.activate();
     }
     Coop.together = { open, close, isOpen: () => box.classList.contains('open'), act };
 
@@ -354,5 +358,10 @@
     Scene_Title.prototype.createCommandWindow = function () {
         _createCommand.call(this);
         this._commandWindow.setHandler('together', open);
+    };
+    const _titleStart = Scene_Title.prototype.start;
+    Scene_Title.prototype.start = function () {
+        _titleStart.call(this);
+        checkOffer(state);
     };
 })();

@@ -1,0 +1,84 @@
+/* fh-coop: unified overlay styling */
+.coop-modal {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    z-index: 60; display: none; box-sizing: border-box;
+    max-height: 92vh; overflow-y: auto;
+    padding: 18px 22px 16px;
+    background: rgba(14, 9, 8, 0.97);
+    border: 1px solid #6b5a45;
+    box-shadow: 0 0 0 3px rgba(10, 7, 6, 0.92), 0 0 36px rgba(0, 0, 0, 0.8);
+    font: 15px/1.45 Georgia, "Times New Roman", serif;
+    color: #e0d4bc;
+}
+.coop-modal.open { display: block; }
+.coop-modal h2 { margin: 0 0 6px; font-size: 1.25em; font-weight: normal; color: #f2d28a; }
+.coop-modal h3 { margin: 14px 0 6px; font-size: 1em; font-weight: normal; color: #c9a86a; }
+.coop-modal button {
+    font: inherit; color: #e8dcc0; background: #2a1d17; border: 1px solid #6b5a45;
+    padding: 5px 13px; cursor: pointer; outline: none;
+}
+.coop-modal button:hover:not(:disabled) { border-color: #b08a3c; }
+.coop-modal button:disabled { opacity: 0.45; cursor: default; }
+.coop-modal button.big { background: #5a2018; border-color: #a0533c; }
+.coop-modal button:focus, .coop-modal input:focus { outline: 1px solid #f2d28a; border-color: #f2d28a; }
+.coop-modal input[type=text], .coop-modal input[type=password] {
+    box-sizing: border-box; font: 14px monospace; color: #e8dcc0;
+    background: rgba(20, 12, 10, 0.9); border: 1px solid #6b5a45; padding: 6px 8px; outline: none;
+}
+.coop-modal [hidden] { display: none !important; }
+
+#coop-lobby { width: min(94vw, 680px); }
+#coop-lobby .lob-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid #3d3228; padding-bottom: 10px; }
+#coop-lobby .lob-top-acts { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#coop-lobby .lob-code { font: 14px monospace; color: #f2d28a; background: #1e1513; border: 1px solid #6b5a45; padding: 3px 8px; }
+#coop-lobby .lob-run { margin-top: 12px; }
+#coop-lobby .lob-saves { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-height: 112px; overflow-y: auto; }
+#coop-lobby .lob-saves button { font-size: 0.88em; padding: 4px 10px; text-align: left; }
+#coop-lobby .lob-saves button.on { background: #4a3324; border-color: #f2d28a; }
+#coop-lobby .lob-rules { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 0.9em; color: #b9ad97; }
+#coop-lobby .lob-rules label.theirs { pointer-events: none; opacity: 0.85; }
+#coop-lobby .lob-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+@media (max-width: 560px) { #coop-lobby .lob-grid { grid-template-columns: 1fr; } }
+.coop-card {
+    border: 1px solid #5a4a38; background: rgba(24, 15, 13, 0.92); padding: 10px 12px;
+    display: flex; flex-direction: column; gap: 6px;
+}
+.coop-card.mine { border-color: #f2d28a; background: rgba(58, 36, 24, 0.92); }
+.coop-card.taken { opacity: 0.58; }
+.coop-card .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.coop-card .card-name { font-size: 1.08em; color: #f2d28a; }
+.coop-card .card-role { font-size: 0.84em; color: #9d8f7a; }
+.coop-card .card-badge { font-size: 0.85em; color: #b9ad97; }
+.coop-card.mine .card-badge { color: #f2d28a; }
+.coop-card .card-acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.coop-card .card-acts button { font-size: 0.88em; padding: 4px 10px; }
+#coop-lobby .lob-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 14px; padding-top: 10px; border-top: 1px solid #3d3228; flex-wrap: wrap; }
+#coop-lobby .lob-why { color: #e7a07a; font-size: 0.92em; min-height: 1.2em; }
+
+#coop-together { width: min(90vw, 600px); z-index: 62; padding: 12px 18px 10px; }
+#coop-together .tog-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+#coop-together h2 { margin: 0; }
+#coop-together h3 { margin: 8px 0 4px; }
+#coop-together .tog-head input[data-field=name] { width: 150px; padding: 4px 8px; }
+#coop-together .status { color: #b9ad97; }
+#coop-together .row { display: flex; gap: 8px; margin-top: 5px; flex-wrap: wrap; align-items: center; }
+#coop-together .row input[type=text] { flex: 1; width: auto; min-width: 0; }
+#coop-together label { font-size: 0.9em; color: #b9ad97; cursor: pointer; }
+#coop-together label.rule { display: block; margin-top: 4px; font-size: 1em; color: #e0d4bc; }
+#coop-together label.rule span { display: block; margin-left: 1.6em; font-size: 0.85em; color: #b9ad97; }
+#coop-together label.rule.theirs { pointer-events: none; }
+#coop-together h3 small { margin-left: 0.6em; font-size: 0.85em; color: #8a7f6c; }
+#coop-together .why { min-height: 1.2em; margin-top: 6px; color: #b9ad97; }
+#coop-together .why.bad { color: #e7a07a; }
+#coop-together .code-banner { font: 18px monospace; letter-spacing: 0.14em; color: #f2d28a; padding: 4px 10px; background: #1e1513; border: 1px solid #a0533c; }
+
+#coop-setup { z-index: 64; }
+
+#coop-prompt {
+    position: fixed; left: 50%; bottom: 10%; transform: translateX(-50%);
+    z-index: 57; pointer-events: none; display: none; white-space: nowrap;
+    font: 16px Georgia, "Times New Roman", serif;
+    padding: 5px 15px; border: 1px solid #b08a3c;
+    background: rgba(14, 9, 8, 0.86); color: #f2d28a;
+    text-shadow: 0 0 3px #000;
+}

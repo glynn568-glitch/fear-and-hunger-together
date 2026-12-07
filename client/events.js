@@ -395,4 +395,32 @@
         if (id === BARK && value > (this._data[id] || 0) && Ev.barkHeld() && [100, 180, 220].indexOf(this._data[id] || 0) < 0) return;
         _barkSet.call(this, id, value);
     };
+
+    // A yellow mage dancing on the overworld (switch 343) casts Hurting from a
+    // separate parallel event (EV176/172/300) every ~2 s. In solo play entering
+    // the fight pauses the map; in co-op a partner left outside the fight (busy
+    // with a message, or apart) had all four limbs taken while the mage was
+    // already locked in battle with someone else. Hold the dance event while
+    // the mage on this map is in a fight or just beaten.
+    const YELLOW_DANCE = 343;
+    function yellowMageHeld() {
+        if (!Coop.world.live || !window.$gameMap) return false;
+        for (const ev of $gameMap.events()) {
+            if (!ev || ev._erased) continue;
+            const hold = Ev.holdOf(ev._eventId);
+            const beaten = Ev.beatenAt(ev._eventId);
+            const held = (hold && (hold.k === 'battle' || (hold.k === 'talk' && hold.won)))
+                || (beaten && Date.now() - beaten < BEATEN_GUARD);
+            if (!held) continue;
+            const data = ev.event();
+            if (data && data.pages && data.pages.some((p) => p.conditions && p.conditions.switch1Valid && p.conditions.switch1Id === YELLOW_DANCE)) return true;
+        }
+        return false;
+    }
+    const _updateParallel = Game_Event.prototype.updateParallel;
+    Game_Event.prototype.updateParallel = function () {
+        const page = this.page && this.page();
+        if (page && page.conditions && page.conditions.switch1Valid && page.conditions.switch1Id === YELLOW_DANCE && yellowMageHeld()) return;
+        _updateParallel.call(this);
+    };
 })();

@@ -7,420 +7,10 @@
 (function () {
     const JOIN_RANGE = 6; // tiles; closer players are pulled into the fight
     const JOIN_WAIT = 3500; // ms the first turn waits for their answer
-    const FRAME_GAP = 50; // ms between relayed stills (20 a second), for a watcher that cannot decode video
-    const FRAME = 1; // binary message kinds: a still picture,
-    const CLIP = 2; // and a piece of encoded video
-    const CLIP_CODEC = 'vp09.00.10.08';
-    const CLIP_BITRATE = 1500000;
-    const STILLS_AHEAD = 100000; // bytes of stills on their way to one watcher; the next waits for some to arrive
 
     Coop.battle = null;
-
-    //=========================================================================
-    // Streaming this machine's screen to watchers (battle guests, the dead)
-    //=========================================================================
-
-    const Stream = Coop.stream = { watchers: new Set(), _out: new Map(), _busy: false, _last: 0, _canvas: null, _ctx: null, _audioDepth: 0 };
-
-    // Through the relay the picture travels as video: only what changed since
-    // the last picture is sent, a tenth of what stills cost, at the game's own
-    // frame rate. A watcher whose browser cannot decode it gets stills.
-    const Clip = { want: new Set(), need: new Set(), enc: null, w: 0, h: 0, seq: 0, ts: 0, key: false, keyAt: 0, rate: CLIP_BITRATE, pacedAt: 0, failed: !window.VideoEncoder };
-    Stream.clip = Clip; // what the lag meter and tests read
-    const clipConfig = (w, h) => ({ codec: CLIP_CODEC, width: w, height: h, bitrate: Clip.rate, framerate: 60, latencyMode: 'realtime' });
-    if (!Clip.failed) VideoEncoder.isConfigSupported(clipConfig(816, 624)).then(function (r) { if (!r.supported) Clip.failed = true; }, function () { Clip.failed = true; });
-
-    function forget(id) {
-        Stream.watchers.delete(id);
-        Stream._out.delete(id);
-        Clip.need.delete(id);
-    }
-
-    Stream.add = function (id) {
-        Stream.watchers.add(id);
-        Stream._out.delete(id);
-        if (Clip.want.has(id)) { Clip.need.add(id); Clip.key = true; }
-        Coop.sendTo(id, 'baud', { f: 'sync', a: [AudioManager._currentBgm, AudioManager._currentBgs] });
-    };
-    Stream.remove = function (id) { forget(id); };
-    Coop.on('leave', function (peer) { forget(peer.id); Clip.want.delete(peer.id); });
-
-    // Each watcher says when a picture arrives. A narrow link, or a tunnel that
-    // hides its queue from this machine, then gets only as much as it carries,
-    // and the fight's other messages to that player do not wait behind pictures.
-    const outOf = function (id) {
-        let out = Stream._out.get(id);
-        if (!out) Stream._out.set(id, out = { bytes: 0, q: [], at: 0, min: Infinity, minAt: 0, made: performance.now(), ackAt: 0 });
-        return out;
-    };
-    // Pieces of video are answered by number (msg.s), stills by the time they
-    // were taken (msg.g). Whatever was sent before the one answered never
-    // arrived; an answer for something already given up on changes nothing.
-    Coop.on('to:fseen', function (msg) {
-        const out = Stream._out.get(msg.from);
-        if (!out) return;
-        const mark = msg.s ? 'c' + msg.s : 'f' + msg.g;
-        const i = out.q.findIndex((item) => item.mark === mark);
-        if (i < 0) return;
-        const done = out.q.splice(0, i + 1);
-        for (const item of done) out.bytes -= item.size;
-        const now = performance.now();
-        out.at = out.ackAt = now;
-        if (done[i].pace) clipPace(now - done[i].at, out, now);
-    });
-    // The video's bitrate follows the slowest watcher's link: pictures that take
-    // longer to arrive than the link's own delay mean they are queueing.
-    function clipPace(took, out, now) {
-        // The fastest trip lately is the link's own delay; it is let drift up in case the route changed.
-        out.min = Math.min(took, out.min + (now - out.minAt) * 0.005);
-        out.minAt = now;
-        if (!Clip.enc) return;
-        const late = took - out.min;
-        if (late > 150 && now - Clip.pacedAt > 400) clipRate(Clip.rate * 0.7, now);
-        else if (late < 40 && now - Clip.pacedAt > 2000) clipRate(Clip.rate * 1.15, now);
-    }
-    function clipRate(rate, now) {
-        rate = Math.round(Math.max(200000, Math.min(CLIP_BITRATE, rate)));
-        Clip.pacedAt = now;
-        if (rate === Clip.rate) return;
-        Clip.rate = rate;
-        try { Clip.enc.configure(clipConfig(Clip.w, Clip.h)); } catch (e) { clipFail(e); }
-    }
-    // How much video may be on its way to one watcher: about a third of a
-    // second of it at the current bitrate, so the fight's messages to them
-    // never wait long behind pictures.
-    const clipAhead = () => Math.max(24000, Clip.rate / 8 * 0.3);
-    // A picture lost on the way is given up on after two seconds. That is a
-    // sign of a crowded line, unless other watchers' pictures are arriving: then
-    // it is that one watcher gone quiet, and the others keep their picture.
-    function roomFor(id, now, limit) {
-        const out = outOf(id);
-        if (out.bytes && now - out.at > 2000) {
-            out.bytes = 0;
-            out.q.length = 0;
-            const heard = (other) => other !== id && Stream.watchers.has(other) && now - (outOf(other).ackAt || 0) < 2000;
-            if (Clip.enc && Clip.want.has(id) && !Array.from(Clip.want).some(heard)) clipRate(Clip.rate * 0.7, now);
-        }
-        return out.bytes < limit;
-    }
-    // pace: a piece of video that is not a whole picture, whose trip time says
-    // how loaded the link is (a whole picture is many times bigger, and slow anyway).
-    function send(kind, id, buf, now, mark, pace) {
-        if (!Coop.sendBinary(kind, id, buf)) return false;
-        const out = outOf(id);
-        if (!out.bytes) out.at = now;
-        out.bytes += buf.byteLength;
-        out.q.push({ size: buf.byteLength, at: now, mark, pace: !!pace });
-        return true;
-    }
-
-    // What the watchers should see, copied once per drawn frame. A battle
-    // guest's own canvas is hidden behind the picture they are being sent;
-    // anyone watching them is shown that picture instead.
-    function grab(now) {
-        if (Stream._grabbed === now) return Stream._canvas;
-        Stream._grabbed = now;
-        const src = Viewer.active && Viewer.el ? (Viewer.pictureSource ? Viewer.pictureSource() : Viewer.el) : Graphics._canvas;
-        if (!Stream._canvas) {
-            Stream._canvas = document.createElement('canvas');
-            Stream._ctx = Stream._canvas.getContext('2d', { alpha: false });
-        }
-        const c = Stream._canvas;
-        if (c.width !== Graphics.width || c.height !== Graphics.height) { c.width = Graphics.width; c.height = Graphics.height; }
-        Stream._ctx.drawImage(src, 0, 0, c.width, c.height);
-        return c;
-    }
-
-    Stream.capture = function () {
-        const now = performance.now();
-        // Watchers on live video (video.js) need nothing from here.
-        const ids = Array.from(Stream.watchers).filter((id) => !(Stream.onVideo && Stream.onVideo.has(id)));
-        const clip = Clip.failed ? [] : ids.filter((id) => Clip.want.has(id));
-        if (clip.length) clipFrame(clip, now); else if (Clip.enc) clipStop();
-        const stills = ids.filter((id) => clip.indexOf(id) < 0 && roomFor(id, now, STILLS_AHEAD));
-        if (stills.length) stillFrame(stills, now);
-    };
-
-    function clipStart() {
-        if (Clip.enc && (Clip.w !== Graphics.width || Clip.h !== Graphics.height)) clipStop();
-        if (Clip.enc || Clip.failed) return !!Clip.enc;
-        try {
-            Clip.enc = new VideoEncoder({ output: clipOut, error: clipFail });
-            Clip.enc.configure(clipConfig(Clip.w = Graphics.width, Clip.h = Graphics.height));
-        } catch (e) { clipFail(e); }
-        Clip.key = true;
-        return !!Clip.enc;
-    }
-    function clipStop() {
-        if (Clip.enc) { try { Clip.enc.close(); } catch (e) { /* already closed */ } }
-        Clip.enc = null;
-    }
-    function clipFail(e) {
-        Coop.note('video encoder failed, sending stills: ' + (e && e.message || e));
-        clipStop();
-        Clip.failed = true;
-    }
-
-    function clipFrame(ids, now) {
-        if (!clipStart() || Clip.enc.encodeQueueSize > 1) return;
-        // The link sets the pace: no picture is made while nobody has room for it.
-        const room = ids.filter((id) => roomFor(id, now, clipAhead()));
-        if (!room.length) return;
-        // Everyone keeps step with the slowest line. A watcher passed over has to
-        // wait for a whole picture, and on a slow line (a whole picture can be more
-        // than its share in flight) that came about once a second: one picture a
-        // second to watch. Only a line gone quiet for a second is passed over:
-        // one that has answered nothing in that time (a new one gets a second to start).
-        if (room.length < ids.length && ids.some((id) => room.indexOf(id) < 0 && now - (outOf(id).ackAt || outOf(id).made) < 1000)) return;
-        // A watcher who missed pictures starts again from a whole one.
-        let key = Clip.key || (room.some((id) => Clip.need.has(id)) && now - Clip.keyAt > 1000);
-        if (key) { Clip.key = false; Clip.keyAt = now; }
-        const ts = Clip.ts = Math.max(Date.now() * 1000, Clip.ts + 1);
-        const frame = new VideoFrame(grab(now), { timestamp: ts });
-        try { Clip.enc.encode(frame, { keyFrame: key }); } catch (e) { clipFail(e); } finally { frame.close(); }
-    }
-
-    // Each piece: [key 1 byte][number 4][time taken 8][video].
-    function clipOut(chunk) {
-        const key = chunk.type === 'key';
-        if (key) Clip.keys = (Clip.keys || 0) + 1;
-        const buf = new ArrayBuffer(chunk.byteLength + 13);
-        const view = new DataView(buf);
-        view.setUint8(0, key ? 1 : 0);
-        view.setUint32(1, ++Clip.seq);
-        view.setFloat64(5, chunk.timestamp / 1000);
-        chunk.copyTo(new Uint8Array(buf, 13));
-        const now = performance.now();
-        for (const id of Clip.want) {
-            if (!Stream.watchers.has(id) || (Stream.onVideo && Stream.onVideo.has(id))) continue;
-            if (Clip.need.has(id) && !key) continue;
-            // Made when everyone had room, so it goes to everyone: holding one back
-            // for a fuller line would cost them a whole new picture, many times its size.
-            if (send(CLIP, id, buf, now, 'c' + Clip.seq, !key)) Clip.need.delete(id); else Clip.need.add(id);
-        }
-    }
-
-    Coop.on('to:vcan', function (msg) {
-        if (msg.c === CLIP_CODEC && !Clip.failed) { Clip.want.add(msg.from); Clip.need.add(msg.from); Clip.key = true; } else Clip.want.delete(msg.from);
-    });
-    Coop.on('to:vkey', function (msg) {
-        const out = Stream._out.get(msg.from);
-        if (out) { out.bytes = 0; out.q.length = 0; }
-        Clip.need.add(msg.from);
-    });
-
-    function stillFrame(targets, now) {
-        if (Stream._busy) return;
-        // A link that cannot keep up gets fewer, lighter frames rather
-        // than a growing queue of stale ones.
-        const backlog = Coop._ws ? Coop._ws.bufferedAmount : 0;
-        const slow = backlog > 250000;
-        // A watcher's key press is answered with a picture at once.
-        if (!Stream._urgent && now - Stream._last < (slow ? FRAME_GAP * 2.5 : FRAME_GAP)) return;
-        Stream._urgent = false;
-        Stream._last = now;
-        const quality = slow ? 0.4 : 0.55;
-        const c = grab(now);
-        Stream._busy = true;
-        const grabbedAt = Date.now();
-        c.toBlob(function (blob) {
-            if (!blob) { Stream._busy = false; return; }
-            blob.arrayBuffer().then(function (jpeg) {
-                Stream._busy = false;
-                // The time the picture was taken rides behind the image data
-                // (decoders ignore it); the lag meter and tests read it.
-                const buf = new ArrayBuffer(jpeg.byteLength + 8);
-                new Uint8Array(buf).set(new Uint8Array(jpeg));
-                new DataView(buf).setFloat64(jpeg.byteLength, grabbedAt);
-                const at = performance.now();
-                for (const id of targets) if (Stream.watchers.has(id)) send(FRAME, id, buf, at, 'f' + grabbedAt);
-            }, function () { Stream._busy = false; });
-        }, 'image/jpeg', quality);
-    }
-
-    // Capture only on frames the engine actually drew; the WebGL buffer is
-    // gone once the browser has presented it.
-    const _render = Graphics.render;
-    Graphics.render = function (stage) {
-        _render.call(this, stage);
-        if (this._rendered || Viewer.active) Stream.capture();
-    };
-
-    // Sound is not in the picture, so the calls that make it are replayed on
-    // the watcher's machine from their own copy of the files.
-    const AUDIO_CALLS = ['playBgm', 'stopBgm', 'fadeOutBgm', 'fadeInBgm', 'playBgs', 'stopBgs', 'fadeOutBgs', 'fadeInBgs',
-        'playMe', 'stopMe', 'fadeOutMe', 'playSe', 'stopSe', 'playStaticSe'];
-    for (const name of AUDIO_CALLS) {
-        const orig = AudioManager[name];
-        AudioManager[name] = function () {
-            const top = Stream._audioDepth === 0;
-            Stream._audioDepth++;
-            try { return orig.apply(this, arguments); } finally {
-                Stream._audioDepth--;
-                if (top && Stream.watchers.size && !Viewer.active) {
-                    const args = Array.prototype.slice.call(arguments);
-                    for (const id of Stream.watchers) Coop.sendTo(id, 'baud', { f: name, a: args });
-                }
-            }
-        };
-    }
-
-    //=========================================================================
-    // Watching someone else's screen
-    //=========================================================================
-
-    const Viewer = Coop.viewer = { active: false, from: 0, el: null, ctx: null, _seq: 0, _drawn: 0, frames: 0, _savedBgm: null, _savedBgs: null };
-
-    Viewer.show = function (fromId) {
-        if (!Viewer.el) {
-            const el = document.createElement('canvas');
-            el.id = 'coop-view';
-            el.style.zIndex = 5;
-            el.style.background = '#000';
-            document.body.appendChild(el);
-            Viewer.el = el;
-            Viewer.ctx = el.getContext('2d', { alpha: false });
-        }
-        Viewer.el.width = Graphics.width;
-        Viewer.el.height = Graphics.height;
-        Viewer.ctx.fillStyle = '#000';
-        Viewer.ctx.fillRect(0, 0, Graphics.width, Graphics.height);
-        Graphics._centerElement(Viewer.el);
-        Viewer.el.style.display = '';
-        if (!Viewer.active) {
-            Viewer._savedBgm = AudioManager.saveBgm();
-            Viewer._savedBgs = AudioManager.saveBgs();
-        }
-        Viewer.active = true;
-        Viewer.from = fromId;
-        Viewer.frames = 0;
-        Viewer.lastFrameAt = Date.now();
-        Viewer.clip = false;
-        decStop();
-        if (canDecode) Coop.sendTo(fromId, 'vcan', { c: CLIP_CODEC });
-    };
-
-    Viewer.hide = function () {
-        if (!Viewer.active) return;
-        Viewer.active = false;
-        Viewer.from = 0;
-        decStop();
-        if (Viewer.el) Viewer.el.style.display = 'none';
-        AudioManager.stopMe();
-        AudioManager.stopSe();
-        if (Viewer._savedBgm) AudioManager.replayBgm(Viewer._savedBgm); else AudioManager.stopBgm();
-        if (Viewer._savedBgs) AudioManager.replayBgs(Viewer._savedBgs); else AudioManager.stopBgs();
-    };
-
-    const _updateAllElements = Graphics._updateAllElements;
-    Graphics._updateAllElements = function () {
-        _updateAllElements.call(this);
-        if (Viewer.el) Graphics._centerElement(Viewer.el);
-    };
-
-    // Video through the relay (Clip, above).
-    const Dec = { dec: null, from: 0, seq: 0, waiting: true, askedAt: 0 };
-    let canDecode = false;
-    if (window.VideoDecoder) VideoDecoder.isConfigSupported({ codec: CLIP_CODEC, optimizeForLatency: true }).then(function (r) { canDecode = !!r.supported; }, function () {});
-
-    function decStop() {
-        if (Dec.dec) { try { Dec.dec.close(); } catch (e) { /* already closed */ } }
-        Dec.dec = null;
-        Dec.from = 0;
-    }
-    // Stills from here on.
-    function decFail(fromId, e) {
-        Coop.note('video decoder failed, asking for stills: ' + (e && e.message || e));
-        decStop();
-        canDecode = false;
-        Coop.sendTo(fromId, 'vcan', { c: '' });
-    }
-
-    function decStart(fromId) {
-        decStop();
-        Dec.from = fromId;
-        Dec.waiting = true;
-        const dec = Dec.dec = new VideoDecoder({
-            output: function (frame) {
-                try {
-                    if (Dec.dec !== dec || !Viewer.active || Viewer.from !== fromId || Viewer.video) return;
-                    Viewer.ctx.drawImage(frame, 0, 0, Viewer.el.width, Viewer.el.height);
-                    Viewer.clip = true;
-                    Viewer.frames++;
-                    Viewer.lastFrameAt = Date.now();
-                    if (Viewer.ages) Viewer.ages.push(Date.now() - frame.timestamp / 1000);
-                } finally { frame.close(); }
-            },
-            error: function (e) { if (Dec.dec === dec) decFail(fromId, e); },
-        });
-        dec.configure({ codec: CLIP_CODEC, optimizeForLatency: true });
-    }
-
-    Coop.onBinary(CLIP, function (fromId, buffer) {
-        if (buffer.byteLength < 14) return;
-        const view = new DataView(buffer);
-        const key = view.getUint8(0) === 1, seq = view.getUint32(1), grabbedAt = view.getFloat64(5);
-        Coop.sendTo(fromId, 'fseen', { s: seq });
-        if (!Viewer.active || fromId !== Viewer.from || Viewer.video || !canDecode) return;
-        if (Dec.from !== fromId || !Dec.dec) {
-            try { decStart(fromId); } catch (e) { decFail(fromId, e); return; }
-        }
-        // A piece missed on the way: nothing can be shown until the next whole picture.
-        if (!key && (Dec.waiting || seq !== Dec.seq + 1)) {
-            Dec.waiting = true;
-            const now = performance.now();
-            if (now - Dec.askedAt > 500) { Dec.askedAt = now; Coop.sendTo(fromId, 'vkey', {}); }
-            return;
-        }
-        Dec.waiting = false;
-        Dec.seq = seq;
-        try {
-            Dec.dec.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: grabbedAt * 1000, data: new Uint8Array(buffer, 13) }));
-        } catch (e) { Dec.waiting = true; }
-    });
-
-    Coop.onBinary(FRAME, function (fromId, buffer) {
-        const grabbedAt = buffer.byteLength > 8 ? new DataView(buffer).getFloat64(buffer.byteLength - 8) : 0;
-        Coop.sendTo(fromId, 'fseen', { g: grabbedAt });
-        if (!Viewer.active || fromId !== Viewer.from) return;
-        const seq = ++Viewer._seq;
-        createImageBitmap(new Blob([buffer], { type: 'image/jpeg' })).then(function (bmp) {
-            if (seq > Viewer._drawn && Viewer.active) {
-                Viewer._drawn = seq;
-                Viewer.clip = false;
-                Viewer.ctx.drawImage(bmp, 0, 0, Viewer.el.width, Viewer.el.height);
-                Viewer.frames++;
-                Viewer.lastFrameAt = Date.now();
-                if (Viewer.ages && grabbedAt) Viewer.ages.push(Date.now() - grabbedAt);
-            }
-            bmp.close();
-        }, function () { /* a broken frame; the next one replaces it */ });
-    });
-
-    Coop.on('to:baud', function (msg) {
-        if (!Viewer.active || msg.from !== Viewer.from) return;
-        for (const id of Stream.watchers) Coop.sendTo(id, 'baud', { f: msg.f, a: msg.a });
-        if (msg.f === 'sync') {
-            if (msg.a[0] && msg.a[0].name) AudioManager.playBgm(msg.a[0]); else AudioManager.stopBgm();
-            if (msg.a[1] && msg.a[1].name) AudioManager.playBgs(msg.a[1]); else AudioManager.stopBgs();
-        } else if (AUDIO_CALLS.indexOf(msg.f) >= 0) {
-            AudioManager[msg.f].apply(AudioManager, msg.a);
-        }
-    });
-
-    // The watcher's keys, sent whenever they change.
-    let lastKeys = '';
-    let lastKeysAt = 0;
-    Viewer.sendKeys = function (kind) {
-        const state = {};
-        for (const name in Input._currentState) if (Input._currentState[name]) state[name] = 1;
-        const text = JSON.stringify(state);
-        const now = Date.now();
-        if (text === lastKeys && now - lastKeysAt < 500) return;
-        lastKeys = text;
-        lastKeysAt = now;
-        Coop.sendTo(Viewer.from, kind, { s: state });
-    };
+    const Stream = Coop.stream;
+    const Viewer = Coop.viewer;
 
     //=========================================================================
     // The scene a battle guest sits in
@@ -1329,9 +919,37 @@
         const out = {};
         for (const page of $gameTroop.troop().pages) {
             const c = page.conditions;
-            if (c.enemyValid && page.list.some((cmd) => cmd.code === 331 && cmd.parameters[0] === -1 && cmd.parameters[1] === 1 && cmd.parameters[3] >= 999)) out[c.enemyIndex] = c.enemyHp;
+            if (c.enemyValid && page.list.some((cmd) => (cmd.code === 331 && cmd.parameters[0] === -1 && cmd.parameters[1] === 1 && cmd.parameters[3] >= 999)
+                || (cmd.code === 333 && cmd.parameters[0] === -1 && cmd.parameters[1] === 0 && cmd.parameters[2] === 1))) {
+                out[c.enemyIndex] = Math.max(out[c.enemyIndex] || 0, c.enemyHp);
+            }
         }
         return out;
+    }
+
+    // Part index -> 'hit' when it heals back to full on any hit but one hit jams
+    // it to expose the main target (troops 73, 75, 146), 'skip' once already
+    // jammed, covered by an ally this turn, or the main target is weakened, else ''.
+    function jamRole(i, actor) {
+        const troop = $gameTroop.troop(), e = $gameTroop.members()[i];
+        if (!e || e.isHidden() || e.isDead()) return '';
+        const page = troop.pages.find((p) => p.conditions.enemyValid && p.conditions.enemyIndex === i
+            && p.conditions.enemyHp >= 99 && p.list.some((c) => c.code === 331 && c.parameters[1] === 0 && c.parameters[3] >= 999));
+        if (!page) return '';
+        if ($gameTroop.aliveMembers().some((m) => m.isStateAffected(74))) return 'skip';
+        const list = page.list;
+        for (let k = 0; k + 1 < list.length; k++) {
+            const c = list[k], next = list[k + 1];
+            if (c.code === 111 && c.parameters[0] === 0 && c.parameters[2] === 0
+                && next.code === 331 && next.parameters[1] === 0 && next.parameters[3] >= 999
+                && $gameSwitches.value(c.parameters[1])) return 'skip';
+        }
+        for (const c of list) {
+            if (c.code === 333 && c.parameters[0] === i && c.parameters[1] === 0 && e.isStateAffected(c.parameters[2])) return 'skip';
+            if (c.code === 121 && c.parameters[2] === 0 && $gameSwitches.value(c.parameters[0])) return 'skip';
+        }
+        if ($gameParty.battleMembers().some((a) => a !== actor && a._actions.some((act) => act && act.item() && act.isForOpponent() && act._targetIndex === i))) return 'skip';
+        return 'hit';
     }
 
     Coop.battleBrief = function (actor) {
@@ -1349,14 +967,17 @@
             // ends: the troop's own pages end the whole enemy when this part falls to a share of
             // its health (a guard's torso at 75%: "TORSO DESTROYED", 9999 to every part).
             enemies: $gameTroop.members().map((e, i) => {
+                if (e.isHidden()) return null;
                 const hit = Math.max(0, Math.min(1, actor.hit * (1 - e.eva)));
                 const swing = new Game_Action(actor);
                 swing.setAttack();
-                const dmg = Math.max(1, swing.evalDamageFormula(e) * swing.calcElementRate(e));
+                const dmg = Math.max(1, swing.evalDamageFormula(e) * swing.calcElementRate(e) * (swing.isPhysical() ? e.pdr : 1));
                 const at = endsAt()[i];
                 const left = at == null ? e.hp : e.hp - e.mhp * at / 100;
-                return { i, name: e.name(), how: condition(e), states: stateNames(e), hit: Math.round(hit * 100), strikes: e.enemy().actions.length > 0, inflicts: inflicts(e), ends: at != null, pullsBack: pullsBack(i), blows: Math.ceil(Math.max(1, left) / dmg) / Math.max(0.05, hit) };
-            }).filter((e) => e.how !== 'gone' || /\[/.test(e.name)),
+                const jam = jamRole(i, actor);
+                const blows = jam === 'hit' ? 1 / Math.max(0.05, hit) : Math.ceil(Math.max(1, left) / dmg) / Math.max(0.05, hit);
+                return { i, name: e.name(), how: condition(e), states: stateNames(e), hit: Math.round(hit * 100), strikes: e.enemy().actions.length > 0, inflicts: inflicts(e), ends: at != null, pullsBack: pullsBack(i), jam, blows };
+            }).filter((e) => e && (e.how !== 'gone' || /\[/.test(e.name))),
             allies: $gameParty.battleMembers().map((a, i) => ({ i, name: a.name(), player: whose(a), hp: a.hp, mhp: a.mhp, how: condition(a), states: stateNames(a) })),
             attack: { weapon: (actor.weapons()[0] || { name: 'bare hands' }).name },
             skills: actor.skills().filter((k) => k.name).map((k) => ({ id: k.id, name: k.name, usable: actor.canUse(k), about: String(k.description || '').replace(/\s+/g, ' ').trim().slice(0, 140) })),
@@ -1505,6 +1126,10 @@
     const _consumeItem = Game_Battler.prototype.consumeItem;
     Game_Battler.prototype.consumeItem = function (item) {
         withBagOf(this, () => _consumeItem.call(this, item));
+    };
+    const _tradeItemWithParty = Game_Actor.prototype.tradeItemWithParty;
+    Game_Actor.prototype.tradeItemWithParty = function (newItem, oldItem) {
+        return withBagOf(this, () => _tradeItemWithParty.call(this, newItem, oldItem));
     };
 
     // Spoils and anything else handed out as the fight ends go in the bag

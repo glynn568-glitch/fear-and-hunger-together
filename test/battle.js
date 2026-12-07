@@ -114,7 +114,7 @@ async function grabFight(a, o, drop) {
     try {
         s = await twoPlayers(8435);
         const { a, b } = s;
-        await b.evaluate(() => { $gameParty.gainItem($dataItems[1], 3); });
+        await b.evaluate(() => { $gameParty.gainItem($dataItems[1], 3); $gameParty.gainItem($dataArmors[39], 1); $gameActors.actor(3).changeEquipById(5, 39); });
         await a.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopSpectate, 10000, 'B pulled into the fight');
         await waitFor(a, () => BattleManager._phase === 'input' && BattleManager.actor(), 20000, 'A reaches command input');
@@ -154,6 +154,13 @@ async function grabFight(a, o, drop) {
         await sleep(300);
         st = await battle(a);
         check('B cannot act for the character A owns', st.actor === 1 && st.phase === 'input', JSON.stringify(st));
+        // Unequipping a guest's accessory mid-fight (e.g. Crow Mauler Peck / limb loss via command319)
+        // must return it to the guest's bag, not the battle owner's bag.
+        const unequip = await a.evaluate(() => {
+            $gameActors.actor(3).changeEquipById(5, 0);
+            return { owner: $gameParty.numItems($dataArmors[39]), equipped: $gameActors.actor(3).equips()[4] };
+        });
+        check('unequipping a guest\'s gear mid-fight does not drop it into the owner\'s bag', unequip.owner === 0 && !unequip.equipped, JSON.stringify(unequip));
         // A: Attack -> first target.
         await press(a, 'KeyZ'); await press(a, 'KeyZ'); await press(a, 'KeyZ');
         await waitFor(a, () => BattleManager.actor() && BattleManager.actor().actorId() === 3, 8000, 'input moves to the knight B owns');
@@ -179,11 +186,11 @@ async function grabFight(a, o, drop) {
         await waitFor(a, () => SceneManager._scene instanceof Scene_Map, 15000, 'A back on the map');
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map, 15000, 'B back on the map');
         check('the video is put away when the fight ends', await b.evaluate(() => !Coop.viewer.video && Coop.viewer.el.style.display === 'none' && document.getElementById('coop-turn').style.display === 'none'));
-        const end = await b.evaluate(() => ({ hp: $gameActors.actor(3).hp, party: $gameParty._actors.slice(), items: $gameParty.numItems($dataItems[1]), battle: !!Coop.battle, view: Coop.viewer.active }));
+        const end = await b.evaluate(() => ({ hp: $gameActors.actor(3).hp, party: $gameParty._actors.slice(), items: $gameParty.numItems($dataItems[1]), armors: $gameParty.numItems($dataArmors[39]), battle: !!Coop.battle, view: Coop.viewer.active }));
         check('the knight comes home with the wounds from the fight', end.hp === 37 && end.party.join() === '3' && !end.battle && !end.view, JSON.stringify(end));
-        check('the bag B brought comes home', end.items === 3);
-        const endA = await a.evaluate(() => ({ party: $gameParty._actors.slice(), items: $gameParty.numItems($dataItems[1]), battle: !!Coop.battle, watchers: Coop.stream.watchers.size }));
-        check('A has their own party and bag again', endA.party.join() === '1' && endA.items === 0 && !endA.battle && endA.watchers === 0, JSON.stringify(endA));
+        check('the bag B brought comes home, including gear unequipped in the fight', end.items === 3 && end.armors === 1, JSON.stringify(end));
+        const endA = await a.evaluate(() => ({ party: $gameParty._actors.slice(), items: $gameParty.numItems($dataItems[1]), armors: $gameParty.numItems($dataArmors[39]), battle: !!Coop.battle, watchers: Coop.stream.watchers.size }));
+        check('A has their own party and bag again', endA.party.join() === '1' && endA.items === 0 && endA.armors === 0 && !endA.battle && endA.watchers === 0, JSON.stringify(endA));
         // The next fight finds its pictures still on the card (10/24: every fight start on the Deck
         // drew 290+ ms, re-uploading each 2074x1382 battler sheet the map had just thrown away).
         await sleep(3000);
@@ -257,6 +264,42 @@ async function grabFight(a, o, drop) {
             gnaw.length > 1 && gnaw.every((x) => /Bleeding/.test(x) && /Infection arm/.test(x) && /Infection leg/.test(x)), JSON.stringify(gnaw));
         await a.evaluate(() => BattleManager.abort());
         await waitFor(a, () => SceneManager._scene instanceof Scene_Map, 15000, 'A back from the gnome fight');
+        // Troop 75: hidden Phase 2 parts stay hidden in Phase 1; in Phase 2, KO-ending and
+        // self-healing jam parts are flagged accurately (and ally-covered / weakened targets skipped).
+        await sleep(800);
+        await a.evaluate(() => { BattleManager.setup(75, true, true); SceneManager.push(Scene_Battle); });
+        await waitFor(a, () => BattleManager._phase === 'input' && BattleManager.actor() && $gameParty.members().length >= 2, 20000, 'A + B in troop 75');
+        const t75 = await a.evaluate(() => {
+            const actor = $gameParty.members()[0], ally = $gameParty.members()[1];
+            const p1 = Coop.battleBrief(actor).enemies;
+            $gameTroop.members()[3].transform(193);
+            $gameTroop.members()[1].appear();
+            $gameTroop.members()[2].appear();
+            for (const idx of [4, 5, 6]) { $gameTroop.members()[idx].setHp(0); $gameTroop.members()[idx].die(); }
+            const p2 = Coop.battleBrief(ally).enemies;
+            const prev = actor._actions.slice();
+            const act = new Game_Action(actor);
+            act.setAttack();
+            act.setTarget(1);
+            actor._actions = [act];
+            const allyCov = Coop.battleBrief(ally).enemies;
+            actor._actions = prev;
+            $gameTroop.members()[3].addState(74);
+            const weak = Coop.battleBrief(ally).enemies;
+            return { p1, p2, allyCov, weak };
+        });
+        const m1 = t75.p2.find((e) => e.i === 1), m2 = t75.p2.find((e) => e.i === 2), m3 = t75.p2.find((e) => e.i === 3);
+        const cov1 = t75.allyCov.find((e) => e.i === 1), cov2 = t75.allyCov.find((e) => e.i === 2);
+        const w1 = t75.weak.find((e) => e.i === 1), w2 = t75.weak.find((e) => e.i === 2), w3 = t75.weak.find((e) => e.i === 3);
+        check('hidden parts stay hidden and Phase 2 jam / KO ends are reported',
+            t75.p1.map((e) => e.i).join() === '3,4,5,6' && !t75.p2.some((e) => e.i === 0)
+            && m3 && m3.ends && m1 && m1.jam === 'hit' && m2 && m2.jam === 'hit'
+            && cov1 && cov1.jam === 'skip' && cov2 && cov2.jam === 'hit'
+            && w1 && w1.jam === 'skip' && w2 && w2.jam === 'skip' && w3 && w3.blows < m3.blows / 4,
+            JSON.stringify({ p1: t75.p1.map((e) => e.i), p2: t75.p2.map((e) => [e.i, e.ends, e.jam, Math.round(e.blows)]), cov: [cov1 && cov1.jam, cov2 && cov2.jam], weak: [w1 && w1.jam, w2 && w2.jam, w3 && Math.round(w3.blows)] }));
+        await a.evaluate(() => BattleManager.abort());
+        await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'A back from troop 75');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'B back from troop 75');
         // The night lurch leaps at the END of the turn its "lowers it's stance..." shows, every third turn while
         // both legs are on; only a guard in that very turn makes it miss (a lost coin ends the fight in its
         // scene). The brief names the leap in that turn, and B's guard counts as A's would: the game asks only

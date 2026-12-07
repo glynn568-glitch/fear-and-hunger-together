@@ -1,5 +1,5 @@
 // Step 5: events are in the same place for both players.
-const { twoPlayers, checker, sleep } = require('./common');
+const { twoPlayers, checker, sleep, waitFor } = require('./common');
 const { shot } = require('./lib');
 
 (async () => {
@@ -47,6 +47,25 @@ const { shot } = require('./lib');
         await a.evaluate(() => SceneManager.pop());
         await sleep(800);
         check('exactly one owner afterwards', (await a.evaluate(() => Coop.events.amOwner())) !== (await b.evaluate(() => Coop.events.amOwner())));
+        // Yellow Mage overworld Hurting (Map 11 EV176, switch 343) must pause for partners
+        // on the map while another player is fighting the Yellow Mage (EV39), and resume if unheld.
+        for (const p of [a, b]) await p.evaluate(() => $gamePlayer.reserveTransfer(11, 38, 63, 2, 0));
+        for (const p of [a, b]) await waitFor(p, () => $gameMap.mapId() === 11 && SceneManager._scene instanceof Scene_Map && !$gamePlayer.isTransferring(), 20000, 'on map 11');
+        await a.evaluate(() => Coop.events.sendHold(39, 'battle'));
+        await waitFor(b, () => { const h = Coop.events.holdOf(39); return h && h.k === 'battle'; }, 8000, 'B sees battle hold on Yellow Mage');
+        await b.evaluate(() => {
+            for (const id of [248, 249, 250, 251, 344]) $gameSwitches.setValue(id, false);
+            $gameSwitches.setValue(242, true);
+            $gameSwitches.setValue(343, true);
+        });
+        await sleep(3000);
+        const whileHeld = await b.evaluate(() => [248, 249, 250, 251].filter((id) => $gameSwitches.value(id)));
+        check('Yellow Mage overworld Hurting pauses for a partner while someone fights the mage', whileHeld.length === 0, JSON.stringify(whileHeld));
+        await a.evaluate(() => Coop.events.sendHold(39, null));
+        await waitFor(b, () => !Coop.events.holdOf(39), 8000, 'B sees Yellow Mage hold released');
+        const cutAfter = await waitFor(b, () => [248, 249, 250, 251].some((id) => $gameSwitches.value(id)), 8000, 'Hurting resumes once fight hold ends').then(() => true, () => false);
+        await b.evaluate(() => $gameSwitches.setValue(343, false));
+        check('Yellow Mage overworld Hurting resumes once the fight hold ends without a kill', cutAfter);
         console.log('screenshot', await shot(b, 'events-b'));
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(s ? [s.a, s.b] : []);

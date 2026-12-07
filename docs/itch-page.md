@@ -2,49 +2,56 @@
 
 **Title:** Fear & Hunger Together
 **Project URL:** fear-and-hunger-together
-**Short description (tagline):** Co-op for Fear & Hunger: up to four friends in one dungeon, AI partner optional. Free fan mod.
-**Classification:** Game mod. **Kind:** Downloadable. **Release status:** In development (0.1 beta).
-**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.1.0.zip`, Windows.
+**Short description (tagline):** Co-op for Fear & Hunger: up to four friends in one dungeon, with an optional AI partner. Free fan mod.
+**Classification:** Game mod. **Kind:** Downloadable. **Release status:** In development (v2).
+**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.0.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.0-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
 **Genre:** Role Playing. **Tags:** co-op, multiplayer, horror, dark-fantasy, mod, rpg-maker, fear-and-hunger, ai.
-**AI generation disclosure:** Yes. Code, Text and Graphics: the mod was written with Claude (Anthropic's AI), and the AI partner writes its lines while you play. The icon was drawn by Claude as code; no image generator was used. The game's own art is Miro Haverinen's.
+**AI generation disclosure:** Yes. Code, Text and Graphics: AI coding tools helped build the mod and generate its simple code-drawn icon (no image generator was used), and the optional AI partner writes its own dialogue while you play. All game art belongs to Miro Haverinen.
 **Cover image:** `dist/press/cover-itch.png` (1260x1000; shown at 630x500).
 **Screenshots, in this order:** one-fight, a-friends-view, ai-partner, dead-and-watching, together-panel, flesh-room (`dist/press/`, full size).
-**Links:** Source and bug reports: https://github.com/glynn568-glitch/fear-and-hunger-together
+**Links:** Source, issue tracker & Code signing policy (`docs/code-signing.md`): https://github.com/glynn568-glitch/fear-and-hunger-together
 
 ---
 
 ## Description
 
-Co-op for **Fear & Hunger** (the first game). Up to four players share one dungeon as separate characters: split up or stick together, fight side by side, and drag each other back from death at the ritual circles.
+Play **Fear & Hunger** (the first game) together with up to 4 players in one shared dungeon. Stick in one party line or explore separate rooms at the same time, fight side by side, and bring fallen friends back at ritual circles.
 
-**Early access.** Expect bugs. Report them and I'll fix them fast.
+An optional AI partner is built in for solo runs or open slots. It plays an unclaimed character, follows orders, manages its own hunger and wounds, fights its own turns, and can chat through an AI service or local model you connect (or play offline using built-in rules).
 
-Made for playing with friends. If nobody's free, or you want a fourth, you can call in an AI partner. It only shows up when you ask. It takes whichever character nobody has and lives under the same rules you do: it fights its own turns, gets hungry, binds its own wounds, takes orders, and talks in character.
+**Free fan mod, not made or endorsed by Miro Haverinen.** No game files or assets are included. Every player needs their own copy of *Fear & Hunger* (Steam or itch.io), and your game folder is never modified. Screenshots show *Fear & Hunger* (c) Miro Haverinen.
 
-**Free. A fan mod, not made or endorsed by Miro Haverinen.** None of the game's files are included: every player needs their own copy of Fear & Hunger (Steam or itch), and nothing in the game's folder is changed. The screenshots show Fear & Hunger, which belongs to Miro Haverinen.
+### How to start
 
-### Starting
+1. Download and unzip the build for your OS, or launch through the itch app.
+2. **Windows:** Run **Fear & Hunger Together.exe** (a single ~4.7 MB app; your browser opens automatically).
+   **Linux / Steam Deck:** Run `play.sh` (add `play.sh` as a Non-Steam Game to launch from Steam Game Mode).
+3. On the title screen, open **Together**:
+   - **Host online** for a 6-character **room code** and shareable invite link (`Hide my IP address` is on by default).
+   - **Join a friend** with their room code or invite link.
+4. Pick a character (or load a save in the lobby) and start together.
 
-1. Unzip anywhere, or install with the itch app and press Launch.
-2. Double-click **Fear & Hunger Together**. The game opens in its own window.
-3. On the title screen, **Together**: host online and send your friends the link, or paste theirs. **AI partner**: call one in.
+*First-launch Windows notice:* Because the executable is currently unsigned, SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**. See our [Code signing policy](https://github.com/glynn568-glitch/fear-and-hunger-together/blob/main/docs/code-signing.md) for build details.
 
-Windows may say "Windows protected your PC" the first time, because the program isn't signed. Click **More info**, then **Run anyway**.
+*Updating from v1:* v2 stores saves and settings in `%APPDATA%\FearAndHungerTogether` on Windows (`~/.local/share/fh-together` on Linux) and imports existing v1 saves automatically without overwriting them. The final v1 build (`0.1.24`) stays available below as a fallback download.
 
-### How it plays
+### Features
 
-- **Fights:** whoever touches the enemy starts the fight; anyone nearby is pulled in, and each player commands their own character.
-- **Death:** you watch through a living partner's eyes. They can call you back at a ritual circle. If everyone dies, the run is over.
-- **Bags** are your own. An emptied chest is empty for everyone. **Four characters** between all of you, as in the game.
-- **Saves:** sleeping in a bed saves everyone.
+- **Shared or Split Exploration:** Roam separate floors or join a partner's party line (`Enter` / `A`) to transition through doors and enter battles together.
+- **Co-op Combat:** Whoever touches an enemy hosts the fight while nearby teammates stream the battle and command their own characters.
+- **Death & Revival:** Fallen players spectate living teammates and can be revived at ritual circles (or with two Soul Stones when **Balance changes** is on).
+- **Personal Bags, Shared World:** Inventories stay personal, bed saves keep matching local copies for everyone so any teammate can host next time, and world progress stays synced.
+- **Host Run Options** (in **Together** and Options): **Instanced loot**, **Balance changes**, and **Hexen anywhere** (`H` key or pause menu icon, with full mouse support).
+- **Controller & Steam Deck Ready:** Full gamepad navigation across menus, lobby cards, battle prompts, and UI panels.
 
-### What you need
+### Requirements
 
-- Fear & Hunger on Steam or itch, for every player, the same version (the mod checks).
-- Windows, with Edge or Chrome.
-- The first time you host online, the mod downloads Cloudflare's tunnel program (about 55 MB) from Cloudflare's official releases and checks it against their published checksum.
-- Optional, for an AI partner that talks: Claude Code, Codex (ChatGPT login) or Grok Build signed in on this PC, an API key from Anthropic, xAI (Grok), OpenAI, Google (Gemini) or OpenRouter, Hermes Agent (SuperGrok or Nous Portal), or a local model in Ollama or LM Studio. Pick it in the game. Without one it still follows, fights and takes orders typed in plain words.
+- A legitimate PC copy of **Fear & Hunger** (Steam or itch.io) on every player's PC, matching versions.
+- **Windows:** Edge, Chrome, Brave, or Opera installed.
+- **Linux / Steam Deck:** Chrome, Chromium, Edge, or Brave (Flatpak or native) plus internet on first run to fetch Node.js if missing.
+- **Online hosting (without a custom relay):** Downloads `cloudflared` automatically on first host, checked against Cloudflare's published checksum.
+- **Optional talking AI partner:** Claude Code, Codex, Grok Build, an API key (Anthropic, xAI Grok, OpenAI, Google Gemini, OpenRouter, Hermes Agent), or Ollama / LM Studio. Works offline with no AI account using built-in tactics.
 
-### Bugs
+### Bug Reports
 
-Press **Ctrl+Shift+B** in game and paste it into a GitHub report. It leaves out your link keys and Windows user name. I fix reports as fast as I can.
+Press **Ctrl+Shift+B** in-game (or click **Copy a bug report** in **Together**) and open an issue on GitHub: https://github.com/glynn568-glitch/fear-and-hunger-together. Invite keys, API keys, and your Windows username are scrubbed automatically.

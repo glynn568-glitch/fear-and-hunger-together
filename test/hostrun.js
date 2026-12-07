@@ -73,9 +73,10 @@ function balanceSwing() {
         let s = await pair(browser, 8498, {});
         let { a, b } = s;
         pages.push(a, b);
-        // With the lobby (client/lobby.js) the friend's menu has no run to choose: that is the host's.
-        const lines = await b.evaluate(() => SceneManager._scene._commandWindow._list.map((c) => c.name).join('|'));
-        check('the friend\'s title leaves the run to the host', /^As: [^|]*\|Together$/.test(lines) && /Ann/.test(await hud(b)), lines + ' / ' + await hud(b));
+        // With the lobby (client/lobby.js) the friend's modal leaves the run choice to the host.
+        await waitFor(b, () => Coop.lobby && Coop.lobby.isOpen(), 10000, 'friend lobby modal');
+        const lobB = await b.evaluate(() => ({ runText: (document.querySelector('#coop-lobby [data-part=run]') || {}).textContent || '', hasHostRunBtn: !!document.querySelector('#coop-lobby [data-run], #coop-lobby [data-save-slot]') }));
+        check('the friend\'s title leaves the run to the host', /Waiting for Ann to choose a run/.test(lobB.runText) && !lobB.hasHostRunBtn && /Ann/.test(await hud(b)), JSON.stringify(lobB) + ' / ' + await hud(b));
         check('the host\'s does not', !/sets the run/.test(await hud(a)), await hud(a));
         await friendEnters(b);
         await waitFor(b, () => Coop.world.hostWait === 'Ann', 10000, 'the friend is told to wait');
@@ -194,6 +195,91 @@ function balanceSwing() {
             flip.listed === false && flip.choice === false && flip.run === true && still.run === true
             && still.bleed > 0.25 && still.bleed < 0.45 && still.stun > 0.05 && still.stun < 0.2 && still.hrg === -0.05 && still.stone === 115,
             JSON.stringify({ flip, still }));
+        const hexOffBefore = await b.evaluate(() => ({ rule: Coop.rules.hexen, opened: Coop.openHexen(), busy: !!$gameMap.isEventRunning() }));
+        check('Hexen anywhere is off by default and does not open on H', hexOffBefore.rule === false && hexOffBefore.opened === false && hexOffBefore.busy === false, JSON.stringify(hexOffBefore));
+        await b.evaluate(() => { SceneManager.push(Scene_Menu); });
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Menu && SceneManager._scene._commandWindow && SceneManager._scene._commandWindow.active, 8000, 'menu opens while Hexen off');
+        const menuOff = await b.evaluate(() => {
+            const has = SceneManager._scene._commandWindow._list.some((c) => c.symbol === 'coopHexen');
+            SceneManager.pop();
+            return has;
+        });
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive(), 8000, 'back from menu while Hexen off');
+        const aSelfBefore = await a.evaluate(() => Object.keys($gameSelfSwitches._data).sort());
+        await a.evaluate(() => { ConfigManager.coopHexen = true; ConfigManager.save(); });
+        await waitFor(b, () => Coop.rules.hexen === true, 5000, 'joiner hears Hexen anywhere on');
+        await b.keyboard.press('h');
+        const hexPrompt = await waitFor(b, () => window.$gameMessage && $gameMessage.isChoice() && SceneManager._scene && SceneManager._scene._messageWindow && SceneManager._scene._messageWindow._choiceWindow && SceneManager._scene._messageWindow._choiceWindow.active, 5000, 'Hexen choice prompt open').then(() => true, () => false);
+        let hexOpened = false, hexClosed = false, hexMouse = null, rightClosed = false;
+        if (hexPrompt) {
+            await b.evaluate(() => {
+                const w = SceneManager._scene._messageWindow._choiceWindow;
+                w.select(0);
+                w.processOk();
+            });
+            hexOpened = await waitFor(b, () => window.$gameSwitches && $gameSwitches.value(1210) && $gameSwitches.value(1212) && $gameSwitches.value(1213), 12000, 'Hexen table open').then(() => true, () => false);
+            if (hexOpened) {
+                const pt = await b.evaluate(() => {
+                    const r = Graphics._canvas.getBoundingClientRect();
+                    return {
+                        x: r.left + 410 * (r.width / Graphics.width),
+                        y: r.top + 139.5 * (r.height / Graphics.height),
+                        missX: r.left + 8 * (r.width / Graphics.width),
+                        missY: r.top + 8 * (r.height / Graphics.height),
+                    };
+                });
+                await b.mouse.move(pt.x, pt.y);
+                await sleep(200);
+                hexMouse = await b.evaluate(() => ({ v166: $gameVariables.value(166), cur: Graphics._canvas.style.cursor }));
+                await b.mouse.move(pt.missX, pt.missY);
+                await sleep(120);
+                hexMouse.offCur = await b.evaluate(() => Graphics._canvas.style.cursor);
+                await b.mouse.click(pt.x, pt.y, { button: 'right' });
+                rightClosed = await waitFor(b, () => window.$gameSwitches && !$gameSwitches.value(1210) && !$gameMap.isEventRunning() && !(Coop._localEvents && Coop._localEvents.size) && !$gameSwitches.value(410) && !$gameSwitches.value(202), 10000, 'Hexen closed by right-click').then(() => true, () => false);
+            }
+            if (!rightClosed) {
+                await b.keyboard.down('Escape');
+                await sleep(180);
+                await b.keyboard.up('Escape');
+                hexClosed = await waitFor(b, () => window.$gameSwitches && !$gameSwitches.value(1210) && !$gameMap.isEventRunning() && !(Coop._localEvents && Coop._localEvents.size) && !$gameSwitches.value(410) && !$gameSwitches.value(202), 10000, 'Hexen table closed cleanly').then(() => true, () => false);
+            } else {
+                hexClosed = true;
+            }
+        }
+        await b.evaluate(() => { SceneManager.push(Scene_Menu); });
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Menu && SceneManager._scene._commandWindow && SceneManager._scene._commandWindow.active, 8000, 'menu opens while Hexen on');
+        const menuOn = await b.evaluate(() => {
+            const w = SceneManager._scene._commandWindow;
+            const entry = w._list.find((c) => c.symbol === 'coopHexen');
+            if (!entry) { SceneManager.pop(); return { has: false }; }
+            w.selectSymbol('coopHexen');
+            w.callOkHandler();
+            return { has: true, enabled: !!entry.enabled };
+        });
+        let menuPrompt = false, menuClosed = false;
+        if (menuOn.has) {
+            menuPrompt = await waitFor(b, () => SceneManager._scene instanceof Scene_Map && window.$gameMessage && $gameMessage.isChoice() && SceneManager._scene._messageWindow && SceneManager._scene._messageWindow._choiceWindow && SceneManager._scene._messageWindow._choiceWindow.active, 8000, 'Hexen choice opens from menu').then(() => true, () => false);
+            if (menuPrompt) {
+                await b.evaluate(() => {
+                    const w = SceneManager._scene._messageWindow._choiceWindow;
+                    w.select(2);
+                    w.processOk();
+                });
+                menuClosed = await waitFor(b, () => !$gameMap.isEventRunning() && !(Coop._localEvents && Coop._localEvents.size), 8000, 'menu Hexen closes cleanly').then(() => true, () => false);
+            }
+        }
+        const aSelfAfter = await a.evaluate(() => Object.keys($gameSelfSwitches._data).sort());
+        await a.evaluate(() => { ConfigManager.coopHexen = false; ConfigManager.save(); });
+        await waitFor(b, () => Coop.rules.hexen === false, 5000, 'joiner hears Hexen anywhere off');
+        check('Hexen anywhere opens on H, exits cleanly, and keeps self-switches private',
+            hexPrompt && hexOpened && hexClosed && JSON.stringify(aSelfAfter) === JSON.stringify(aSelfBefore),
+            JSON.stringify({ hexPrompt, hexOpened, hexClosed, aSelfBefore, aSelfAfter }));
+        check('Hexen anywhere also appears in the pause menu for controller/Deck users and opens cleanly',
+            !menuOff && menuOn.has && menuOn.enabled && menuPrompt && menuClosed,
+            JSON.stringify({ menuOff, menuOn, menuPrompt, menuClosed }));
+        check('Hexen Table supports mouse hover selection and right-click exit',
+            !!(hexMouse && hexMouse.v166 === 3 && hexMouse.cur === 'pointer' && hexMouse.offCur === '' && rightClosed),
+            JSON.stringify({ hexMouse, rightClosed, hexClosed }));
         await s.close();
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(pages);

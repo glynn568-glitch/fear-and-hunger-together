@@ -32,11 +32,20 @@
         return taken;
     };
 
-    // Only the choice of which page an event shows sees the other players'
-    // characters as taken; the game's own "who am I" branches do not.
+    // Only an invisible page whose sole condition is INITIAL_* hides a taken
+    // protagonist's wandering double (or its encounter tile). Compound pages
+    // that pair another switch with INITIAL_* (e.g. map 143 EV166, map 86 EV4)
+    // pick this player's own variant and must not see a partner's switch.
+    function isTakenHidePage(page) {
+        const c = page && page.conditions;
+        if (!c || !c.switch1Valid || c.switch2Valid || c.variableValid || c.selfSwitchValid || c.itemValid || c.actorValid) return false;
+        if (STARTED_AS.indexOf(c.switch1Id) < 0) return false;
+        return !(page.image && page.image.characterName);
+    }
+
     const _meetsConditions = Game_Event.prototype.meetsConditions;
     Game_Event.prototype.meetsConditions = function (page) {
-        const taken = Coop.takenCharacters();
+        const taken = isTakenHidePage(page) ? Coop.takenCharacters() : [];
         if (!taken.length) return _meetsConditions.call(this, page);
         const data = $gameSwitches._data;
         const before = taken.map((id) => data[id]);
@@ -274,7 +283,10 @@
         forgetHere();
         if (window.$gameMap && Coop.world.live) $gameMap.requestRefresh();
     });
-    Coop.on('entered', forgetHere);
+    Coop.on('entered', function () {
+        forgetHere();
+        Coop.reportPresence(true);
+    });
 
     //--- following a partner who just left ----------------------------------
     // Nobody is dragged anywhere: a trap, a hole in the floor or a teleport
@@ -290,18 +302,23 @@
     followBox.id = 'coop-follow';
     followBox.style.cssText = 'position:fixed;left:50%;bottom:16%;transform:translateX(-50%);z-index:57;pointer-events:none;display:none;'
         + 'font:17px Georgia,"Times New Roman",serif;padding:6px 16px;border:1px solid #b08a3c;background:rgba(14,9,8,0.85);color:#f2d28a;white-space:nowrap;';
-    (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(followBox));
+    const promptBox = document.createElement('div');
+    promptBox.id = 'coop-prompt';
+    (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => {
+        document.body.appendChild(followBox);
+        document.body.appendChild(promptBox);
+    });
 
     function freeToFollow() {
         const scene = SceneManager._scene;
         return Coop.world.live && !Coop.dead && !Coop.battle && scene instanceof Scene_Map && scene.isActive() && !SceneManager.isSceneChanging()
-            && !$gamePlayer.isTransferring() && !$gameMap.isEventRunning() && !$gameMessage.isBusy();
+            && !$gamePlayer.isTransferring() && $gameMap.mapId() !== 86 && !$gamePlayer.isTransparent() && !$gameMap.isEventRunning() && !$gameMessage.isBusy();
     }
 
     function followTarget() {
         if (!followOffer || Date.now() > followOffer.until) return null;
         const peer = Coop.peers.get(followOffer.id);
-        if (!peer || !peer.m || peer.m === $gameMap.mapId() || (peer.st !== 'map' && peer.st !== 'event')) return null;
+        if (!peer || !peer.m || peer.m === 86 || peer.m === $gameMap.mapId() || (peer.st !== 'map' && peer.st !== 'event')) return null;
         return peer;
     }
 
@@ -373,11 +390,36 @@
 
     setInterval(function () {
         const peer = window.$gameMap && Coop.world.live ? followTarget() : null;
-        if (!peer) { followOffer = followOffer && Date.now() <= followOffer.until && Coop.peers.has(followOffer.id) ? followOffer : null; followBox.style.display = 'none'; return; }
-        const scale = Math.max(1, Math.min(2.4, (Graphics._realScale || 1) * 0.75));
-        followBox.style.fontSize = Math.round(17 * scale) + 'px';
-        followBox.textContent = peer.name + ' has gone on. Press ' + Coop.keyName('F') + ' to follow (' + Math.ceil((followOffer.until - Date.now()) / 1000) + ')';
-        followBox.style.display = freeToFollow() ? '' : 'none';
+        let followShown = false;
+        if (!peer) {
+            followOffer = followOffer && Date.now() <= followOffer.until && Coop.peers.has(followOffer.id) ? followOffer : null;
+            followBox.style.display = 'none';
+        } else {
+            const scale = Coop.uiScale(1, 2.4, 0.75);
+            followBox.style.fontSize = Math.round(17 * scale) + 'px';
+            followBox.textContent = peer.name + ' has gone on. Press ' + Coop.keyName('F') + ' to follow (' + Math.ceil((followOffer.until - Date.now()) / 1000) + ')';
+            followShown = freeToFollow();
+            followBox.style.display = followShown ? '' : 'none';
+        }
+        const near = !followShown && !Coop.battle && (!Coop.viewer || !Coop.viewer.active)
+            && window.$dataMap && window.$gameMap && $gameMap.mapId() > 0 && window.$gamePlayer
+            && Coop.world.live && Coop.peerInReach
+            && SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive()
+            && !SceneManager.isSceneChanging() && !$gameMap.isEventRunning() && !$gameMessage.isBusy()
+            ? Coop.peerInReach() : null;
+        if (near) {
+            const scale = Coop.uiScale(1, 2.4, 0.75);
+            const actKey = Coop.keyName('Enter');
+            promptBox.style.fontSize = Math.round(15 * scale) + 'px';
+            promptBox.textContent = near.st === 'battle'
+                ? 'Press ' + actKey + ' to join ' + near.name + '\'s fight'
+                : near.bot
+                    ? near.name + ' \u00b7 ' + actKey + ' Act \u00b7 ' + Coop.keyName('Y') + ' Talk'
+                    : near.name + ' \u00b7 ' + actKey + ' Trade / Heal / Party';
+            promptBox.style.display = 'block';
+        } else {
+            promptBox.style.display = 'none';
+        }
     }, 200);
 
     document.addEventListener('keydown', function (e) {
@@ -505,9 +547,11 @@
 
     // The other player standing on, or directly in front of, this player.
     Coop.peerInReach = function () {
+        if (!window.$dataMap || !window.$gameMap || !$gameMap.mapId() || !window.$gamePlayer) return null;
+        if ($gameMap.mapId() === 86 || $gamePlayer.isTransparent()) return null;
         const x = $gamePlayer.x, y = $gamePlayer.y, d = $gamePlayer.direction();
         const fx = $gameMap.roundXWithDirection(x, d), fy = $gameMap.roundYWithDirection(y, d);
-        return Coop.peersHere().find((p) => (p.x === x && p.y === y) || (p.x === fx && p.y === fy)) || null;
+        return Coop.peersHere().find((p) => !p.tr && ((p.x === x && p.y === y) || (p.x === fx && p.y === fy))) || null;
     };
 
     Coop.distanceTo = function (peer) {

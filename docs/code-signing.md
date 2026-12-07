@@ -4,11 +4,11 @@
 
 The rest of this page is the policy that would apply if signing is set up later (free code signing by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org)).
 
-Only one file in a release is signed: the launcher, `Fear & Hunger Together.exe`. The rest of the release zip is JavaScript source, data, and an unmodified Node.js runtime downloaded from nodejs.org (signed by the Node.js project, not by us).
+Only one file in a Windows release is signed: `Fear & Hunger Together.exe`, a single standalone native Rust executable compiled from `native/` with the co-op client overlays (`client/` and `tools/bot-page.js`) embedded inside it. On Linux / Steam Deck, players run `play.sh` with Node.js directly.
 
 ## How the signed file is made
 
-- The launcher is built from `tools/launcher/Launcher.cs` in this public repository, by the GitHub Actions workflow `.github/workflows/build-launcher.yml`, on GitHub-hosted runners, with the C# compiler that ships with Windows.
+- The executable is compiled from the Rust source in `native/` (and its embedded `client/` assets and `tools/bot-page.js`) in this public repository, by the GitHub Actions workflow `.github/workflows/build-launcher.yml`, on GitHub-hosted `windows-latest` runners using the stable Rust toolchain.
 - Only that workflow's output is submitted for signing. Nothing built on a personal machine is signed.
 - SignPath verifies that the submitted binary was built by that workflow from this repository.
 - The signing key is held by SignPath; the project never has it.

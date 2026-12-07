@@ -3,6 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const ROOT = path.join(__dirname, '..');
 
+const { settingsFile } = require('./paths');
+
 // A file's text as the game's own loader reads it: a UTF-8 or UTF-16 byte-order mark
 // (Notepad, PowerShell's Out-File, some editors and translation tools) is read past.
 function decodeText(buf) {
@@ -11,13 +13,27 @@ function decodeText(buf) {
     return buf.toString('utf8').replace(/^﻿/, '');
 }
 
-const SETTINGS = (() => {
+function readSettingsFile(file) {
     let text;
-    try { text = decodeText(fs.readFileSync(path.join(ROOT, 'settings.json'))); } catch (e) { return {}; }
+    try { text = decodeText(fs.readFileSync(file)); } catch (e) { return null; }
     try { return JSON.parse(text); } catch (e) {
-        console.error('settings.json could not be read, so it is ignored: ' + e.message + '\n(Backslashes in paths must be doubled: D:\\\\Games, not D:\\Games.)');
-        return {};
+        console.error(path.basename(file) + ' could not be read, so it is ignored: ' + e.message + '\n(Backslashes in paths must be doubled: D:\\\\Games, not D:\\Games.)');
+        return null;
     }
+}
+
+const ROOT_SETTINGS = path.join(ROOT, 'settings.json');
+const USER_SETTINGS = settingsFile();
+
+const SETTINGS = (() => {
+    const local = readSettingsFile(ROOT_SETTINGS) || {};
+    const user = ROOT_SETTINGS.toLowerCase() === USER_SETTINGS.toLowerCase() ? {} : (readSettingsFile(USER_SETTINGS) || {});
+    // User-data settings persist across updates; a local settings.json with "game" set overrides (portable/manual).
+    const partner = Object.assign({}, local.partner || {}, user.partner || {});
+    const merged = Object.assign({}, local, user);
+    if (local.game) merged.game = local.game;
+    if (Object.keys(partner).length) merged.partner = partner;
+    return merged;
 })();
 
 // Where the game is: FH_GAME, or "game" in settings.json, or found through
@@ -91,10 +107,11 @@ module.exports = { findGame, SETTINGS, readGameJson, decodeText };
 if (require.main === module) {
     const i = process.argv.indexOf('--set');
     if (i >= 0 && process.argv[i + 1]) {
-        const file = path.join(ROOT, 'settings.json');
-        let settings = {};
-        try { settings = JSON.parse(decodeText(fs.readFileSync(file))); } catch (e) { /* start afresh */ }
+        const local = readSettingsFile(ROOT_SETTINGS);
+        const file = (local && local.game) ? ROOT_SETTINGS : USER_SETTINGS;
+        let settings = readSettingsFile(file) || {};
         settings.game = path.resolve(process.argv[i + 1]);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, JSON.stringify(settings, null, 4) + '\n');
     } else {
         const found = findGame();

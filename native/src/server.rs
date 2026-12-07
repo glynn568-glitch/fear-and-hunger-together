@@ -1,0 +1,2754 @@
+use crate::assets::{get_client_asset, COOP_SCRIPTS};
+use crate::brain::own_hermes;
+use crate::find_game::{find_game, load_settings, validate_game};
+use crate::partners::Partners;
+use crate::paths::{app_root, data_dir, migrate_legacy, saves_dir};
+use crate::relay::{
+    parse_target, JoinTarget, OnRelayClient, RelayHost, VirtualMsg, VirtualSocket,
+};
+use crate::room::{OutMsg, Room};
+use crate::tunnel::Tunnel;
+use crate::version::{build_mapnames, fingerprint_and_hashes, mod_print, PROTOCOL_VERSION};
+use axum::body::Body;
+use axum::extract::ws::{
+    rejection::WebSocketUpgradeRejection, CloseFrame, Message as AxumWsMsg, WebSocket,
+    WebSocketUpgrade,
+};
+use axum::extract::{ConnectInfo, OriginalUri, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
+use chrono::Local;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message as TungMsg;
+
+const DOWNLOAD_URL: &str =
+    "https://github.com/glynn568-glitch/fear-and-hunger-together/releases/latest";
+const BEHIND_LIMIT: usize = 1_500_000;
+const MAX_WS_PAYLOAD: usize = 32 * 1024 * 1024;
+const MAX_STORE_BODY: usize = 64 * 1024 * 1024;
+const PING_EVERY_MS: u64 = 3000;
+const DEAD_AFTER_MS: u64 = 10_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn mime_for(ext: &str) -> &'static str {
+    match ext {
+        ".html" => "text/html; charset=utf-8",
+        ".js" => "text/javascript; charset=utf-8",
+        ".json" => "application/json; charset=utf-8",
+        ".css" => "text/css; charset=utf-8",
+        ".png" => "image/png",
+        ".jpg" | ".jpeg" => "image/jpeg",
+        ".ogg" => "audio/ogg",
+        ".m4a" => "audio/mp4",
+        ".webm" => "video/webm",
+        ".mp4" => "video/mp4",
+        ".ttf" => "font/ttf",
+        ".otf" => "font/otf",
+        ".woff" => "font/woff",
+        ".txt" | ".rpgsave" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_compressible(ext: &str) -> bool {
+    matches!(ext, ".html" | ".js" | ".json" | ".css" | ".txt")
+}
+
+// --- Logging & rotation ------------------------------------------------------
+
+struct Logger {
+    log_path: Mutex<Option<PathBuf>>,
+    file: Mutex<Option<File>>,
+    early: Mutex<Vec<String>>,
+}
+
+impl Logger {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            log_path: Mutex::new(None),
+            file: Mutex::new(None),
+            early: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn open_log(&self, path: PathBuf) {
+        let mut fg = self.file.lock().unwrap();
+        if fg.is_some() {
+            return;
+        }
+        *self.log_path.lock().unwrap() = Some(path.clone());
+        let older = |n: u32| -> PathBuf {
+            let s = path.to_string_lossy();
+            if let Some(stem) = s.strip_suffix(".log") {
+                PathBuf::from(format!("{}.{}.log", stem, n))
+            } else {
+                PathBuf::from(format!("{}.{}", s, n))
+            }
+        };
+        for n in (0..=3).rev() {
+            let src = if n == 0 { path.clone() } else { older(n) };
+            let dst = older(n + 1);
+            let _ = fs::rename(src, dst);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .ok();
+        let early_lines: Vec<String> = self.early.lock().unwrap().drain(..).collect();
+        if let Some(ref mut file) = f {
+            for line in early_lines {
+                let _ = file.write_all(line.as_bytes());
+            }
+            let _ = file.flush();
+        }
+        *fg = f;
+    }
+
+    fn log(&self, msg: &str) {
+        println!("{}", msg);
+        let stamp = Local::now().format("%H:%M:%S");
+        let line = format!("{} {}\n", stamp, msg);
+        let mut fg = self.file.lock().unwrap();
+        if let Some(ref mut file) = *fg {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.flush();
+        } else {
+            let mut eg = self.early.lock().unwrap();
+            if eg.len() < 1000 {
+                eg.push(line);
+            }
+        }
+    }
+
+    fn err(&self, msg: &str) {
+        eprintln!("{}", msg);
+        let stamp = Local::now().format("%H:%M:%S");
+        let line = format!("{} {}\n", stamp, msg);
+        let mut fg = self.file.lock().unwrap();
+        if let Some(ref mut file) = *fg {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.flush();
+        } else {
+            let mut eg = self.early.lock().unwrap();
+            if eg.len() < 1000 {
+                eg.push(line);
+            }
+        }
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        self.log_path.lock().unwrap().clone()
+    }
+}
+
+// --- Security & path helpers -------------------------------------------------
+
+fn is_loopback_host(host: &str) -> bool {
+    let re = Regex::new(r"(?i)^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$").unwrap();
+    re.is_match(host.trim())
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+fn is_host_req(remote: &SocketAddr, headers: &HeaderMap) -> bool {
+    if !header_str(headers, "x-fh-join").is_empty() {
+        return false;
+    }
+    if !header_str(headers, "cf-connecting-ip").is_empty()
+        || !header_str(headers, "x-forwarded-for").is_empty()
+    {
+        return false;
+    }
+    if !is_loopback_host(header_str(headers, "host")) {
+        return false;
+    }
+    remote.ip().is_loopback()
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    let origin = header_str(headers, "origin");
+    if origin.is_empty() {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(origin) else {
+        return false;
+    };
+    let ohost = match (u.host_str(), u.port()) {
+        (Some(h), Some(p)) => format!("{}:{}", h, p),
+        (Some(h), None) => h.to_string(),
+        _ => return false,
+    };
+    ohost.eq_ignore_ascii_case(header_str(headers, "host"))
+}
+
+fn normalize_lexical(p: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Some(clean)
+}
+
+/// Resolve a URL relative path strictly within `root`, rejecting traversal (`..`, null bytes,
+/// drive letters, or backslashes) while permitting junctions inside `root`.
+fn resolve_in(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.contains('\0') || rel.contains('\\') {
+        return None;
+    }
+    let mut joined = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains(':') {
+            return None;
+        }
+        joined.push(seg);
+    }
+    let root_clean = normalize_lexical(root)?;
+    let clean = normalize_lexical(&joined)?;
+    if !clean.starts_with(&root_clean) {
+        return None;
+    }
+    Some(clean)
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn percent_encode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn rand_key_hex() -> String {
+    let mut buf = [0u8; 8];
+    rand::rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+fn parse_query_params(uri: &axum::http::Uri) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(q) = uri.query() {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            out.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    out
+}
+
+fn url_decode_path(path: &str) -> Result<String, ()> {
+    // Decode percent-escapes strictly; fail on malformed sequences or embedded nulls.
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())? as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())? as u8;
+            let val = (hi << 4) | lo;
+            if val == 0 {
+                return Err(());
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+// --- Server shared state -----------------------------------------------------
+
+struct GzEntry {
+    mtime_ns: u128,
+    size: u64,
+    bytes: Vec<u8>,
+}
+
+struct NotesKept {
+    at: u64,
+    n: usize,
+    name: String,
+}
+
+#[derive(Clone)]
+struct LocalSocketHandle {
+    tx: mpsc::UnboundedSender<LocalSockCmd>,
+}
+
+enum LocalSockCmd {
+    Text(String),
+    Close(u16, String),
+}
+
+struct DynamicState {
+    key: String,
+    join: Option<JoinTarget>,
+    online: bool,
+    relay_host: Option<Arc<RelayHost>>,
+    offer: String,
+    offer_at: u64,
+    dropped_at: u64,
+}
+
+struct ServerState {
+    game: PathBuf,
+    data_dir: PathBuf,
+    saves_dir: PathBuf,
+    relay_url: String,
+    env_key: String,
+    fp: String,
+    build_id: String,
+    mod_id: String,
+    version: String,
+    census_stale: bool,
+    file_hashes_json: String,
+    mapnames_json: String,
+    room: Room,
+    partners: Arc<Partners>,
+    tunnel: Arc<Tunnel>,
+    logger: Arc<Logger>,
+    dyn_state: Mutex<DynamicState>,
+    local_sockets: Mutex<HashMap<u64, LocalSocketHandle>>,
+    next_local_id: AtomicU64,
+    gz_cache: Mutex<HashMap<PathBuf, GzEntry>>,
+    notes_kept: Mutex<NotesKept>,
+}
+
+impl ServerState {
+    fn allowed(&self, remote: &SocketAddr, headers: &HeaderMap, query_k: Option<&str>) -> bool {
+        let key = self.dyn_state.lock().unwrap().key.clone();
+        if key.is_empty() {
+            return is_loopback_host(header_str(headers, "host"));
+        }
+        if is_host_req(remote, headers) {
+            return true;
+        }
+        if query_k == Some(key.as_str()) {
+            return true;
+        }
+        let cookie = header_str(headers, "cookie");
+        let want = format!("fhk={}", key);
+        cookie.split(';').any(|p| p.trim() == want)
+    }
+
+    fn use_relay(&self) -> bool {
+        !self.relay_url.is_empty()
+            && env::var("FH_TUNNEL_FAKE")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+    }
+
+    fn app_state(&self) -> Value {
+        let ds = self.dyn_state.lock().unwrap();
+        let relay_code = ds
+            .relay_host
+            .as_ref()
+            .map(|r| r.code.lock().unwrap().clone())
+            .unwrap_or_default();
+        let relay_formatted = ds
+            .relay_host
+            .as_ref()
+            .map(|r| r.formatted.lock().unwrap().clone())
+            .unwrap_or_default();
+        let is_relay = !relay_code.is_empty();
+        let ready = ds.online
+            && if is_relay {
+                ds.relay_host
+                    .as_ref()
+                    .map(|r| r.ready.load(Ordering::Relaxed))
+                    .unwrap_or(false)
+            } else {
+                self.tunnel.is_ready()
+            };
+        let turl = self.tunnel.get_url();
+        let link = if ds.online {
+            if is_relay {
+                relay_formatted.clone()
+            } else if !turl.is_empty() {
+                format!("{}/?k={}", turl, ds.key)
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let mode = if ds.join.is_some() {
+            "joined"
+        } else if ds.online {
+            "online"
+        } else {
+            "local"
+        };
+        let code = if is_relay {
+            relay_formatted
+        } else {
+            String::new()
+        };
+        let joined = ds
+            .join
+            .as_ref()
+            .map(|j| j.link().to_string())
+            .unwrap_or_default();
+        json!({
+            "mode": mode,
+            "link": link,
+            "code": code,
+            "relay": is_relay,
+            "ready": ready,
+            "joined": joined,
+            "private": self.room.is_relay_only(),
+            "offer": ds.offer,
+            "offerAt": ds.offer_at,
+            "droppedAt": ds.dropped_at,
+        })
+    }
+
+    fn broadcast_app_state(&self) {
+        let payload = json!({ "t": "appstate", "state": self.app_state() }).to_string();
+        let handles: Vec<LocalSocketHandle> =
+            self.local_sockets.lock().unwrap().values().cloned().collect();
+        for h in handles {
+            let _ = h.tx.send(LocalSockCmd::Text(payload.clone()));
+        }
+    }
+
+    fn reconnect_pages(&self) {
+        let handles: Vec<LocalSocketHandle> =
+            self.local_sockets.lock().unwrap().values().cloned().collect();
+        for h in handles {
+            let _ = h.tx.send(LocalSockCmd::Close(4003, "mode".to_string()));
+        }
+    }
+
+    fn bug_report(&self) -> String {
+        let read_lines = |p: &Path| -> Option<Vec<String>> {
+            fs::read_to_string(p)
+                .ok()
+                .map(|s| s.lines().map(|l| l.to_string()).collect())
+        };
+        let tail = |p: &Path, n: usize| -> String {
+            match read_lines(p) {
+                Some(lines) => {
+                    let start = lines.len().saturating_sub(n);
+                    lines[start..].join("\n")
+                }
+                None => "(none)".to_string(),
+            }
+        };
+        let is_meter = |l: &str| {
+            Regex::new(r"^\S+ meter ").unwrap().is_match(l)
+        };
+        let is_note = |l: &str| {
+            Regex::new(r"^\S+ note ").unwrap().is_match(l)
+        };
+        let log_lines = self.logger.path().and_then(|p| read_lines(&p));
+        let server_log = match &log_lines {
+            Some(lines) => {
+                let filtered: Vec<&str> = lines
+                    .iter()
+                    .filter(|l| !is_meter(l) && !is_note(l))
+                    .map(|s| s.as_str())
+                    .collect();
+                let start = filtered.len().saturating_sub(300);
+                filtered[start..].join("\n")
+            }
+            None => "(none)".to_string(),
+        };
+        let meters = match &log_lines {
+            Some(lines) => {
+                let filtered: Vec<&str> = lines
+                    .iter()
+                    .filter(|l| is_meter(l))
+                    .map(|s| s.as_str())
+                    .collect();
+                let start = filtered.len().saturating_sub(8);
+                let joined = filtered[start..].join("\n");
+                if joined.is_empty() {
+                    "(none yet)".to_string()
+                } else {
+                    joined
+                }
+            }
+            None => "(none)".to_string(),
+        };
+        let notes = match &log_lines {
+            Some(lines) => {
+                let filtered: Vec<&str> = lines
+                    .iter()
+                    .filter(|l| is_note(l))
+                    .map(|s| s.as_str())
+                    .collect();
+                let start = filtered.len().saturating_sub(150);
+                let joined = filtered[start..].join("\n");
+                if joined.is_empty() {
+                    "(none yet)".to_string()
+                } else {
+                    joined
+                }
+            }
+            None => "(none)".to_string(),
+        };
+        let base_data = if env::var("FH_SAVES").is_ok() {
+            self.saves_dir
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.data_dir.clone())
+        } else {
+            self.data_dir.clone()
+        };
+        let launcher_log = tail(&base_data.join("launcher.log"), 40);
+        let st = self.app_state();
+        let mode = st.get("mode").and_then(|x| x.as_str()).unwrap_or("local");
+        let priv_s = if self.room.is_relay_only() {
+            ", private"
+        } else {
+            ""
+        };
+        let iso = Local::now().to_rfc3339();
+        let mut text = vec![
+            format!(
+                "Fear & Hunger Together {} (mod {}), game build {} ({})",
+                self.version, self.mod_id, self.build_id, self.fp
+            ),
+            format!(
+                "mode: {}{}; players here: {}",
+                mode,
+                priv_s,
+                self.room.peer_count()
+            ),
+            format!("Native {} {}, {}", env::consts::OS, env::consts::ARCH, iso),
+            String::new(),
+            "--- server log (end) ---".to_string(),
+            server_log,
+            String::new(),
+            "--- meters (latest) ---".to_string(),
+            meters,
+            String::new(),
+            "--- players' notes (end) ---".to_string(),
+            notes,
+            String::new(),
+            "--- launcher log (end) ---".to_string(),
+            launcher_log,
+        ]
+        .join("\n");
+
+        if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+            let h = home.to_string_lossy();
+            if !h.is_empty() {
+                text = text.replace(h.as_ref(), "~");
+            }
+        }
+        text = Regex::new(r"([?&]k=)[0-9a-zA-Z]+")
+            .unwrap()
+            .replace_all(&text, "${1}(key)")
+            .into_owned();
+        text = Regex::new(r"fhk=[0-9a-zA-Z]+")
+            .unwrap()
+            .replace_all(&text, "fhk=(key)")
+            .into_owned();
+        text = Regex::new(r"\b(sk-[A-Za-z0-9_-]{8})[A-Za-z0-9_-]+")
+            .unwrap()
+            .replace_all(&text, "${1}(rest of key)")
+            .into_owned();
+        text = Regex::new(r"\bxai-[A-Za-z0-9_-]+")
+            .unwrap()
+            .replace_all(&text, "xai-(key)")
+            .into_owned();
+        text = Regex::new(r"\bAIza[A-Za-z0-9_-]{20,}")
+            .unwrap()
+            .replace_all(&text, "AIza(key)")
+            .into_owned();
+        text
+    }
+
+    fn link_card(&self, headers: &HeaderMap, q_k: Option<&str>) -> String {
+        let host_raw = header_str(headers, "host");
+        let host = if Regex::new(r"^[\w.\-:\[\]]+$").unwrap().is_match(host_raw) {
+            host_raw
+        } else {
+            "localhost"
+        };
+        let proto = if header_str(headers, "x-forwarded-proto") == "https"
+            || !header_str(headers, "cf-connecting-ip").is_empty()
+        {
+            "https"
+        } else {
+            "http"
+        };
+        let key = self.dyn_state.lock().unwrap().key.clone();
+        let k = if !key.is_empty() && q_k == Some(key.as_str()) {
+            format!("?k={}", key)
+        } else {
+            String::new()
+        };
+        [
+            "<meta property=\"og:type\" content=\"website\">".to_string(),
+            "<meta property=\"og:title\" content=\"Fear &amp; Hunger co-op\">".to_string(),
+            "<meta property=\"og:description\" content=\"A friend's Fear &amp; Hunger game. Each player plays from their own copy.\">".to_string(),
+            format!("<meta property=\"og:image\" content=\"{}://{}/coop/icon.png{}\">", proto, host, k),
+            "<link rel=\"icon\" href=\"coop/icon.png\">".to_string(),
+            "<meta name=\"theme-color\" content=\"#7a1f17\">".to_string(),
+        ]
+        .join("\n        ")
+    }
+
+    fn join_page(&self, headers: &HeaderMap, q_k: Option<&str>) -> String {
+        let host_raw = header_str(headers, "host");
+        let host = if Regex::new(r"^[\w.\-:\[\]]+$").unwrap().is_match(host_raw) {
+            host_raw
+        } else {
+            "localhost"
+        };
+        let proto = if header_str(headers, "x-forwarded-proto") == "https"
+            || !header_str(headers, "cf-connecting-ip").is_empty()
+        {
+            "https"
+        } else {
+            "http"
+        };
+        let key = self.dyn_state.lock().unwrap().key.clone();
+        let link = format!(
+            "{}://{}/{}",
+            proto,
+            host,
+            if key.is_empty() {
+                String::new()
+            } else {
+                format!("?k={}", key)
+            }
+        );
+        let card = self.link_card(headers, q_k);
+        let esc_link = html_escape(&link);
+        let enc_link = percent_encode(&link);
+        format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+            <title>Fear &amp; Hunger co-op</title>\n\
+            {card}\n\
+            <style>\n\
+            body {{ background: #120c0b; color: #d9cbb8; font: 17px/1.5 Georgia, serif; margin: 0; padding: 48px 16px; }}\n\
+            main {{ max-width: 34em; margin: 0 auto; }}\n\
+            h1 {{ color: #c9442f; font-weight: normal; font-size: 26px; margin: 0 0 18px; }}\n\
+            ol {{ padding-left: 1.3em; }} li {{ margin: 6px 0; }}\n\
+            input {{ width: 100%; box-sizing: border-box; background: #1e1513; color: #f0e4d2; border: 1px solid #5a2a20; padding: 10px; font: 15px monospace; }}\n\
+            </style></head><body><main>\n\
+            <h1>A friend is hosting Fear &amp; Hunger</h1>\n\
+            <p>You play from your own copy of the game (Steam or itch).</p>\n\
+            <ol>\n\
+            <li>Get <a href=\"{DOWNLOAD_URL}\" style=\"color:#e0a27a\">Fear &amp; Hunger Together</a> (free) and run it once.</li>\n\
+            <li>Press the button below, or pick <b>Together</b> on the title screen and paste this link:</li>\n\
+            </ol>\n\
+            <input readonly value=\"{esc_link}\" onclick=\"this.select()\">\n\
+            <p style=\"margin-top:22px\"><a id=\"open\" href=\"fhtogether://join?link={enc_link}\" style=\"display:inline-block;background:#5a2018;border:1px solid #a0533c;color:#f0e4d2;padding:10px 18px;text-decoration:none\">Open in Fear &amp; Hunger Together</a></p>\n\
+            <p style=\"color:#9d8f7a;font-size:15px\">Already have it? The button opens it and offers to join.</p>\n\
+            <p id=\"hint\" style=\"display:none;color:#e0a27a;font-size:15px\">Nothing opened, or Windows asked which app to use? Then Fear &amp; Hunger Together isn't installed yet: <a href=\"{DOWNLOAD_URL}\" style=\"color:#e0a27a\">get it here</a> (free), start it once, then press the button again.</p>\n\
+            <script>document.getElementById('open').addEventListener('click', function () {{ setTimeout(function () {{ document.getElementById('hint').style.display = 'block'; }}, 3000); }});</script>\n\
+            </main></body></html>"
+        )
+    }
+
+    fn index_html(&self, headers: &HeaderMap, q_k: Option<&str>) -> Result<String, String> {
+        let mut html = fs::read_to_string(self.game.join("index.html")).map_err(|e| e.to_string())?;
+        let re_script = Regex::new(r#"(?is)<script\b[^>]*>[\s\S]*?</script>\s*"#).unwrap();
+        let re_src = Regex::new(r#"(?i)\bsrc\s*=\s*["']([^"']+)["']"#).unwrap();
+        let re_keep =
+            Regex::new(r#"^js/(libs/[\w.\-]+|rpg_\w+|plugins|main)\.js$"#).unwrap();
+        html = re_script
+            .replace_all(&html, |caps: &regex::Captures| {
+                let tag = &caps[0];
+                if let Some(m) = re_src.captures(tag) {
+                    if re_keep.is_match(&m[1]) {
+                        return tag.to_string();
+                    }
+                }
+                String::new()
+            })
+            .into_owned();
+
+        let re_icon = Regex::new(
+            r#"(?is)<link\b[^>]*\brel\s*=\s*["'](icon|apple-touch-icon)["'][^>]*>\s*"#,
+        )
+        .unwrap();
+        html = re_icon.replace_all(&html, "").into_owned();
+
+        let card = self.link_card(headers, q_k);
+        let joined = self.dyn_state.lock().unwrap().join.is_some();
+        let build_obj = json!({
+            "fp": self.fp,
+            "build": self.build_id,
+            "mod": self.mod_id,
+            "version": self.version,
+            "joined": joined,
+            "stale": self.census_stale,
+        });
+        let head_inject = format!(
+            "{}\n        <link rel=\"stylesheet\" href=\"coop/coop.css\">\n        <script>window.COOP_BUILD = {};</script>\n        <title>",
+            card, build_obj
+        );
+        html = html.replacen("<title>", &head_inject, 1);
+
+        let shim = "<script type=\"text/javascript\" src=\"coop/shim.js\"></script>\n        ";
+        let pixi_tag = "<script type=\"text/javascript\" src=\"js/libs/pixi.js\">";
+        if html.contains(pixi_tag) {
+            html = html.replacen(pixi_tag, &format!("{}{}", shim, pixi_tag), 1);
+        } else {
+            let re_pixi = Regex::new(r#"(?i)<script\b[^>]*\bsrc\s*=\s*["']js/libs/pixi\.js["'][^>]*>"#).unwrap();
+            if let Some(m) = re_pixi.find(&html) {
+                let matched = m.as_str().to_string();
+                html = html.replacen(&matched, &format!("{}{}", shim, matched), 1);
+            }
+        }
+
+        let boot = "<script type=\"text/javascript\" src=\"coop/boot.js\"></script>\n        ";
+        let main_tag = "<script type=\"text/javascript\" src=\"js/main.js\">";
+        if html.contains(main_tag) {
+            html = html.replacen(main_tag, &format!("{}{}", boot, main_tag), 1);
+        } else {
+            let re_main = Regex::new(r#"(?i)<script\b[^>]*\bsrc\s*=\s*["']js/main\.js["'][^>]*>"#).unwrap();
+            if let Some(m) = re_main.find(&html) {
+                let matched = m.as_str().to_string();
+                html = html.replacen(&matched, &format!("{}{}", boot, matched), 1);
+            }
+        }
+        Ok(html)
+    }
+
+    fn keep_notes(&self, text: &str) {
+        if text.len() < 12 {
+            return;
+        }
+        let head = &text[..12];
+        if head != "{\"t\":\"notes\"" && head != "{\"t\":\"name\"," {
+            return;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        let t = msg.get("t").and_then(|x| x.as_str()).unwrap_or("");
+        let mut nk = self.notes_kept.lock().unwrap();
+        if t == "name" {
+            nk.name = msg
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(16)
+                .collect();
+            return;
+        }
+        let Some(lines) = msg.get("lines").and_then(|x| x.as_array()) else {
+            return;
+        };
+        let now = now_ms();
+        if now.saturating_sub(nk.at) >= 60_000 {
+            nk.at = now;
+            nk.n = 0;
+        }
+        let who = if nk.name.is_empty() {
+            "this PC".to_string()
+        } else {
+            nk.name.clone()
+        };
+        for l in lines.iter().take(50) {
+            let Some(s) = l.as_str() else { continue };
+            nk.n += 1;
+            if nk.n > 120 {
+                continue;
+            }
+            let truncated: String = s.chars().take(500).collect();
+            self.logger.log(&format!("note {}: {}", who, truncated));
+        }
+    }
+
+    fn keep_world(&self, text: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        let run_raw = msg.get("runId").and_then(|x| x.as_str()).unwrap_or("");
+        let run: String = run_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let stamp = msg.get("stamp").and_then(|x| x.as_i64()).unwrap_or(0);
+        let Some(world) = msg.get("world") else {
+            return;
+        };
+        if run.is_empty() || stamp <= 0 || !world.is_object() {
+            return;
+        }
+        let dir = self.saves_dir.join("runs").join(&run);
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join(format!("world@{}.json", stamp));
+        let tmp = dir.join(format!("world@{}.json.tmp", stamp));
+        if let Ok(bytes) = serde_json::to_vec(world) {
+            if fs::write(&tmp, bytes).is_ok() {
+                let _ = fs::rename(&tmp, &file);
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut stamps: Vec<i64> = Vec::new();
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if let Some(rest) = name.strip_prefix("world@").and_then(|s| s.strip_suffix(".json"))
+                {
+                    if let Ok(n) = rest.parse::<i64>() {
+                        stamps.push(n);
+                    }
+                }
+            }
+            stamps.sort_by(|a, b| b.cmp(a));
+            for old in stamps.into_iter().skip(20) {
+                let _ = fs::remove_file(dir.join(format!("world@{}.json", old)));
+            }
+        }
+    }
+}
+
+fn with_cookie(mut resp: Response, set_cookie: Option<String>) -> Response {
+    if let Some(c) = set_cookie {
+        if let Ok(hv) = HeaderValue::from_str(&c) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+    }
+    resp
+}
+
+fn text_resp(status: StatusCode, body: impl Into<String>, content_type: &str, cache: &str) -> Response {
+    let s: String = body.into();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache)
+        .body(Body::from(s))
+        .unwrap()
+}
+
+fn send_bytes(
+    method: &Method,
+    req_headers: &HeaderMap,
+    bytes: Vec<u8>,
+    ext: &str,
+    etag: Option<String>,
+    cache: bool,
+) -> Response {
+    let ct = mime_for(ext);
+    let cc = if cache {
+        "public, max-age=604800"
+    } else {
+        "no-cache"
+    };
+    if let Some(ref et) = etag {
+        if header_str(req_headers, "if-none-match") == et {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CACHE_CONTROL, cc)
+                .header(header::ETAG, et)
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+    let accepts_gzip = header_str(req_headers, "accept-encoding").contains("gzip");
+    if is_compressible(ext) && accepts_gzip {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+        if enc.write_all(&bytes).is_ok() {
+            if let Ok(gz) = enc.finish() {
+                let mut b = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, ct)
+                    .header(header::CACHE_CONTROL, cc)
+                    .header(header::CONTENT_ENCODING, "gzip")
+                    .header(header::CONTENT_LENGTH, gz.len().to_string())
+                    .header(header::VARY, "Accept-Encoding");
+                if let Some(et) = etag {
+                    b = b.header(header::ETAG, et);
+                }
+                return b
+                    .body(if *method == Method::HEAD {
+                        Body::empty()
+                    } else {
+                        Body::from(gz)
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    let len = bytes.len();
+    if let Some((start, end)) = parse_range(header_str(req_headers, "range"), len as u64) {
+        let s = start as usize;
+        let e = end as usize;
+        if s > e || s >= len {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{}", len))
+                .body(Body::empty())
+                .unwrap();
+        }
+        let slice = if *method == Method::HEAD {
+            Vec::new()
+        } else {
+            bytes[s..=e].to_vec()
+        };
+        let mut b = Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CACHE_CONTROL, cc)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", s, e, len))
+            .header(header::CONTENT_LENGTH, (e - s + 1).to_string());
+        if let Some(et) = etag {
+            b = b.header(header::ETAG, et);
+        }
+        return b.body(Body::from(slice)).unwrap();
+    }
+
+    let mut b = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, cc)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string());
+    if let Some(et) = etag {
+        b = b.header(header::ETAG, et);
+    }
+    b.body(if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    })
+    .unwrap()
+}
+
+fn parse_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    let re = Regex::new(r"^bytes=(\d*)-(\d*)$").unwrap();
+    let caps = re.captures(raw.trim())?;
+    let a = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let b = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+    if a.is_empty() && b.is_empty() {
+        return None;
+    }
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        let start = total.saturating_sub(suffix);
+        return Some((start, total.saturating_sub(1)));
+    }
+    let start: u64 = a.parse().ok()?;
+    let end = if b.is_empty() {
+        total.saturating_sub(1)
+    } else {
+        b.parse::<u64>().ok()?.min(total.saturating_sub(1))
+    };
+    Some((start, end))
+}
+
+fn send_disk_file(
+    st: &ServerState,
+    method: &Method,
+    req_headers: &HeaderMap,
+    path: &Path,
+    cache: bool,
+) -> Response {
+    let Ok(meta) = fs::metadata(path) else {
+        return text_resp(StatusCode::NOT_FOUND, "not found", "text/plain", "no-cache");
+    };
+    if !meta.is_file() {
+        return text_resp(StatusCode::NOT_FOUND, "not found", "text/plain", "no-cache");
+    }
+    let size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ext_owned = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_default();
+    let ext = ext_owned.as_str();
+    let ct = mime_for(ext);
+    let cc = if cache {
+        "public, max-age=604800"
+    } else {
+        "no-cache"
+    };
+    let etag = format!("\"{}-{}\"", size, mtime_ms);
+
+    if header_str(req_headers, "if-none-match") == etag {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::CACHE_CONTROL, cc)
+            .header(header::ETAG, &etag)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .body(Body::empty())
+            .unwrap();
+    }
+
+    let accepts_gzip = header_str(req_headers, "accept-encoding").contains("gzip");
+    if is_compressible(ext) && accepts_gzip {
+        let gz = {
+            let map = st.gz_cache.lock().unwrap();
+            if let Some(hit) = map.get(path) {
+                if hit.mtime_ns == mtime_ns && hit.size == size {
+                    Some(hit.bytes.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        .or_else(|| {
+            let raw = fs::read(path).ok()?;
+            let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+            enc.write_all(&raw).ok()?;
+            let out = enc.finish().ok()?;
+            st.gz_cache.lock().unwrap().insert(
+                path.to_path_buf(),
+                GzEntry {
+                    mtime_ns,
+                    size,
+                    bytes: out.clone(),
+                },
+            );
+            Some(out)
+        });
+
+        if let Some(buf) = gz {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CACHE_CONTROL, cc)
+                .header(header::ETAG, &etag)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::CONTENT_LENGTH, buf.len().to_string())
+                .header(header::VARY, "Accept-Encoding")
+                .body(if *method == Method::HEAD {
+                    Body::empty()
+                } else {
+                    Body::from(buf)
+                })
+                .unwrap();
+        }
+    }
+
+    let range_hdr = header_str(req_headers, "range");
+    if !range_hdr.is_empty() {
+        if let Some((start, end)) = parse_range(range_hdr, size) {
+            if start > end || start >= size {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{}", size))
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            let slice_len = (end - start + 1) as usize;
+            let body = if *method == Method::HEAD {
+                Body::empty()
+            } else {
+                let mut f = match File::open(path) {
+                    Ok(f) => f,
+                    Err(_) => return StatusCode::NOT_FOUND.into_response(),
+                };
+                if f.seek(SeekFrom::Start(start)).is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                let mut buf = vec![0u8; slice_len];
+                let mut read = 0;
+                while read < slice_len {
+                    match f.read(&mut buf[read..]) {
+                        Ok(0) => break,
+                        Ok(n) => read += n,
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+                buf.truncate(read);
+                Body::from(buf)
+            };
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CACHE_CONTROL, cc)
+                .header(header::ETAG, &etag)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, size))
+                .header(header::CONTENT_LENGTH, slice_len.to_string())
+                .body(body)
+                .unwrap();
+        }
+    }
+
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        match fs::read(path) {
+            Ok(b) => Body::from(b),
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, cc)
+        .header(header::ETAG, &etag)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .body(body)
+        .unwrap()
+}
+
+fn store_file_path(saves_dir: &Path, pathname: &str) -> Option<PathBuf> {
+    let re = Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/(global|file\d{1,3})$").unwrap();
+    let caps = re.captures(pathname)?;
+    let who = caps[1].trim().to_ascii_lowercase();
+    let slot = &caps[2];
+    Some(saves_dir.join("players").join(who).join(format!("{}.rpgsave", slot)))
+}
+
+fn store_index_dir(saves_dir: &Path, pathname: &str) -> Option<(String, PathBuf)> {
+    let re = Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/index$").unwrap();
+    let caps = re.captures(pathname)?;
+    let raw_name = caps[1].to_string();
+    let who = raw_name.trim().to_ascii_lowercase();
+    Some((raw_name, saves_dir.join("players").join(who)))
+}
+
+async fn handle_store(method: Method, file: PathBuf, body: Body, logger: &Logger) -> Response {
+    match method {
+        Method::GET => match fs::read_to_string(&file) {
+            Ok(txt) => text_resp(StatusCode::OK, txt, mime_for(".txt"), "no-store"),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        Method::PUT => {
+            let Ok(bytes) = axum::body::to_bytes(body, MAX_STORE_BODY).await else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            if let Some(parent) = file.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    logger.err(&format!("could not write a save: {}", e));
+                    return text_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        crate::room::write_why(&e),
+                        "text/plain; charset=utf-8",
+                        "no-store",
+                    );
+                }
+            }
+            let tmp = PathBuf::from(format!("{}.tmp", file.display()));
+            if let Err(e) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &file)) {
+                logger.err(&format!("could not write a save: {}", e));
+                return text_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::room::write_why(&e),
+                    "text/plain; charset=utf-8",
+                    "no-store",
+                );
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Method::DELETE => {
+            let _ = fs::remove_file(&file);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+fn join_headers_map(j: &JoinTarget) -> Vec<(&'static str, String)> {
+    let mut out = vec![("x-fh-join", "1".to_string())];
+    if let JoinTarget::Url { key, .. } = j {
+        if !key.is_empty() {
+            out.push(("cookie", format!("fhk={}", key)));
+        }
+    }
+    out
+}
+
+async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    match target {
+        JoinTarget::Code {
+            http_origin, code, ..
+        } => {
+            let url = format!("{}/probe/{}", http_origin, code);
+            let resp = match client.get(&url).send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    return "Cannot reach the relay server. Check your internet connection."
+                        .to_string()
+                }
+            };
+            if resp.status().as_u16() == 404 {
+                return "Nobody is hosting with that code. Check the code or ask your friend."
+                    .to_string();
+            }
+            if !resp.status().is_success() {
+                return "Cannot reach that room code right now.".to_string();
+            }
+            String::new()
+        }
+        JoinTarget::Url { origin, .. } => {
+            let url = format!("{}/coop/hello", origin);
+            let mut req = client.get(&url);
+            for (k, v) in join_headers_map(target) {
+                req = req.header(k, v);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let s = format!("{:?}", e).to_ascii_lowercase();
+                    if s.contains("dns")
+                        || s.contains("resolve")
+                        || s.contains("failed to lookup")
+                        || s.contains("no such host")
+                        || s.contains("enotfound")
+                        || s.contains("eai_again")
+                    {
+                        return "That link is not live yet, or no longer: a new one can take a minute to work. Try again in a minute; if it still fails, ask your friend for a new link.".to_string();
+                    }
+                    return "Cannot reach that link. Is your friend still hosting?".to_string();
+                }
+            };
+            let code = resp.status().as_u16();
+            if code == 401 || code == 403 {
+                return "That link is old or cut short. Ask your friend to copy it again."
+                    .to_string();
+            }
+            if code == 404 || code == 530 || code == 502 {
+                return "Nobody is hosting at that link any more. Ask for a new one.".to_string();
+            }
+            let Ok(hello) = resp.json::<Value>().await else {
+                return "That link is not a Fear & Hunger Together game.".to_string();
+            };
+            if hello.get("fh").and_then(|x| x.as_str()) != Some("together") {
+                return "That link is not a Fear & Hunger Together game.".to_string();
+            }
+            if hello.get("hosting").and_then(|x| x.as_bool()) != Some(true) {
+                return "That player is not hosting; they joined someone else.".to_string();
+            }
+            let theirs_build = hello.get("build").and_then(|x| x.as_str()).unwrap_or("");
+            if theirs_build != st.build_id {
+                return format!(
+                    "Your copy of Fear & Hunger is a different version from your friend's (yours {}, theirs {}). Update both to the newest.",
+                    st.build_id, theirs_build
+                );
+            }
+            let theirs_mod = hello.get("mod").and_then(|x| x.as_str()).unwrap_or("");
+            if theirs_mod != st.mod_id {
+                let theirs_ver = hello.get("version").and_then(|x| x.as_str()).unwrap_or("?");
+                return format!(
+                    "Your Fear & Hunger Together is not the same version as your friend's (yours {}, theirs {}). Use the same download.",
+                    st.version, theirs_ver
+                );
+            }
+            String::new()
+        }
+    }
+}
+
+fn accept_virtual_socket(
+    st: Arc<ServerState>,
+    vs: VirtualSocket,
+    mut rx: mpsc::UnboundedReceiver<VirtualMsg>,
+    query: String,
+) {
+    let q = parse_query_params_from_str(&query);
+    let theirs_fp = q.get("fp").cloned().unwrap_or_default();
+    let theirs_build = q.get("build").cloned().unwrap_or_else(|| "?".to_string());
+    let theirs_mod = q.get("mod").cloned().unwrap_or_default();
+    let theirs_ver = q.get("v").cloned().unwrap_or_else(|| "?".to_string());
+    let theirs_stale = q.get("stale").map(|x| x == "1").unwrap_or(false);
+
+    if theirs_build != st.build_id || theirs_mod != st.mod_id {
+        let raw_name = q.get("name").cloned().unwrap_or_default();
+        let who: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '-' | '\''))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(16)
+            .collect();
+        let game_off = theirs_build != st.build_id;
+        let text = format!(
+            "{} was turned away: {}",
+            if who.is_empty() { "A player" } else { &who },
+            if game_off {
+                format!(
+                    "they have Fear & Hunger {}, you have {}. Update both to the newest.",
+                    theirs_build, st.build_id
+                )
+            } else {
+                format!(
+                    "they have Together {}, you have {}. Use the same download.",
+                    theirs_ver, st.version
+                )
+            }
+        );
+        st.logger.log(&format!(
+            "{} (game {}/{}, mod {}/{})",
+            text, theirs_build, theirs_fp, theirs_ver, theirs_mod
+        ));
+        let vmsg = json!({
+            "t": "version",
+            "game": game_off,
+            "mine": { "build": st.build_id, "version": st.version },
+            "yours": { "build": theirs_build, "version": theirs_ver }
+        })
+        .to_string();
+        vs.send_text(vmsg);
+        st.room.broadcast_turned(&text);
+        vs.close(4001, "version");
+        return;
+    }
+
+    let differs = theirs_fp != st.fp || theirs_stale || st.census_stale;
+    if differs {
+        st.logger.log(&format!(
+            "a player whose game files or census differ from this one's joined (theirs {}, ours {}); they share by this census",
+            theirs_fp, st.fp
+        ));
+    }
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
+    let buffered = Arc::new(AtomicUsize::new(0));
+    let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), false) else {
+        vs.close(4005, "full");
+        return;
+    };
+
+    if differs {
+        if let Some(bytes) = get_client_asset("census.json") {
+            if let Ok(census) = serde_json::from_slice::<Value>(&bytes) {
+                vs.send_text(json!({ "t": "census", "census": census }).to_string());
+            }
+        }
+    }
+
+    let vs_send = vs.clone();
+    let room_pong = st.room.clone();
+    let buffered_out = buffered.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                OutMsg::Text(s) => {
+                    let sz = s.len();
+                    vs_send.send_text(s);
+                    buffered_out.fetch_sub(sz, Ordering::Relaxed);
+                }
+                OutMsg::Binary(b) => {
+                    let sz = b.len();
+                    vs_send.send_binary(&b);
+                    buffered_out.fetch_sub(sz, Ordering::Relaxed);
+                }
+                OutMsg::Ping => {
+                    if !vs_send.closed.load(Ordering::Relaxed) {
+                        room_pong.on_pong(peer_id);
+                    }
+                }
+                OutMsg::Close(c, r) => {
+                    vs_send.close(c, &r);
+                    break;
+                }
+                OutMsg::Terminate => {
+                    vs_send.close(1001, "terminated");
+                    break;
+                }
+            }
+        }
+    });
+
+    let room = st.room.clone();
+    tokio::spawn(async move {
+        let mut reason = "relay close".to_string();
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                VirtualMsg::Text(t) => room.on_text(peer_id, &t),
+                VirtualMsg::Binary(b) => room.on_binary(peer_id, b),
+                VirtualMsg::Closed(_, r) => {
+                    reason = if r.is_empty() { "closed".to_string() } else { r };
+                    break;
+                }
+            }
+        }
+        room.drop_peer(peer_id, &reason);
+    });
+}
+
+fn parse_query_params_from_str(s: &str) -> HashMap<String, String> {
+    let q = s.strip_prefix('?').unwrap_or(s);
+    let mut out = HashMap::new();
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        out.insert(k.into_owned(), v.into_owned());
+    }
+    out
+}
+
+async fn handle_app(
+    st: Arc<ServerState>,
+    method: Method,
+    headers: &HeaderMap,
+    remote: &SocketAddr,
+    pathname: &str,
+    body: Body,
+) -> Response {
+    if !is_host_req(remote, headers) || header_str(headers, "x-fh-app") != "1" {
+        return text_resp(
+            StatusCode::FORBIDDEN,
+            json!({"error": "only from this PC"}).to_string(),
+            mime_for(".json"),
+            "no-store",
+        );
+    }
+    if method == Method::GET && pathname == "/coop/app" {
+        return text_resp(
+            StatusCode::OK,
+            st.app_state().to_string(),
+            mime_for(".json"),
+            "no-store",
+        );
+    }
+    if method == Method::GET && pathname == "/coop/app/report" {
+        return text_resp(
+            StatusCode::OK,
+            st.bug_report(),
+            mime_for(".txt"),
+            "no-store",
+        );
+    }
+    if method != Method::POST {
+        return text_resp(StatusCode::METHOD_NOT_ALLOWED, "{}", mime_for(".json"), "no-store");
+    }
+    let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let msg: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+
+    if pathname == "/coop/app/online" {
+        if st.dyn_state.lock().unwrap().join.is_some() {
+            return text_resp(
+                StatusCode::OK,
+                json!({"error": "You are in a friend's game. Leave it first."}).to_string(),
+                mime_for(".json"),
+                "no-store",
+            );
+        }
+        let priv_mode = msg.get("private").and_then(|x| x.as_bool()).unwrap_or(false);
+        st.room.set_relay_only(priv_mode);
+        st.room.broadcast_raw(&json!({"t": "relay", "on": priv_mode}));
+
+        let on = msg.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
+        if !on {
+            st.tunnel.stop();
+            let old_rh = st.dyn_state.lock().unwrap().relay_host.take();
+            if let Some(rh) = old_rh {
+                rh.stop();
+            }
+            {
+                let mut ds = st.dyn_state.lock().unwrap();
+                ds.online = false;
+                ds.key = st.env_key.clone();
+            }
+            st.broadcast_app_state();
+            return text_resp(
+                StatusCode::OK,
+                st.app_state().to_string(),
+                mime_for(".json"),
+                "no-store",
+            );
+        }
+
+        let already_online = st.dyn_state.lock().unwrap().online;
+        if !already_online {
+            if st.use_relay() {
+                match RelayHost::new(&st.relay_url) {
+                    Ok(rh) => {
+                        let st_client = st.clone();
+                        let on_client: OnRelayClient =
+                            Arc::new(move |vs, rx, q| accept_virtual_socket(st_client.clone(), vs, rx, q));
+                        let st_drop = st.clone();
+                        let on_drop = Arc::new(move || {
+                            {
+                                let mut ds = st_drop.dyn_state.lock().unwrap();
+                                ds.online = false;
+                                ds.relay_host = None;
+                                ds.dropped_at = now_ms();
+                            }
+                            st_drop
+                                .logger
+                                .log("the relay disconnected; not online any more");
+                            st_drop.broadcast_app_state();
+                        });
+                        match rh.start(on_client, on_drop).await {
+                            Ok(code) => {
+                                let mut ds = st.dyn_state.lock().unwrap();
+                                ds.relay_host = Some(Arc::new(rh));
+                                ds.online = true;
+                                st.logger.log(&format!(
+                                    "online with room code {}{}",
+                                    code,
+                                    if priv_mode { " (private)" } else { "" }
+                                ));
+                            }
+                            Err(e) => {
+                                return text_resp(
+                                    StatusCode::OK,
+                                    json!({"error": format!("Could not go online: {}", e)})
+                                        .to_string(),
+                                    mime_for(".json"),
+                                    "no-store",
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return text_resp(
+                            StatusCode::OK,
+                            json!({"error": format!("Could not go online: {}", e)}).to_string(),
+                            mime_for(".json"),
+                            "no-store",
+                        );
+                    }
+                }
+            } else {
+                let new_key = rand_key_hex();
+                st.dyn_state.lock().unwrap().key = new_key.clone();
+                let st_ready = st.clone();
+                let st_drop = st.clone();
+                let st_log = st.clone();
+                let res = st
+                    .tunnel
+                    .start(
+                        Arc::new(move |l| st_log.logger.log(&l)),
+                        Arc::new(move || st_ready.broadcast_app_state()),
+                        Arc::new(move || {
+                            {
+                                let mut ds = st_drop.dyn_state.lock().unwrap();
+                                ds.online = false;
+                                ds.key = st_drop.env_key.clone();
+                                ds.dropped_at = now_ms();
+                            }
+                            st_drop
+                                .logger
+                                .log("the tunnel dropped; not online any more");
+                            st_drop.broadcast_app_state();
+                        }),
+                    )
+                    .await;
+                match res {
+                    Ok(turl) => {
+                        st.dyn_state.lock().unwrap().online = true;
+                        st.logger.log(&format!(
+                            "online at {}/?k={}{}",
+                            turl,
+                            new_key,
+                            if priv_mode { " (private)" } else { "" }
+                        ));
+                        if !st.tunnel.when_ready(8000).await {
+                            st.logger
+                                .log("the link is not published yet; waiting for Cloudflare");
+                        }
+                    }
+                    Err(e) => {
+                        st.dyn_state.lock().unwrap().key = st.env_key.clone();
+                        return text_resp(
+                            StatusCode::OK,
+                            json!({"error": format!("Could not go online: {}", e)}).to_string(),
+                            mime_for(".json"),
+                            "no-store",
+                        );
+                    }
+                }
+            }
+        }
+        st.broadcast_app_state();
+        return text_resp(
+            StatusCode::OK,
+            st.app_state().to_string(),
+            mime_for(".json"),
+            "no-store",
+        );
+    }
+
+    if pathname == "/coop/app/join" {
+        if msg.get("fromTitle").and_then(|x| x.as_bool()) != Some(true) {
+            return text_resp(
+                StatusCode::OK,
+                json!({"error": "Go back to the title screen first."}).to_string(),
+                mime_for(".json"),
+                "no-store",
+            );
+        }
+        let link = msg.get("link").and_then(|x| x.as_str()).unwrap_or("");
+        let target = match parse_target(link, &st.relay_url) {
+            Ok(t) => t,
+            Err(e) => {
+                return text_resp(
+                    StatusCode::OK,
+                    json!({"error": e}).to_string(),
+                    mime_for(".json"),
+                    "no-store",
+                );
+            }
+        };
+        let why = probe_host(&st, &target).await;
+        if !why.is_empty() {
+            st.logger
+                .log(&format!("could not join {}: {}", target.link(), why));
+            return text_resp(
+                StatusCode::OK,
+                json!({"error": why}).to_string(),
+                mime_for(".json"),
+                "no-store",
+            );
+        }
+        st.tunnel.stop();
+        let old_rh = st.dyn_state.lock().unwrap().relay_host.take();
+        if let Some(rh) = old_rh {
+            rh.stop();
+        }
+        {
+            let mut ds = st.dyn_state.lock().unwrap();
+            ds.online = false;
+            ds.key = st.env_key.clone();
+            ds.offer.clear();
+            ds.join = Some(target.clone());
+        }
+        st.logger
+            .log(&format!("joined {}", target.display_target()));
+        st.reconnect_pages();
+        st.broadcast_app_state();
+        return text_resp(
+            StatusCode::OK,
+            st.app_state().to_string(),
+            mime_for(".json"),
+            "no-store",
+        );
+    }
+
+    if pathname == "/coop/app/quit" {
+        st.logger.log("the game window was closed; stopping");
+        let st_exit = st.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            shutdown_all(&st_exit);
+            std::process::exit(0);
+        });
+        return text_resp(StatusCode::OK, "{}", mime_for(".json"), "no-store");
+    }
+
+    if pathname == "/coop/app/offer" {
+        let link = msg.get("link").and_then(|x| x.as_str()).unwrap_or("");
+        match parse_target(link, &st.relay_url) {
+            Ok(t) => {
+                {
+                    let mut ds = st.dyn_state.lock().unwrap();
+                    ds.offer = t.link().to_string();
+                    ds.offer_at = now_ms();
+                }
+                st.broadcast_app_state();
+                return text_resp(
+                    StatusCode::OK,
+                    st.app_state().to_string(),
+                    mime_for(".json"),
+                    "no-store",
+                );
+            }
+            Err(_) => {
+                return text_resp(
+                    StatusCode::OK,
+                    json!({"error": "not a link"}).to_string(),
+                    mime_for(".json"),
+                    "no-store",
+                );
+            }
+        }
+    }
+
+    if pathname == "/coop/app/leave" {
+        if msg.get("fromTitle").and_then(|x| x.as_bool()) != Some(true) {
+            return text_resp(
+                StatusCode::OK,
+                json!({"error": "Go back to the title screen first."}).to_string(),
+                mime_for(".json"),
+                "no-store",
+            );
+        }
+        let had = st.dyn_state.lock().unwrap().join.take();
+        if let Some(j) = had {
+            st.logger.log(&format!("left {}", j.display_target()));
+            st.reconnect_pages();
+        }
+        st.broadcast_app_state();
+        return text_resp(
+            StatusCode::OK,
+            st.app_state().to_string(),
+            mime_for(".json"),
+            "no-store",
+        );
+    }
+
+    text_resp(StatusCode::NOT_FOUND, "{}", mime_for(".json"), "no-store")
+}
+
+async fn http_handler(
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    OriginalUri(orig_uri): OriginalUri,
+    State(st): State<Arc<ServerState>>,
+    req: Request,
+) -> Response {
+    let raw_path = orig_uri.path();
+    let Ok(pathname) = url_decode_path(raw_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let q = parse_query_params(&orig_uri);
+    let q_k = q.get("k").map(|s| s.as_str());
+
+    if !st.allowed(&remote, &headers, q_k) {
+        return text_resp(
+            StatusCode::FORBIDDEN,
+            "Ask the host for the full link.",
+            mime_for(".txt"),
+            "no-cache",
+        );
+    }
+
+    let is_host = is_host_req(&remote, &headers);
+    let (joined, key) = {
+        let ds = st.dyn_state.lock().unwrap();
+        (ds.join.is_some(), ds.key.clone())
+    };
+    if joined && !is_host {
+        return text_resp(
+            StatusCode::FORBIDDEN,
+            "This PC is playing in a friend's game.",
+            mime_for(".txt"),
+            "no-cache",
+        );
+    }
+
+    let cookie_to_set = if !key.is_empty() && q_k == Some(key.as_str()) {
+        Some(format!("fhk={}; Path=/; Max-Age=2592000; SameSite=Lax", key))
+    } else {
+        None
+    };
+
+    if pathname == "/coop/hello" {
+        let hello = json!({
+            "fh": "together",
+            "fp": st.fp,
+            "build": st.build_id,
+            "mod": st.mod_id,
+            "version": st.version,
+            "hosting": !joined,
+        });
+        return with_cookie(
+            text_resp(StatusCode::OK, hello.to_string(), mime_for(".json"), "no-store"),
+            cookie_to_set,
+        );
+    }
+
+    if pathname == "/coop/app" || pathname.starts_with("/coop/app/") {
+        let (parts, body) = req.into_parts();
+        let resp = handle_app(st, parts.method, &parts.headers, &remote, &pathname, body).await;
+        return with_cookie(resp, cookie_to_set);
+    }
+
+    let method = req.method().clone();
+    if joined && pathname.starts_with("/coop/store/") {
+        if let Some((_, dir)) = store_index_dir(&st.saves_dir, &pathname) {
+            let mut mine = Vec::new();
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let n = ent.file_name().to_string_lossy().to_string();
+                    if let Some(stem) = n.strip_suffix(".rpgsave") {
+                        mine.push(stem.to_string());
+                    }
+                }
+            }
+            return with_cookie(
+                text_resp(
+                    StatusCode::OK,
+                    serde_json::to_string(&mine).unwrap(),
+                    mime_for(".json"),
+                    "no-store",
+                ),
+                cookie_to_set,
+            );
+        }
+        if let Some(file) = store_file_path(&st.saves_dir, &pathname) {
+            let resp = handle_store(method, file, req.into_body(), &st.logger).await;
+            return with_cookie(resp, cookie_to_set);
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    if !joined && !is_host && !pathname.starts_with("/coop/store/") {
+        if pathname == "/coop/icon.png" {
+            if let Some(bytes) = get_client_asset("icon.png") {
+                return with_cookie(
+                    send_bytes(&method, &headers, bytes, ".png", None, true),
+                    cookie_to_set,
+                );
+            }
+        }
+        let status = if pathname == "/" || pathname == "/index.html" {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return with_cookie(
+            text_resp(status, st.join_page(&headers, q_k), mime_for(".html"), "no-cache"),
+            cookie_to_set,
+        );
+    }
+
+    if pathname.starts_with("/coop/store/") {
+        let re_who = Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/").unwrap();
+        if let Some(caps) = re_who.captures(&pathname) {
+            let token = header_str(&headers, "x-fh-token");
+            if !is_host && !st.room.owns_name(&caps[1], token) {
+                return with_cookie(
+                    text_resp(StatusCode::FORBIDDEN, "not your saves", mime_for(".txt"), "no-cache"),
+                    cookie_to_set,
+                );
+            }
+        }
+        if let Some((_, dir)) = store_index_dir(&st.saves_dir, &pathname) {
+            let mut keys = Vec::new();
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let n = ent.file_name().to_string_lossy().to_string();
+                    if let Some(stem) = n.strip_suffix(".rpgsave") {
+                        keys.push(stem.to_string());
+                    }
+                }
+            }
+            return with_cookie(
+                text_resp(
+                    StatusCode::OK,
+                    serde_json::to_string(&keys).unwrap(),
+                    mime_for(".json"),
+                    "no-store",
+                ),
+                cookie_to_set,
+            );
+        }
+        if let Some(file) = store_file_path(&st.saves_dir, &pathname) {
+            let resp = handle_store(method, file, req.into_body(), &st.logger).await;
+            return with_cookie(resp, cookie_to_set);
+        }
+    }
+
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+
+    if pathname == "/" || pathname == "/index.html" {
+        return match st.index_html(&headers, q_k) {
+            Ok(html) => with_cookie(
+                text_resp(StatusCode::OK, html, mime_for(".html"), "no-cache"),
+                cookie_to_set,
+            ),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+
+    if pathname == "/coop/files.json" {
+        return with_cookie(
+            text_resp(
+                StatusCode::OK,
+                st.file_hashes_json.clone(),
+                mime_for(".json"),
+                "no-cache",
+            ),
+            cookie_to_set,
+        );
+    }
+
+    if pathname == "/coop/scripts.json" {
+        return with_cookie(
+            text_resp(
+                StatusCode::OK,
+                serde_json::to_string(COOP_SCRIPTS).unwrap(),
+                mime_for(".json"),
+                "no-cache",
+            ),
+            cookie_to_set,
+        );
+    }
+
+    if pathname == "/coop/mapnames.json" {
+        let bytes = get_client_asset("mapnames.json")
+            .unwrap_or_else(|| st.mapnames_json.as_bytes().to_vec());
+        return with_cookie(
+            send_bytes(&method, &headers, bytes, ".json", None, false),
+            cookie_to_set,
+        );
+    }
+
+    let re_solo = Regex::new(r"^/coop/solo/(global|file\d{1,3})$").unwrap();
+    if let Some(caps) = re_solo.captures(&pathname) {
+        if !is_host {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let p = st.game.join("save").join(format!("{}.rpgsave", &caps[1]));
+        return match fs::read_to_string(&p) {
+            Ok(txt) => with_cookie(
+                text_resp(StatusCode::OK, txt, mime_for(".txt"), "no-store"),
+                cookie_to_set,
+            ),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+
+    if let Some(rel) = pathname.strip_prefix("/coop/") {
+        if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if let Some(bytes) = get_client_asset(rel) {
+            let ext = Path::new(rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                .unwrap_or_default();
+            return with_cookie(
+                send_bytes(&method, &headers, bytes, &ext, None, false),
+                cookie_to_set,
+            );
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let rel = pathname.strip_prefix('/').unwrap_or(&pathname);
+    let Some(file) = resolve_in(&st.game, rel) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let own_saves = st.game.join("save");
+    let file_l = file.to_string_lossy().to_ascii_lowercase();
+    let saves_l = own_saves.to_string_lossy().to_ascii_lowercase();
+    if file_l == saves_l
+        || file_l.starts_with(&format!("{}\\", saves_l))
+        || file_l.starts_with(&format!("{}/", saves_l))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let top = pathname.split('/').nth(1).unwrap_or("");
+    let cache = matches!(top, "img" | "audio" | "movies" | "fonts");
+    with_cookie(send_disk_file(&st, &method, &headers, &file, cache), cookie_to_set)
+}
+
+async fn ws_handler(
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    OriginalUri(orig_uri): OriginalUri,
+    State(st): State<Arc<ServerState>>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let q = parse_query_params(&orig_uri);
+    let q_k = q.get("k").map(|s| s.as_str());
+    if !same_origin(&headers) || !st.allowed(&remote, &headers, q_k) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(ws) = ws else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let host_conn = is_host_req(&remote, &headers);
+    let search = orig_uri
+        .query()
+        .map(|s| format!("?{}", s))
+        .unwrap_or_default();
+    ws.max_message_size(MAX_WS_PAYLOAD)
+        .max_frame_size(MAX_WS_PAYLOAD)
+        .on_upgrade(move |socket| handle_ws_socket(st, socket, host_conn, q, search))
+}
+
+async fn handle_ws_socket(
+    st: Arc<ServerState>,
+    mut socket: WebSocket,
+    host_conn: bool,
+    q: HashMap<String, String>,
+    search: String,
+) {
+    let theirs_fp = q.get("fp").cloned().unwrap_or_default();
+    let theirs_build = q.get("build").cloned().unwrap_or_else(|| "?".to_string());
+    let theirs_mod = q.get("mod").cloned().unwrap_or_default();
+    let theirs_ver = q.get("v").cloned().unwrap_or_else(|| "?".to_string());
+    let theirs_stale = q.get("stale").map(|x| x == "1").unwrap_or(false);
+
+    if theirs_build != st.build_id || theirs_mod != st.mod_id {
+        let raw_name = q.get("name").cloned().unwrap_or_default();
+        let who: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '-' | '\''))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(16)
+            .collect();
+        let game_off = theirs_build != st.build_id;
+        let text = format!(
+            "{} was turned away: {}",
+            if who.is_empty() { "A player" } else { &who },
+            if game_off {
+                format!(
+                    "they have Fear & Hunger {}, you have {}. Update both to the newest.",
+                    theirs_build, st.build_id
+                )
+            } else {
+                format!(
+                    "they have Together {}, you have {}. Use the same download.",
+                    theirs_ver, st.version
+                )
+            }
+        );
+        st.logger.log(&format!(
+            "{} (game {}/{}, mod {}/{})",
+            text, theirs_build, theirs_fp, theirs_ver, theirs_mod
+        ));
+        let vmsg = json!({
+            "t": "version",
+            "game": game_off,
+            "mine": { "build": st.build_id, "version": st.version },
+            "yours": { "build": theirs_build, "version": theirs_ver }
+        })
+        .to_string();
+        let _ = socket.send(axum::extract::ws::Message::Text(vmsg.into())).await;
+        st.room.broadcast_turned(&text);
+        let _ = socket
+            .send(axum::extract::ws::Message::Close(Some(CloseFrame {
+                code: 4001,
+                reason: "version".into(),
+            })))
+            .await;
+        return;
+    }
+
+    let differs = theirs_fp != st.fp || ((theirs_stale || st.census_stale) && !host_conn);
+    if differs {
+        st.logger.log(&format!(
+            "a player whose game files or census differ from this one's joined (theirs {}, ours {}); they share by this census",
+            theirs_fp, st.fp
+        ));
+    }
+
+    let join_opt = st.dyn_state.lock().unwrap().join.clone();
+    let local_id = if host_conn {
+        Some(st.next_local_id.fetch_add(1, Ordering::Relaxed) + 1)
+    } else {
+        None
+    };
+
+    if let Some(join) = join_opt {
+        if !host_conn {
+            let _ = socket
+                .send(AxumWsMsg::Close(Some(CloseFrame {
+                    code: 4004,
+                    reason: "not from this PC".into(),
+                })))
+                .await;
+            return;
+        }
+        run_pass_on(st, socket, join, local_id, search).await;
+        return;
+    }
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
+    let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalSockCmd>();
+    if let Some(lid) = local_id {
+        st.local_sockets
+            .lock()
+            .unwrap()
+            .insert(lid, LocalSocketHandle { tx: local_tx });
+        let init_app = json!({ "t": "appstate", "state": st.app_state() }).to_string();
+        let _ = socket.send(AxumWsMsg::Text(init_app.into())).await;
+    }
+
+    let buffered = Arc::new(AtomicUsize::new(0));
+    let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), host_conn) else {
+        if let Some(lid) = local_id {
+            st.local_sockets.lock().unwrap().remove(&lid);
+        }
+        let _ = socket
+            .send(AxumWsMsg::Close(Some(CloseFrame {
+                code: 4005,
+                reason: "full".into(),
+            })))
+            .await;
+        return;
+    };
+
+    if differs {
+        if let Some(bytes) = get_client_asset("census.json") {
+            if let Ok(census) = serde_json::from_slice::<Value>(&bytes) {
+                let cmsg = json!({ "t": "census", "census": census }).to_string();
+                let _ = socket.send(AxumWsMsg::Text(cmsg.into())).await;
+            }
+        }
+    }
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let reason = loop {
+        tokio::select! {
+            cmd = out_rx.recv() => {
+                match cmd {
+                    Some(OutMsg::Text(t)) => {
+                        let sz = t.len();
+                        let res = ws_tx.send(AxumWsMsg::Text(t.into())).await;
+                        buffered.fetch_sub(sz, Ordering::Relaxed);
+                        if res.is_err() {
+                            break "send error".to_string();
+                        }
+                    }
+                    Some(OutMsg::Binary(b)) => {
+                        let sz = b.len();
+                        let res = ws_tx.send(AxumWsMsg::Binary(b.into())).await;
+                        buffered.fetch_sub(sz, Ordering::Relaxed);
+                        if res.is_err() {
+                            break "send error".to_string();
+                        }
+                    }
+                    Some(OutMsg::Ping) => {
+                        if ws_tx.send(AxumWsMsg::Ping(Vec::new().into())).await.is_err() {
+                            break "ping error".to_string();
+                        }
+                    }
+                    Some(OutMsg::Close(code, why)) => {
+                        let _ = ws_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.clone().into() }))).await;
+                        break why;
+                    }
+                    Some(OutMsg::Terminate) => {
+                        break "terminated".to_string();
+                    }
+                    None => break "room closed".to_string(),
+                }
+            }
+            lcmd = local_rx.recv() => {
+                match lcmd {
+                    Some(LocalSockCmd::Text(t)) => {
+                        if ws_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
+                            break "send error".to_string();
+                        }
+                    }
+                    Some(LocalSockCmd::Close(code, why)) => {
+                        let _ = ws_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.clone().into() }))).await;
+                        break why;
+                    }
+                    None => {}
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(AxumWsMsg::Text(t))) => {
+                        st.room.on_text(peer_id, &t);
+                    }
+                    Some(Ok(AxumWsMsg::Binary(b))) => {
+                        st.room.on_binary(peer_id, b.to_vec());
+                    }
+                    Some(Ok(AxumWsMsg::Pong(_))) => {
+                        st.room.on_pong(peer_id);
+                    }
+                    Some(Ok(AxumWsMsg::Ping(p))) => {
+                        st.room.on_pong(peer_id);
+                        let _ = ws_tx.send(AxumWsMsg::Pong(p)).await;
+                    }
+                    Some(Ok(AxumWsMsg::Close(frame))) => {
+                        let r = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                        break if r.is_empty() { "closed".to_string() } else { r };
+                    }
+                    Some(Err(e)) => break e.to_string(),
+                    None => break "eof".to_string(),
+                }
+            }
+        }
+    };
+
+    if let Some(lid) = local_id {
+        st.local_sockets.lock().unwrap().remove(&lid);
+    }
+    st.room.drop_peer(peer_id, &reason);
+}
+
+async fn run_pass_on(
+    st: Arc<ServerState>,
+    mut local: WebSocket,
+    join: JoinTarget,
+    local_id: Option<u64>,
+    search: String,
+) {
+    let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalSockCmd>();
+    if let Some(lid) = local_id {
+        st.local_sockets
+            .lock()
+            .unwrap()
+            .insert(lid, LocalSocketHandle { tx: local_tx });
+        let init_app = json!({ "t": "appstate", "state": st.app_state() }).to_string();
+        let _ = local.send(AxumWsMsg::Text(init_app.into())).await;
+    }
+
+    // Inject kept player name if omitted on reconnect.
+    let mut final_search = search;
+    let kept_name = st.notes_kept.lock().unwrap().name.clone();
+    if !kept_name.is_empty() && !final_search.contains("name=") {
+        if final_search.is_empty() {
+            final_search = format!("?name={}", percent_encode(&kept_name));
+        } else {
+            final_search = format!("{}&name={}", final_search, percent_encode(&kept_name));
+        }
+    }
+
+    let target_url = match &join {
+        JoinTarget::Code { ws_origin, code, .. } => format!("{}/join/{}{}", ws_origin, code, final_search),
+        JoinTarget::Url { origin, .. } => {
+            let ws_base = if let Some(rest) = origin.strip_prefix("https://") {
+                format!("wss://{}", rest)
+            } else if let Some(rest) = origin.strip_prefix("http://") {
+                format!("ws://{}", rest)
+            } else {
+                origin.clone()
+            };
+            format!("{}/coop/ws{}", ws_base, final_search)
+        }
+    };
+
+    let Ok(mut req) = target_url.into_client_request() else {
+        if let Some(lid) = local_id {
+            st.local_sockets.lock().unwrap().remove(&lid);
+        }
+        return;
+    };
+    if matches!(join, JoinTarget::Url { .. }) {
+        for (k, v) in join_headers_map(&join) {
+            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                req.headers_mut().insert(hn, hv);
+            }
+        }
+    }
+
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_PAYLOAD);
+    cfg.max_frame_size = Some(MAX_WS_PAYLOAD);
+
+    let up_conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
+    )
+    .await;
+
+    let up_stream = match up_conn {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp)))
+            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 =>
+        {
+            let why = "The host turned the link away: the key in it is wrong or old. Ask for the link again.";
+            st.logger.log(&format!("joining failed: {}", why));
+            let _ = local
+                .send(AxumWsMsg::Text(json!({"t": "joinfail", "why": why}).to_string().into()))
+                .await;
+            let _ = local
+                .send(AxumWsMsg::Close(Some(CloseFrame {
+                    code: 4002,
+                    reason: "joinfail".into(),
+                })))
+                .await;
+            if let Some(lid) = local_id {
+                st.local_sockets.lock().unwrap().remove(&lid);
+            }
+            return;
+        }
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+            st.logger
+                .log(&format!("the host answered {}; trying again", resp.status().as_u16()));
+            let _ = local
+                .send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into()))
+                .await;
+            let _ = local
+                .send(AxumWsMsg::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "host unavailable".into(),
+                })))
+                .await;
+            if let Some(lid) = local_id {
+                st.local_sockets.lock().unwrap().remove(&lid);
+            }
+            return;
+        }
+        Ok(Err(e)) => {
+            st.logger
+                .log(&format!("the host could not be reached: {}", e));
+            let _ = local
+                .send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into()))
+                .await;
+            let _ = local
+                .send(AxumWsMsg::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "host unreachable".into(),
+                })))
+                .await;
+            if let Some(lid) = local_id {
+                st.local_sockets.lock().unwrap().remove(&lid);
+            }
+            return;
+        }
+        Err(_) => {
+            st.logger
+                .log("the host could not be reached: handshake timeout");
+            let _ = local
+                .send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into()))
+                .await;
+            let _ = local
+                .send(AxumWsMsg::Close(Some(CloseFrame {
+                    code: 1011,
+                    reason: "host unreachable".into(),
+                })))
+                .await;
+            if let Some(lid) = local_id {
+                st.local_sockets.lock().unwrap().remove(&lid);
+            }
+            return;
+        }
+    };
+
+    let (mut up_tx, mut up_rx) = up_stream.split();
+    let (mut lo_tx, mut lo_rx) = local.split();
+
+    let mut beat = tokio::time::interval(Duration::from_millis(PING_EVERY_MS));
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    beat.tick().await;
+    let mut heard = Instant::now();
+    let up_buffered = Arc::new(AtomicUsize::new(0));
+    let lo_buffered = Arc::new(AtomicUsize::new(0));
+
+    loop {
+        tokio::select! {
+            _ = beat.tick() => {
+                let elapsed = heard.elapsed().as_millis() as u64;
+                if elapsed > DEAD_AFTER_MS {
+                    st.logger.log(&format!(
+                        "nothing from the host for {} s; the line is dead, reconnecting",
+                        elapsed / 1000
+                    ));
+                    let _ = lo_tx.send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into())).await;
+                    let _ = up_tx.close().await;
+                    break;
+                }
+                if up_tx.send(TungMsg::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            lcmd = local_rx.recv() => {
+                match lcmd {
+                    Some(LocalSockCmd::Text(t)) => {
+                        if lo_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(LocalSockCmd::Close(code, why)) => {
+                        let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.into() }))).await;
+                        let _ = up_tx.close().await;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            lo_in = lo_rx.next() => {
+                match lo_in {
+                    Some(Ok(AxumWsMsg::Text(t))) => {
+                        st.keep_notes(&t);
+                        if up_tx.send(TungMsg::Text(t.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Binary(b))) => {
+                        if up_buffered.load(Ordering::Relaxed) <= BEHIND_LIMIT {
+                            let sz = b.len();
+                            up_buffered.fetch_add(sz, Ordering::Relaxed);
+                            let r = up_tx.send(TungMsg::Binary(b)).await;
+                            up_buffered.fetch_sub(sz, Ordering::Relaxed);
+                            if r.is_err() { break; }
+                        }
+                    }
+                    Some(Ok(AxumWsMsg::Close(_))) | Some(Err(_)) | None => {
+                        let _ = up_tx.close().await;
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            up_in = up_rx.next() => {
+                match up_in {
+                    Some(Ok(TungMsg::Text(t))) => {
+                        heard = Instant::now();
+                        let s = t.as_str();
+                        if s.len() > 16 && s.starts_with("{\"t\":\"worldcopy\"") {
+                            if s.len() <= 8 * 1024 * 1024 {
+                                st.keep_world(s);
+                            }
+                            continue;
+                        }
+                        if lo_tx.send(AxumWsMsg::Text(s.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(TungMsg::Binary(b))) => {
+                        heard = Instant::now();
+                        if lo_buffered.load(Ordering::Relaxed) <= BEHIND_LIMIT {
+                            let sz = b.len();
+                            lo_buffered.fetch_add(sz, Ordering::Relaxed);
+                            let r = lo_tx.send(AxumWsMsg::Binary(b)).await;
+                            lo_buffered.fetch_sub(sz, Ordering::Relaxed);
+                            if r.is_err() { break; }
+                        }
+                    }
+                    Some(Ok(TungMsg::Pong(_))) | Some(Ok(TungMsg::Ping(_))) | Some(Ok(TungMsg::Frame(_))) => {
+                        heard = Instant::now();
+                    }
+                    Some(Ok(TungMsg::Close(cf))) => {
+                        let code = cf.as_ref().map(|c| c.code.into()).unwrap_or(1011u16);
+                        let reason = cf.map(|c| c.reason.to_string()).unwrap_or_default();
+                        if code == 4404 || code == 4403 {
+                            let why = if code == 4404 {
+                                "Nobody is hosting with that room code any more."
+                            } else {
+                                "That room is full."
+                            };
+                            let _ = lo_tx.send(AxumWsMsg::Text(json!({"t": "joinfail", "why": why}).to_string().into())).await;
+                            let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code: 4002, reason: "joinfail".into() }))).await;
+                        } else {
+                            let c = if (4000..5000).contains(&code) { code } else { 1011 };
+                            let r: String = reason.chars().take(100).collect();
+                            let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code: c, reason: r.into() }))).await;
+                        }
+                        break;
+                    }
+                    Some(Err(_)) | None => {
+                        let _ = lo_tx.send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into())).await;
+                        let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code: 1011, reason: "host disconnected".into() }))).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(lid) = local_id {
+        st.local_sockets.lock().unwrap().remove(&lid);
+    }
+}
+
+fn shutdown_all(st: &ServerState) {
+    st.partners.stop_all();
+    st.tunnel.stop();
+    let rh = st.dyn_state.lock().unwrap().relay_host.take();
+    if let Some(r) = rh {
+        r.stop();
+    }
+    st.room.persist_now();
+}
+
+pub async fn run_server() -> i32 {
+    let settings = load_settings();
+    let game = find_game();
+    if let Err(err) = validate_game(&game) {
+        eprintln!("{}", err);
+        return 1;
+    }
+
+    let (fp_info, hashes) = fingerprint_and_hashes(&game);
+    let (raw_mod_id, _proto, raw_version) = mod_print();
+    let (mod_id, version) = if env::var("FH_OLDER_MOD").as_deref() == Ok("hook") {
+        (
+            format!("old{}", raw_mod_id).chars().take(12).collect::<String>(),
+            "0.1.22".to_string(),
+        )
+    } else {
+        (raw_mod_id.to_string(), raw_version.to_string())
+    };
+    let file_hashes_json = serde_json::to_string(&hashes).unwrap_or_else(|_| "{}".into());
+    let mapnames_json = if get_client_asset("mapnames.json").is_some() {
+        String::new()
+    } else {
+        build_mapnames(&game)
+    };
+
+    let census_fp = get_client_asset("census.json")
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("fp").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    let census_stale = census_fp != fp_info.fp;
+
+    let relay_url = env::var("FH_RELAY_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| settings.relay.clone())
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+
+    let join_initial = match env::var("FH_JOIN") {
+        Ok(raw) if !raw.trim().is_empty() => match parse_target(&raw, &relay_url) {
+            Ok(j) => Some(j),
+            Err(e) => {
+                eprintln!("That is not a room code or link from a host ({}).", e);
+                return 1;
+            }
+        },
+        _ => None,
+    };
+
+    let port: u16 = env::var("PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(8420);
+
+    let data_dir = data_dir();
+    let saves_dir = saves_dir();
+    if env::var("FH_SAVES").is_err() && env::var("FH_DATA").is_err() {
+        migrate_legacy(&app_root().join("data"), &data_dir);
+    }
+    if let Some(p) = saves_dir.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let _ = fs::create_dir_all(&data_dir);
+
+    let logger = Logger::new();
+    let log_cb: Arc<dyn Fn(String) + Send + Sync> = {
+        let l = logger.clone();
+        Arc::new(move |m| l.log(&m))
+    };
+
+    let partners = Partners::new(port, settings.clone(), log_cb.clone());
+    let room = Room::new(saves_dir.clone(), Some(partners.clone()), log_cb.clone());
+    {
+        let saves_dir_p = saves_dir.clone();
+        partners.set_parked_fn(Arc::new(move |name| crate::room::has_parked_in(&saves_dir_p, name, true)));
+    }
+    {
+        let r = room.clone();
+        partners.set_on_fail(Arc::new(move |name, why| {
+            let short: String = why.chars().take(160).collect();
+            r.broadcast_host_note(&format!("{} could not stay: {}", name, short));
+        }));
+    }
+
+    let env_key = env::var("FH_KEY").unwrap_or_default();
+    let tunnel = Arc::new(Tunnel::new(port));
+
+    let state = Arc::new(ServerState {
+        game: game.clone(),
+        data_dir: data_dir.clone(),
+        saves_dir: saves_dir.clone(),
+        relay_url,
+        env_key: env_key.clone(),
+        fp: fp_info.fp,
+        build_id: fp_info.build,
+        mod_id: mod_id.to_string(),
+        version: version.to_string(),
+        census_stale,
+        file_hashes_json,
+        mapnames_json,
+        room,
+        partners: partners.clone(),
+        tunnel: tunnel.clone(),
+        logger: logger.clone(),
+        dyn_state: Mutex::new(DynamicState {
+            key: env_key,
+            join: join_initial,
+            online: false,
+            relay_host: None,
+            offer: String::new(),
+            offer_at: 0,
+            dropped_at: 0,
+        }),
+        local_sockets: Mutex::new(HashMap::new()),
+        next_local_id: AtomicU64::new(0),
+        gz_cache: Mutex::new(HashMap::new()),
+        notes_kept: Mutex::new(NotesKept {
+            at: 0,
+            n: 0,
+            name: String::new(),
+        }),
+    });
+
+    let app = Router::new()
+        .route("/coop/ws", any(ws_handler))
+        .fallback(any(http_handler))
+        .with_state(state.clone());
+
+    let v4_listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            println!("The co-op server is already running on this PC (port {}).", port);
+            println!(
+                "Nothing more to start: open http://localhost:{}/ in Chrome.",
+                port
+            );
+            if env::var("FH_PARTNER")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                println!("To bring in an AI partner, press F8 in the game.");
+            }
+            let _ = std::io::stdout().flush();
+            return 0;
+        }
+        Err(e) => {
+            logger.err(&format!("failed to bind 127.0.0.1:{}: {}", port, e));
+            return 1;
+        }
+    };
+    let actual_port = v4_listener.local_addr().map(|a| a.port()).unwrap_or(port);
+
+    if let Ok(v6_listener) = tokio::net::TcpListener::bind(("::1", actual_port)).await {
+        let app_v6 = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                v6_listener,
+                app_v6.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+    }
+
+    partners.set_port(actual_port);
+    tunnel.port.store(actual_port as u32, Ordering::Relaxed);
+
+    let log_base_dir = if env::var("FH_SAVES").is_ok() {
+        saves_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| data_dir.clone())
+    } else {
+        data_dir.clone()
+    };
+    logger.open_log(log_base_dir.join(format!("server-{}.log", actual_port)));
+    own_hermes(actual_port);
+
+    logger.log(&format!("fh-coop serving {}", game.display()));
+    logger.log(&format!("open http://localhost:{}/", actual_port));
+    let _ = std::io::stdout().flush();
+
+    if env::var("FH_PARTNER")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        let _ = partners.start(&HashSet::new(), &[]);
+    }
+
+    // Shutdown handler + protocol version marker
+    let _ = PROTOCOL_VERSION;
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let st_sig = state.clone();
+    let sf_sig = shutdown_flag.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        if !sf_sig.swap(true, Ordering::Relaxed) {
+            shutdown_all(&st_sig);
+            std::process::exit(0);
+        }
+    });
+
+    if let Err(e) = axum::serve(
+        v4_listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
+        logger.err(&format!("server error: {}", e));
+        shutdown_all(&state);
+        return 1;
+    }
+    shutdown_all(&state);
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_helpers_block_traversal_and_rebinding() {
+        assert!(is_loopback_host("localhost:8472"));
+        assert!(is_loopback_host("127.0.0.1:8420"));
+        assert!(is_loopback_host("[::1]:8420"));
+        assert!(!is_loopback_host("evil.example:8472"));
+        assert!(!is_loopback_host("localhost.evil.example:8472"));
+
+        assert!(url_decode_path("/foo/bar%20baz.json").is_ok());
+        assert!(url_decode_path("/foo%00bar").is_err());
+
+        let root = env::temp_dir().join(format!("fh-srv-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(resolve_in(&root, "index.html").is_some());
+        assert!(resolve_in(&root, "../secret.txt").is_none());
+        assert!(resolve_in(&root, "a\\b").is_none());
+        assert!(resolve_in(&root, "bad\0name").is_none());
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(parse_range("bytes=0-10", 100), Some((0, 10)));
+        assert_eq!(parse_range("bytes=90-", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
+    }
+}

@@ -11,19 +11,20 @@ const { twoPlayers, checker, sleep, waitFor } = require('./common');
         const { a, b } = s;
         const owner = await a.evaluate(() => Coop.events.amOwner());
         check('A simulates the map, and B is the one who rolls him', owner);
-        // B's dice bring him at the first try; A's never would.
-        await a.evaluate(() => { Math.randomInt = () => 9; });
-        await b.evaluate(() => { Math.randomInt = () => 0; $gameSwitches.setValue(786, true); });
+        // CE 104 (Room_CHANGE) leaves 775 (Crow_nextPhase) on at room entry (blank Page 12 until rolled off).
+        await a.evaluate(() => { Math.randomInt = () => 9; $gameSwitches.setValue(775, true); });
+        await sleep(200);
+        await b.evaluate(() => { Math.randomInt = () => 0; $gameSwitches.setValue(775, true); $gameSwitches.setValue(786, true); });
         await waitFor(a, () => $gameSwitches.value(786), 5000, 'A hears the alert');
         await waitFor(b, () => $gameSwitches.value(779), 40000, 'B rolled him');
         // The switches land first; his page follows on A's next map refresh.
-        await waitFor(a, () => ($gameSwitches.value(773) || $gameSwitches.value(774)) && $gameMap.event(197).characterName(), 5000, 'A sees him').catch(() => {});
+        await waitFor(a, () => !$gameSwitches.value(775) && ($gameSwitches.value(773) || $gameSwitches.value(774)) && $gameMap.event(197).characterName(), 5000, 'A sees him').catch(() => {});
         const pages = await Promise.all([a, b].map((p) => p.evaluate(() => {
             const ev = $gameMap.event(197);
             const page = ev.page();
-            return { route: $gameSwitches.value(773) ? 1 : $gameSwitches.value(774) ? 2 : 0, set: $gameSwitches.value(779), walks: !!page && page.moveType === 3, image: ev.characterName(), trigger: ev._trigger };
+            return { route: $gameSwitches.value(773) ? 1 : $gameSwitches.value(774) ? 2 : 0, set: $gameSwitches.value(779), hidden: $gameSwitches.value(775), walks: !!page && page.moveType === 3, image: ev.characterName(), trigger: ev._trigger };
         })));
-        check('the partner who did not roll has him too', pages[0].route === pages[1].route && pages[0].walks && pages[0].image && pages[0].trigger === 2, JSON.stringify(pages));
+        check('the partner who did not roll has him too', pages[0].route === pages[1].route && !pages[0].hidden && !pages[1].hidden && pages[0].walks && pages[0].image && pages[0].trigger === 2, JSON.stringify(pages));
         check('and does not roll a second one', pages[0].set, JSON.stringify(pages[0]));
         const at = (p) => p.evaluate(() => { const ev = $gameMap.event(197); return [ev.x, ev.y]; });
         // Events only move near a player's screen; he lands far off. A goes to meet him.

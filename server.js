@@ -32,6 +32,10 @@ const CENSUS_STALE = censusFp !== BUILD.fp;
 const { Room, writeWhy } = require('./room'); // reads the census
 const { Partners } = require('./partners');
 const { Tunnel } = require('./tools/tunnel');
+const { RelayHost, parseTarget } = require('./tools/relay-client');
+const paths = require('./tools/paths');
+
+const RELAY_URL = String(process.env.FH_RELAY_URL || SETTINGS.relay || '').trim().replace(/\/+$/, '');
 
 // FH_JOIN: play in a friend's game. This server serves this PC's own copy of
 // the game and passes only the co-op traffic (the socket and the save files)
@@ -39,33 +43,37 @@ const { Tunnel } = require('./tools/tunnel');
 // The game's Together panel switches this while the server runs (/coop/app).
 let JOIN = null;
 function parseJoin(link) {
-    const u = new URL(String(link || '').trim());
-    if (!/^https?:$/.test(u.protocol)) throw new Error('not a web link');
-    return { origin: u.origin, key: u.searchParams.get('k') || '', link: u.origin + '/' + (u.searchParams.get('k') ? '?k=' + u.searchParams.get('k') : '') };
+    return parseTarget(link, RELAY_URL);
 }
 if (process.env.FH_JOIN) {
     try { JOIN = parseJoin(process.env.FH_JOIN); } catch (e) {
-        console.error('That is not a link from a host (' + e.message + '). It looks like https://something.trycloudflare.com/?k=...');
+        console.error('That is not a room code or link from a host (' + e.message + ').');
         process.exit(1);
     }
 }
-const PORT = Number(process.env.PORT || 8420);
+const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8420;
+let ACTUAL_PORT = PORT;
 const CLIENT = path.join(__dirname, 'client');
-const DATA = path.join(__dirname, 'data');
-const SAVES = process.env.FH_SAVES || path.join(DATA, 'saves');
+const DATA = paths.dataDir();
+const SAVES = paths.savesDir();
+if (!process.env.FH_SAVES && !process.env.FH_DATA) {
+    paths.migrateLegacy(path.join(__dirname, 'data'), DATA);
+}
 
 // Everything the console shows (partners' lines included) also goes to a file,
 // so a session can be read back after the window is closed.
 fs.mkdirSync(path.dirname(SAVES), { recursive: true });
+fs.mkdirSync(DATA, { recursive: true });
 // The last five sessions stay readable too: each start moves the older logs up
 // one (server-8420.1.log is the session before this one). Only once this server
 // has the port: a second start that finds one running must not move its log away.
-const LOG_FILE = path.join(path.dirname(SAVES), 'server-' + PORT + '.log');
-const older = (n) => LOG_FILE.replace(/\.log$/, '.' + n + '.log');
+const logBase = () => path.join(process.env.FH_SAVES ? path.dirname(SAVES) : DATA, 'server-' + ACTUAL_PORT + '.log');
+const older = (n) => logBase().replace(/\.log$/, '.' + n + '.log');
 let LOG = null;
 const early = [];
 function openLog() {
     if (LOG) return;
+    const LOG_FILE = logBase();
     for (let n = 3; n >= 0; n--) {
         try { fs.renameSync(n ? older(n) : LOG_FILE, older(n + 1)); } catch (e) { /* not there yet */ }
     }
@@ -93,7 +101,7 @@ const COMPRESSIBLE = new Set(['.html', '.js', '.json', '.css', '.txt']);
 
 // Client scripts, in load order. They are appended to the plugin list so they
 // load after every plugin the game ships with.
-const COOP_SCRIPTS = ['net', 'pad', 'fixes', 'state', 'presence', 'events', 'battle', 'video', 'death', 'save', 'recover', 'trade', 'party', 'pointer', 'talk', 'chat', 'setup', 'together', 'lobby', 'sheet', 'light', 'rules', 'ui', 'meter'];
+const COOP_SCRIPTS = ['net', 'common', 'pad', 'fixes', 'state', 'presence', 'events', 'stream', 'battle', 'death', 'save', 'recover', 'trade', 'party', 'pointer', 'talk', 'chat', 'setup', 'together', 'lobby', 'sheet', 'light', 'rules', 'ui', 'meter'];
 
 // A link pasted into a chat program shows as a card saying what it is. The
 // program fetches the page and the picture itself, with no cookie, so the
@@ -153,7 +161,7 @@ function indexHtml(req, url) {
     });
     // The window shows this mod's icon, not the game's.
     html = html.replace(/<link\b[^>]*\brel="(icon|apple-touch-icon)"[^>]*>\s*/gi, '');
-    html = html.replace('<title>', linkCard(req, url) + '\n        $&');
+    html = html.replace('<title>', linkCard(req, url) + '\n        <link rel="stylesheet" href="coop/coop.css">\n        $&');
     // Which build this copy is; the host compares it with its own.
     const build = { fp: BUILD.fp, build: BUILD.build, mod: BUILD.mod, version: BUILD.version, joined: !!JOIN, stale: CENSUS_STALE };
     html = html.replace('<title>', '<script>window.COOP_BUILD = ' + JSON.stringify(build) + ';</script>\n        $&');
@@ -379,14 +387,14 @@ room.partners.parked = (name) => !!room.readParked(name, true);
 room.partners.onFail = (name, why) => {
     for (const p of room.peers.values()) if (p.host) room.send(p, { t: 'partnernote', text: name + ' could not stay: ' + String(why).slice(0, 160) });
 };
-wss.on('connection', (ws, req) => {
+const localSockets = new Set();
+function acceptSocket(ws, req, hostConn) {
     const q = new URL(req.url, 'http://x').searchParams;
     const theirs = { fp: q.get('fp') || '', build: q.get('build') || '?', mod: q.get('mod') || '', version: q.get('v') || '?', stale: q.get('stale') === '1' };
     // Another release of the game, or of this mod, cannot share a world. The
     // same release with data files that differ (a mod, a changed install) can:
     // the host's census then decides what is shared, on both sides.
     if (theirs.build !== BUILD.build || theirs.mod !== BUILD.mod) {
-        // Told once, then closed for good: the page does not retry. The host's own page hears who and why (11/22).
         const who = String(q.get('name') || '').replace(/[^\w \-']/g, '').trim().slice(0, 16);
         const gameOff = theirs.build !== BUILD.build;
         const text = (who || 'A player') + ' was turned away: ' + (gameOff
@@ -398,43 +406,65 @@ wss.on('connection', (ws, req) => {
         try { ws.close(4001, 'version'); } catch (e) { /* already gone */ }
         return;
     }
-    // A stale census on the host's own side is the census everyone shares by: only a joiner's counts.
-    const differs = theirs.fp !== BUILD.fp || ((theirs.stale || CENSUS_STALE) && !isHost(req));
+    if (hostConn) {
+        localSockets.add(ws);
+        ws.on('close', () => localSockets.delete(ws));
+        try { ws.send(JSON.stringify({ t: 'appstate', state: appState() })); } catch (e) { /* ignore */ }
+    }
+    const differs = theirs.fp !== BUILD.fp || ((theirs.stale || CENSUS_STALE) && !hostConn);
     if (differs) console.log('a player whose game files or census differ from this one\'s joined (theirs ' + theirs.fp + (theirs.stale ? ', census of another copy' : '') + ', ours ' + BUILD.fp + (CENSUS_STALE ? ', census of another copy' : '') + '); they share by this census');
     if (JOIN) {
-        // A joining server is for its own PC's player only.
-        if (!isHost(req)) { ws.close(4004, 'not from this PC'); return; }
+        if (!hostConn) { ws.close(4004, 'not from this PC'); return; }
         passOn(ws, req);
         return;
     }
-    room.accept(ws, isHost(req));
+    room.accept(ws, hostConn);
     if (differs) {
         try { ws.send(JSON.stringify({ t: 'census', census: JSON.parse(fs.readFileSync(path.join(CLIENT, 'census.json'), 'utf8')) })); } catch (e) { console.error('could not send the census: ' + e.message); }
     }
-});
+}
+wss.on('connection', (ws, req) => acceptSocket(ws, req, isHost(req)));
 
 // --- the Together panel --------------------------------------------------------
 // Host online or not, join a friend or leave. Only the browser on this PC may
 // ask, and only with the x-fh-app header, which a page from another site
 // cannot send to this server without being refused first by the browser.
 const tunnel = new Tunnel(PORT);
-let online = false; // hosting through the tunnel
-let offer = ''; // a join link handed over by the launcher
+let relayHost = null;
+let online = false; // hosting through the relay or tunnel
+let offer = ''; // a join code or link handed over by the launcher
 let offerAt = 0; // when: the same link clicked twice is offered twice
-let droppedAt = 0; // when the tunnel last dropped by itself: the panel tells the host
-tunnel.onDrop = () => { online = false; KEY = process.env.FH_KEY || ''; droppedAt = Date.now(); console.log('the tunnel dropped; not online any more'); };
+let droppedAt = 0; // when the connection last dropped by itself: the panel tells the host
+tunnel.onDrop = () => { online = false; KEY = process.env.FH_KEY || ''; droppedAt = Date.now(); console.log('the tunnel dropped; not online any more'); broadcastAppState(); };
+tunnel.onReady = () => broadcastAppState();
+
+function useRelay() {
+    return !!(RELAY_URL && !process.env.FH_TUNNEL_FAKE);
+}
 
 function appState() {
+    const isRelay = !!(relayHost && relayHost.code);
+    const ready = online && (isRelay ? relayHost.ready : tunnel.ready);
+    const link = online ? (isRelay ? relayHost.formatted : (tunnel.url ? tunnel.url + '/?k=' + KEY : '')) : '';
     return {
         mode: JOIN ? 'joined' : online ? 'online' : 'local',
-        link: online && tunnel.url ? tunnel.url + '/?k=' + KEY : '',
-        ready: online && tunnel.ready, // the link works from a friend's PC yet
+        link,
+        code: isRelay ? relayHost.formatted : '',
+        relay: isRelay,
+        ready,
         joined: JOIN ? JOIN.link : '',
         private: !!room.relayOnly,
-        offer: offer, // a join link that came from a clicked fhtogether:// link, for the panel
+        offer: offer,
         offerAt: offerAt,
         droppedAt: droppedAt,
     };
+}
+
+function broadcastAppState() {
+    const payload = JSON.stringify({ t: 'appstate', state: appState() });
+    for (const ws of localSockets) {
+        if (ws.readyState === WebSocket.OPEN) try { ws.send(payload); } catch (e) { /* closing */ }
+    }
 }
 
 // What a player pastes into a bug report: versions, mode, and the end of this
@@ -443,10 +473,10 @@ function appState() {
 function bugReport() {
     const lines = (file) => { try { return fs.readFileSync(file, 'utf8').split(/\r?\n/); } catch (e) { return null; } };
     const tail = (file, n) => { const l = lines(file); return l ? l.slice(-n).join('\n') : '(none)'; };
-    const data = path.dirname(SAVES);
+    const data = process.env.FH_SAVES ? path.dirname(SAVES) : DATA;
     // The players' meters (a line each a minute) have their own short section, so a
     // long session's report still shows what happened.
-    const log = lines(path.join(data, 'server-' + PORT + '.log'));
+    const log = lines(logBase());
     const isMeter = (l) => /^\S+ meter /.test(l);
     // So do the players' own notes, which a long session has many of.
     const isNote = (l) => /^\S+ note /.test(l);
@@ -470,8 +500,19 @@ function reconnectPages() {
     for (const ws of wss.clients) ws.close(4003, 'mode');
 }
 
-// Asks the link's server what it is before switching over to it.
+// Asks the link's server (or checks a room code against the relay) before switching over to it.
 async function probeHost(j) {
+    if (j.kind === 'code') {
+        let res;
+        try {
+            res = await fetch(j.httpOrigin + '/probe/' + j.code, { signal: AbortSignal.timeout(10000) });
+        } catch (e) {
+            return 'Cannot reach the relay server. Check your internet connection.';
+        }
+        if (res.status === 404) return 'Nobody is hosting with that code. Check the code or ask your friend.';
+        if (!res.ok) return 'Cannot reach that room code right now.';
+        return '';
+    }
     let res;
     try {
         res = await fetch(j.origin + '/coop/hello', { headers: joinHeaders(j), signal: AbortSignal.timeout(10000) });
@@ -517,36 +558,61 @@ async function handleApp(req, res, pathname) {
         room.broadcast({ t: 'relay', on: room.relayOnly });
         if (!body.on) {
             tunnel.stop();
+            if (relayHost) { relayHost.stop(); relayHost = null; }
             online = false;
             KEY = process.env.FH_KEY || '';
+            broadcastAppState();
             reply(200, appState());
             return;
         }
         if (!online) {
-            KEY = require('crypto').randomBytes(8).toString('hex');
-            try { await tunnel.start(); } catch (e) { KEY = process.env.FH_KEY || ''; reply(200, { error: 'Could not go online: ' + e.message }); return; }
-            online = true;
-            console.log('online at ' + tunnel.url + '/?k=' + KEY + (room.relayOnly ? ' (private)' : ''));
-            // Usually a few seconds; the panel follows on if Cloudflare is slower.
-            if (!(await tunnel.whenReady(8000))) console.log('the link is not published yet; waiting for Cloudflare');
+            if (useRelay()) {
+                relayHost = new RelayHost(RELAY_URL, (vs, req) => acceptSocket(vs, req, false));
+                relayHost.onDrop = () => {
+                    online = false;
+                    relayHost = null;
+                    droppedAt = Date.now();
+                    console.log('the relay disconnected; not online any more');
+                    broadcastAppState();
+                };
+                try {
+                    const code = await relayHost.start();
+                    online = true;
+                    console.log('online with room code ' + code + (room.relayOnly ? ' (private)' : ''));
+                } catch (e) {
+                    relayHost = null;
+                    reply(200, { error: 'Could not go online: ' + e.message });
+                    return;
+                }
+            } else {
+                KEY = require('crypto').randomBytes(8).toString('hex');
+                try { await tunnel.start(); } catch (e) { KEY = process.env.FH_KEY || ''; reply(200, { error: 'Could not go online: ' + e.message }); return; }
+                online = true;
+                console.log('online at ' + tunnel.url + '/?k=' + KEY + (room.relayOnly ? ' (private)' : ''));
+                // Usually a few seconds; the panel follows on if Cloudflare is slower.
+                if (!(await tunnel.whenReady(8000))) console.log('the link is not published yet; waiting for Cloudflare');
+            }
         }
+        broadcastAppState();
         reply(200, appState());
         return;
     }
     if (pathname === '/coop/app/join') {
         if (!body.fromTitle) { reply(200, { error: 'Go back to the title screen first.' }); return; }
         let j;
-        try { j = parseJoin(body.link); } catch (e) { reply(200, { error: 'That is not a link. It looks like https://some-words.trycloudflare.com/?k=...' }); return; }
+        try { j = parseJoin(body.link); } catch (e) { reply(200, { error: e.message || 'Enter a 6-character room code or host link.' }); return; }
         const why = await probeHost(j);
         // Kept on this PC too: a friend who cannot join is the one whose log gets sent (11/22 review C9).
-        if (why) { console.log('could not join ' + j.origin + ': ' + why); reply(200, { error: why }); return; }
+        if (why) { console.log('could not join ' + (j.link || j.origin) + ': ' + why); reply(200, { error: why }); return; }
         tunnel.stop();
+        if (relayHost) { relayHost.stop(); relayHost = null; }
         online = false;
         KEY = process.env.FH_KEY || '';
         JOIN = j;
         offer = '';
-        console.log('joined ' + j.origin);
+        console.log('joined ' + (j.code ? 'room ' + j.code : j.origin));
         reconnectPages();
+        broadcastAppState();
         reply(200, appState());
         return;
     }
@@ -557,15 +623,17 @@ async function handleApp(req, res, pathname) {
         setTimeout(stopAll, 100);
         return;
     }
-    // The launcher hands over a link someone clicked; the panel offers it.
+    // The launcher hands over a link or code someone clicked; the panel offers it.
     if (pathname === '/coop/app/offer') {
         try { offer = parseJoin(body.link).link; offerAt = Date.now(); } catch (e) { reply(200, { error: 'not a link' }); return; }
+        broadcastAppState();
         reply(200, appState());
         return;
     }
     if (pathname === '/coop/app/leave') {
         if (!body.fromTitle) { reply(200, { error: 'Go back to the title screen first.' }); return; }
-        if (JOIN) { console.log('left ' + JOIN.origin); JOIN = null; reconnectPages(); }
+        if (JOIN) { console.log('left ' + (JOIN.code ? 'room ' + JOIN.code : JOIN.origin)); JOIN = null; reconnectPages(); }
+        broadcastAppState();
         reply(200, appState());
         return;
     }
@@ -592,9 +660,11 @@ function passOn(local, req) {
     // The host turns another build away before any name message. A name this PC already
     // sent (this server is still up; the host's was restarted) is the one the host should say.
     if (!u.searchParams.get('name') && notesKept.name) u.searchParams.set('name', notesKept.name);
-    const target = JOIN.origin.replace(/^http/, 'ws') + '/coop/ws' + u.search;
+    const target = JOIN.kind === 'code'
+        ? JOIN.wsOrigin + '/join/' + JOIN.code + u.search
+        : JOIN.origin.replace(/^http/, 'ws') + '/coop/ws' + u.search;
     // A dead line can swallow the handshake too: given up on, and tried again.
-    const up = new WebSocket(target, { headers: joinHeaders(), maxPayload: 32 * 1024 * 1024, handshakeTimeout: 10000 });
+    const up = new WebSocket(target, Object.assign({ maxPayload: 32 * 1024 * 1024, handshakeTimeout: 10000 }, JOIN.kind === 'code' ? {} : { headers: joinHeaders() }));
     const waiting = [];
     let failed = false;
     local.on('message', (data, isBinary) => {
@@ -650,7 +720,16 @@ function passOn(local, req) {
         if (local.readyState === WebSocket.OPEN) local.send(JSON.stringify({ t: 'hostdown' }));
         local.close(1011, 'host unreachable');
     });
-    up.on('close', (code, reason) => { if (!failed) local.close(code >= 4000 && code < 5000 ? code : 1011, String(reason || '').slice(0, 100)); });
+    up.on('close', (code, reason) => {
+        if (failed) return;
+        if (code === 4404 || code === 4403) {
+            const why = code === 4404 ? 'Nobody is hosting with that room code any more.' : 'That room is full.';
+            if (local.readyState === WebSocket.OPEN) local.send(JSON.stringify({ t: 'joinfail', why }));
+            local.close(4002, 'joinfail');
+            return;
+        }
+        local.close(code >= 4000 && code < 5000 ? code : 1011, String(reason || '').slice(0, 100));
+    });
     local.on('close', () => { if (up.readyState === WebSocket.OPEN || up.readyState === WebSocket.CONNECTING) up.terminate(); });
     local.on('error', () => up.terminate());
 }
@@ -719,8 +798,8 @@ function proxyStore(req, res) {
     handleStore(req, res, own);
 }
 
-// Stopping takes what it started with it: AI partners and the tunnel.
-function stopAll() { room.partners.stopAll(); tunnel.stop(); process.exit(0); }
+// Stopping takes what it started with it: AI partners, relay and tunnel.
+function stopAll() { room.partners.stopAll(); tunnel.stop(); if (relayHost) relayHost.stop(); process.exit(0); }
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, stopAll);
 
 // Starting it twice is the common mistake; say so plainly instead of a stack trace.
@@ -739,14 +818,23 @@ wss.on('error', onListenError);
 // This PC only: the tunnel and a joiner's server both come in from here, and
 // nothing else on the network gets an answer (nor a firewall prompt for it).
 // "localhost" may mean either loopback address, so both are answered.
-require('net').createServer((socket) => server.emit('connection', socket))
-    .on('error', () => { /* no IPv6 on this PC */ }).listen(PORT, '::1');
+if (PORT > 0) {
+    require('net').createServer((socket) => server.emit('connection', socket))
+        .on('error', () => { /* no IPv6 on this PC */ }).listen(PORT, '::1');
+}
 server.listen(PORT, '127.0.0.1', () => {
+    ACTUAL_PORT = server.address().port;
+    if (PORT === 0) {
+        require('net').createServer((socket) => server.emit('connection', socket))
+            .on('error', () => { /* no IPv6 on this PC */ }).listen(ACTUAL_PORT, '::1');
+    }
+    room.partners.port = ACTUAL_PORT;
+    tunnel.port = ACTUAL_PORT;
     openLog();
     // Hermes's proxy, if a partner thinks with it, is this server's to stop (only now: a second start must not).
-    require('./tools/brain').ownHermes(PORT);
+    require('./tools/brain').ownHermes(ACTUAL_PORT);
     console.log(`fh-coop serving ${GAME}`);
-    console.log(`open http://localhost:${PORT}/`);
+    console.log(`open http://localhost:${ACTUAL_PORT}/`);
     // Started "with an AI partner": one is called in right away and waits at the title.
     if (process.env.FH_PARTNER) room.partners.start(new Set());
 });

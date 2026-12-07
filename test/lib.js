@@ -9,23 +9,43 @@ const ROOT = path.join(__dirname, '..');
 const OUT = path.join(__dirname, 'out');
 const CHROME = process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
+let nextSavesSeq = 0;
 async function startServer(port, env) {
-    const saves = path.join(OUT, 'saves-' + port);
-    fs.rmSync(saves, { recursive: true, force: true });
+    const tag = port ? String(port) : ('0-' + process.pid + '-' + (++nextSavesSeq));
+    const saves = (env && env.FH_SAVES) || path.join(OUT, 'saves-' + tag);
+    const data = (env && env.FH_DATA) || path.join(OUT, 'data-' + tag);
+    if (!(env && env.FH_SAVES)) fs.rmSync(saves, { recursive: true, force: true });
+    if (!(env && env.FH_DATA)) fs.rmSync(data, { recursive: true, force: true });
     // A broken twin (test/twins.js) is put in as Node loads the server.
     const twin = process.env.FH_TWIN ? ['-r', path.join(__dirname, 'twin-hook.js')] : [];
-    const proc = spawn(process.execPath, [...twin, path.join(ROOT, 'server.js')], {
+    const mergedEnv = Object.fromEntries(Object.entries({
+        ...process.env,
+        FH_RELAY: process.env.FH_TEST_RELAY ? null : '0',
+        PORT: String(port),
+        FH_DATA: data,
+        FH_SAVES: saves,
+        ...(env || {}),
+    }).filter(([, v]) => v !== null));
+    const useRust = process.env.FH_SERVER === 'rust' && !process.env.FH_TWIN;
+    const rustBin = path.join(ROOT, 'native', 'target', 'release', process.platform === 'win32' ? 'fh-together.exe' : 'fh-together');
+    const proc = spawn(useRust ? rustBin : process.execPath, useRust ? ['--serve'] : [...twin, path.join(ROOT, 'server.js')], {
         // Direct fight video unless a suite asks otherwise (FH_TEST_RELAY=1: every suite with
         // Hide my IP at its default); null leaves a setting at its default.
-        env: Object.fromEntries(Object.entries({ ...process.env, FH_RELAY: process.env.FH_TEST_RELAY ? null : '0', PORT: String(port), FH_SAVES: saves, ...(env || {}) }).filter(([, v]) => v !== null)), stdio: ['ignore', 'pipe', 'pipe'],
+        env: mergedEnv, stdio: ['ignore', 'pipe', 'pipe'],
     });
     proc.saves = saves;
+    proc.dataDir = data;
+    proc.port = port;
     proc.stderr.on('data', (d) => process.stderr.write('[server] ' + d));
     await new Promise((resolve, reject) => {
         // A server already on the port (another test, or another project's) is not ours to test against.
+        let buf = '';
         proc.stdout.on('data', (d) => {
-            if (String(d).includes('already running')) reject(new Error('port ' + port + ' is taken by another server'));
-            else if (String(d).includes('open http')) resolve();
+            buf += String(d);
+            const m = /open http:\/\/localhost:(\d+)\//.exec(buf);
+            if (buf.includes('already running')) reject(new Error('port ' + port + ' is taken by another server'));
+            else if (m) { proc.port = Number(m[1]); resolve(); }
+            else if (buf.includes('open http')) resolve();
         });
         proc.on('exit', (code) => reject(new Error('server exited ' + code)));
         setTimeout(() => reject(new Error('server start timeout')), 10000);
@@ -105,7 +125,7 @@ async function serveTwin(page, slow) {
         const answer = () => (name === twin
             ? cdp.send('Fetch.fulfillRequest', {
                 requestId: e.requestId, responseCode: 200,
-                responseHeaders: [{ name: 'Content-Type', value: 'application/javascript; charset=utf-8' }, { name: 'Cache-Control', value: 'no-store' }],
+                responseHeaders: [{ name: 'Content-Type', value: twin.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' }, { name: 'Cache-Control', value: 'no-store' }],
                 body: Buffer.from(twinSource(process.env.FH_TWIN, t.file, fs.readFileSync(path.join(ROOT, t.file), 'utf8'))).toString('base64'),
             })
             : cdp.send('Fetch.continueRequest', { requestId: e.requestId })).catch(() => { /* page gone */ });

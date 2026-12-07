@@ -20,6 +20,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { mindFile, partnersDir } = require('./paths');
 
 const PERSONAS = {
     mercenary: 'the mercenary: a sellsword from the gutters of Jettaiah, down here for the silver. Loose, casual street talk, never polished: jokes, a nervous laugh, crude about wine and brothels, flirty with anyone ("dollface"), bravado over the fear until it cracks.',
@@ -222,46 +223,75 @@ function history(limit) {
 
 // The short names settings.json uses ("sonnet") for the API's model ids.
 const MODEL_IDS = { sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5', haiku: 'claude-haiku-5-5', fable: 'claude-fable-5-1' };
+const ANTHROPIC_BASE = () => (process.env.FH_ANTHROPIC_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
 
-function anthropicClient(key) {
-    let Anthropic;
-    try { Anthropic = require('@anthropic-ai/sdk'); } catch (e) { throw new Error('The Anthropic SDK is missing: run npm install in the fh-coop folder.'); }
-    Anthropic = Anthropic.default || Anthropic;
-    return key ? new Anthropic({ apiKey: key }) : new Anthropic();
+function anthropicHeaders(key, withFallback) {
+    const h = { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' };
+    if (withFallback) h['anthropic-beta'] = 'server-side-fallback-2026-07-01';
+    return h;
 }
 
 function anthropicApi(o) {
-    const client = anthropicClient(o.key);
+    const key = o.key || process.env.ANTHROPIC_API_KEY || '';
+    if (!key) throw new Error('Anthropic API needs a key: paste it at F8 or set ANTHROPIC_API_KEY.');
     const turns = history(40);
     // Sonnet: about a second a decision, which a fight needs (measured 10/14).
     const model = MODEL_IDS[o.model] || o.model || 'claude-sonnet-5-5';
     let withFallback = true;
+    let withEffort = true;
     return {
         name: 'Anthropic API (' + model + ')',
         async send(text) {
             const keep = keepTurn(text);
             if (keep) turns.add('user', text);
-            const body = {
-                model,
-                max_tokens: 2000,
-                output_config: { effort: o.effort || 'low' },
-                system: [{ type: 'text', text: o.system, cache_control: { type: 'ephemeral' } }],
-                messages: keep ? turns.list() : turns.list().concat([{ role: 'user', content: text }]),
+            const makeBody = () => {
+                const body = {
+                    model,
+                    max_tokens: 2000,
+                    system: [{ type: 'text', text: o.system, cache_control: { type: 'ephemeral' } }],
+                    messages: keep ? turns.list() : turns.list().concat([{ role: 'user', content: text }]),
+                };
+                if (withEffort) body.output_config = { effort: o.effort || 'low' };
+                if (withFallback) body.fallbacks = 'default';
+                return body;
             };
-            // A grim game: a declined turn goes to another model rather than to
-            // nothing. Where that is not offered (a 400), it is asked plainly from then on.
+            const ask = async () => {
+                const res = await fetch(ANTHROPIC_BASE() + '/v1/messages', {
+                    method: 'POST',
+                    headers: anthropicHeaders(key, withFallback),
+                    body: JSON.stringify(makeBody()),
+                    signal: AbortSignal.timeout(LIMIT),
+                });
+                const raw = await res.text();
+                let data = null;
+                try { data = JSON.parse(raw); } catch (e) { /* plain error */ }
+                if (!res.ok) {
+                    const msg = (data && data.error && data.error.message) || raw || ('HTTP ' + res.status);
+                    const err = new Error(res.status + ' ' + msg);
+                    err.status = res.status;
+                    throw err;
+                }
+                return data || {};
+            };
             let response;
-            if (withFallback) {
-                try {
-                    response = await client.beta.messages.create(Object.assign({ betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' }, body), { timeout: LIMIT, maxRetries: 1 });
-                } catch (e) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try { response = await ask(); break; }
+                catch (e) {
                     if (!e || e.status !== 400) throw e;
-                    withFallback = false;
-                    o.log('the model service refused fallbacks (' + String(e.message).slice(0, 120) + '); asking without them');
+                    if (withFallback && /fallback|beta/i.test(e.message) || (withFallback && !/output_config|effort/i.test(e.message))) {
+                        withFallback = false;
+                        o.log('the model service refused fallbacks (' + String(e.message).slice(0, 120) + '); asking without them');
+                        continue;
+                    }
+                    if (withEffort && /output_config|effort/i.test(e.message)) {
+                        withEffort = false;
+                        o.log('the model service does not take output_config; asking without it');
+                        continue;
+                    }
+                    throw e;
                 }
             }
-            if (!response) response = await client.messages.create(body, { timeout: LIMIT, maxRetries: 1 });
-            const reply = response.stop_reason === 'refusal' ? '' : response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+            const reply = response.stop_reason === 'refusal' ? '' : (response.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
             if (keep) turns.add('assistant', reply || '{}');
             return reply;
         },
@@ -403,7 +433,7 @@ function findHermes() {
 // game's server (ownHermes) when it exits, or at its next start when a crash left
 // one running; a partner going home leaves it to the others. A proxy another
 // program started is used as it is, and never stopped.
-const HERMES_DIR = process.env.FH_HERMES_DIR || path.join(__dirname, '..', 'data', 'partners');
+const HERMES_DIR = partnersDir();
 const HERMES_PID = path.join(HERMES_DIR, 'hermes.pid');
 const HERMES_LOG = path.join(HERMES_DIR, 'hermes.log');
 let hermesStarting = null;
@@ -513,7 +543,7 @@ function grokReady() {
 function grokCli(o) {
     const bin = findGrok();
     if (!bin) throw new Error('Grok Build was not found. Install it and log in, set GROK_BIN, or pick another --brain.');
-    const dir = path.join(__dirname, '..', 'data', 'partners', 'grok');
+    const dir = path.join(partnersDir(), 'grok');
     fs.mkdirSync(dir, { recursive: true });
     // One file a partner: two partners on one PC each have their own character.
     const profile = path.join(dir, 'partner-' + process.pid + '-' + (++grokProfiles) + '.md');
@@ -668,7 +698,7 @@ function sweepCodexHomes(dir) {
 function codexCli(o) {
     const bin = findCodex();
     if (!bin) throw new Error('Codex was not found. Install the ChatGPT/Codex app or the Codex CLI and sign in, set CODEX_BIN, or pick another --brain.');
-    const dir = path.join(__dirname, '..', 'data', 'partners', 'codex');
+    const dir = path.join(partnersDir(), 'codex');
     const work = path.join(dir, 'work');
     fs.mkdirSync(work, { recursive: true });
     let proc = null, ready = null, buf = '', ids = 0, lent = null, wake = null, choices = null;
@@ -877,8 +907,8 @@ async function detect(o) {
 // folder or a commit by accident. data/partner-key.txt is the older home of an
 // Anthropic key.
 // FH_MIND_FILE: somewhere else (the tests).
-const MIND_FILE = process.env.FH_MIND_FILE || path.join(__dirname, '..', 'data', 'partner-mind.json');
-const KEY_FILE = process.env.FH_MIND_FILE ? MIND_FILE + '.key' : path.join(__dirname, '..', 'data', 'partner-key.txt');
+const MIND_FILE = mindFile();
+const KEY_FILE = process.env.FH_MIND_FILE ? MIND_FILE + '.key' : path.join(path.dirname(MIND_FILE), 'partner-key.txt');
 function savedMind() {
     let m = {};
     try { m = JSON.parse(fs.readFileSync(MIND_FILE, 'utf8')); } catch (e) { /* none yet */ }
@@ -983,11 +1013,17 @@ async function askOnce(make, pick) {
 
 // Whether an Anthropic key works, before it is saved.
 async function checkAnthropicKey(key) {
+    if (!key) return 'Paste an Anthropic API key.';
     try {
-        await anthropicClient(key).models.list({ limit: 1 });
-        return '';
+        const res = await fetch(ANTHROPIC_BASE() + '/v1/models?limit=1', {
+            headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+            signal: AbortSignal.timeout(10000),
+        });
+        if (res.ok) return '';
+        if (res.status === 401 || res.status === 403) return 'That key was refused.';
+        return 'Could not check the key: HTTP ' + res.status;
     } catch (e) {
-        return e && e.status === 401 ? 'That key was refused.' : 'Could not check the key: ' + String(e && e.message || e).slice(0, 120);
+        return 'Could not check the key: ' + String(e && e.message || e).slice(0, 120);
     }
 }
 

@@ -33,6 +33,34 @@ const look = (p) => p.evaluate(() => {
     if (!(sc instanceof Scene_Title) && Coop.world._how === 'new') { if (sc instanceof Scene_Name && sc._inputWindow) sc._inputWindow.select(89); return { kind: 'opening', save: sc instanceof Scene_Save }; }
     if (!(sc instanceof Scene_Title) || !steady) return { kind: 'busy' };
     if (Coop.together && Coop.together.isOpen()) return { kind: 'panel' };
+    if (Coop.lobby && Coop.lobby.isOpen()) {
+        const box = document.getElementById('coop-lobby');
+        const L = Coop.lobby;
+        const me = L.rows[Coop.id] || {};
+        const myChar = (me.pick || me.has) || 0;
+        const isHost = L.host === Coop.id;
+        const start = box.querySelector('[data-do=start]');
+        const joinrun = box.querySelector('[data-do=joinrun]');
+        const runs = Array.from(box.querySelectorAll('[data-run=new], [data-save-slot]')).filter((b) => !b.disabled).map((b) => b.getAttribute('data-run') ? '[data-run="new"]' : `[data-save-slot="${b.getAttribute('data-save-slot')}"]`);
+        const acts = Array.from(box.querySelectorAll('[data-card-act]')).filter((b) => !b.disabled).map((b) => ({
+            act: b.getAttribute('data-card-act'),
+            char: b.getAttribute('data-char'),
+            text: b.textContent.trim(),
+            sel: `[data-card-act="${b.getAttribute('data-card-act')}"][data-char="${b.getAttribute('data-char')}"]`,
+        }));
+        return {
+            kind: 'lobby',
+            isHost,
+            founded: L.founded,
+            hasRun: !!L.run,
+            ready: !!me.ready,
+            myChar,
+            canStart: !!(start && !start.disabled),
+            canJoinRun: !!(joinrun && !joinrun.disabled),
+            runs,
+            acts,
+        };
+    }
     const w = sc._commandWindow;
     return { kind: 'title', lines: w._list.map((c) => c.name + (c.enabled ? '' : '~')), active: w.active && w.isOpen() };
 }).catch(() => ({ kind: 'boot' }));
@@ -44,11 +72,41 @@ async function step(p) {
     if (s.kind === 'panel') { await p.evaluate(() => Coop.together.close()); return ''; }
     if (s.kind === 'load') { await key(p, 'Enter'); return 'slot'; }
     if (s.kind === 'opening') { const k = s.save ? 'Escape' : 'Enter'; await p.keyboard.down(k); await sleep(80); await p.keyboard.up(k); return ''; }
+    if (s.kind === 'lobby') {
+        let sel = '';
+        if (s.isHost) {
+            if (s.founded) {
+                if (s.canJoinRun) sel = '[data-do="joinrun"]';
+                else {
+                    const pick = one(s.acts.filter((a) => ['rejoin', 'joinown', 'join'].includes(a.act)));
+                    if (pick) sel = pick.sel;
+                }
+            } else if (s.canStart) {
+                sel = '[data-do="start"]';
+            } else if (!s.hasRun) {
+                sel = one(s.runs) || '';
+            } else if (!s.myChar) {
+                const pick = one(s.acts.filter((a) => a.act === 'hostpick'));
+                if (pick) sel = pick.sel;
+            }
+        } else if (s.founded) {
+            const pref = s.acts.filter((a) => a.act === 'joinown');
+            const news = s.acts.filter((a) => a.act === 'join');
+            const others = s.acts.filter((a) => a.act === 'joinother');
+            const pick = one(pref.length ? pref : news.length ? news : others);
+            if (pick) sel = pick.sel;
+        } else if (s.hasRun && !s.ready) {
+            const confirming = s.acts.find((a) => a.act === 'other' && a.text === 'Confirm bring');
+            const pick = confirming || one(s.acts.filter((a) => ['own', 'pick', 'other'].includes(a.act)));
+            if (pick) sel = pick.sel;
+        }
+        if (!sel) return '';
+        await p.click('#coop-lobby.open ' + sel).catch(() => {});
+        return sel;
+    }
     if (s.kind !== 'title' || !s.active) return '';
     const has = (name) => s.lines.indexOf(name) >= 0;
     const line = (re) => s.lines.find((l) => re.test(l));
-    // Join and As: open the list of characters: the first one free (someone who left a run still being
-    // played comes back as a new character, room.js worldstale). The host's Run: offers New run and Continue.
     const free = line(/^(Cahara|D'arce|Enki|Ragnvaldr)$/);
     const want = has('Back') ? (free || line(/^Bring /) || (has('New run') ? one(['New run', 'Continue']) : '') || 'Back')
         : has('Join') ? 'Join' : line(/^Start$/) || line(/^As: choose/) || line(/^Run: choose/) || '';
@@ -126,7 +184,10 @@ async function step(p) {
                 if (!plan.length && (await look(a)).kind === 'live' && (await look(b)).kind === 'live') { both = true; break; }
                 await sleep(150);
             }
-            await sleep(1200);
+            if (both) {
+                await Promise.all(pages.map((p) => waitFor(p, () => Coop.others().some((o) => o.st && o.st !== 'title'), 6000, 'sees partner').catch(() => {})));
+            }
+            await sleep(400);
             await collect();
             const state = async (p) => p.evaluate(() => ({
                 run: Coop.world.runId, live: Coop.world.live, alone: Coop.world.sameAs || Coop.world.otherRun || '',

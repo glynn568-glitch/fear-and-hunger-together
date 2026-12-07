@@ -50,6 +50,7 @@
     const RULE_HELP = {
         balance: 'Weapons do what their text says, and two soul stones can\ncall a partner back. Set by the host for everyone.',
         loot: 'ON: every chest, crate, body and coin has loot for each of you.\nOFF: the first to open one takes it. Set by the host.',
+        hexen: 'Open the Hexen table from the menu (or H on the map).\nSet by the host for everyone.',
     };
     function runOption(symbol, first) {
         let choice = first;
@@ -66,12 +67,14 @@
     }
     runOption('coopBalance', true);
     runOption('coopLoot', false);
+    runOption('coopHexen', false);
     const _makeData = ConfigManager.makeData;
     ConfigManager.makeData = function () {
         const config = _makeData.call(this);
         config.coopPointer = this.coopPointer;
         config.coopBalance = this.coopBalance;
         config.coopLoot = this.coopLoot;
+        config.coopHexen = this.coopHexen;
         return config;
     };
     const _applyData = ConfigManager.applyData;
@@ -80,6 +83,7 @@
         this.coopPointer = config.coopPointer !== false;
         this.coopBalance = config.coopBalance !== false;
         this.coopLoot = config.coopLoot === true;
+        this.coopHexen = config.coopHexen === true;
     };
     // The game's options list (YEP_OptionsCore) loads after this file, so the
     // option joins it once the game boots. It copies an ON/OFF option's code.
@@ -108,6 +112,11 @@
         put({
             Name: 'Instanced loot', Symbol: 'coopLoot',
             HelpDesc: JSON.stringify(RULE_HELP.loot),
+            ShowHide: JSON.stringify('show = !!(window.Coop && Coop.decides);'),
+        });
+        put({
+            Name: 'Hexen anywhere', Symbol: 'coopHexen',
+            HelpDesc: JSON.stringify(RULE_HELP.hexen),
             ShowHide: JSON.stringify('show = !!(window.Coop && Coop.decides);'),
         });
         // nameok can have landed already. The saved choices become the run's then.

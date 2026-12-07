@@ -153,6 +153,10 @@
         const scene = SceneManager._scene;
         if (scene._messageWindow) { scene._messageWindow.terminateMessage(); scene._messageWindow.close(); }
         if ($gameScreen.brightness() < 255) $gameScreen.startFadeIn(30);
+        const tone = $gameScreen.tone ? $gameScreen.tone() : null;
+        if (tone && tone[0] <= -200 && tone[1] <= -200 && tone[2] <= -200) $gameScreen.startTone([0, 0, 0, 0], 30);
+        if ($gamePlayer.isTransparent()) $gamePlayer.setTransparent(false);
+        if (window.$gameSystem && !$gameSystem.isMenuEnabled()) $gameSystem.enableMenu();
         if (window.Coop && Coop.toast) Coop.toast('Unstuck: the running script was dropped.');
     });
 
@@ -178,23 +182,265 @@
     // clicks, but the battle plugin still picks a target wherever the mouse
     // rests, and the keyboard cannot move off it. The mouse is off here too.
     TouchInput._onWheel = function () {};
-    // The title and its load screen take the mouse (his playtest 11/14: Together, over the title, is worked
-    // with the mouse, and the menu beneath it was not). Pointing at a line picks it, a click chooses it. Only
-    // what lands on the game's own picture counts: a click in the mod's boxes never reaches a menu beneath.
+    // The title, its load screen, and the Hexen Table take the mouse (his playtest 11/14: Together,
+    // over the title, is worked with the mouse, and the menu beneath it was not). Pointing at a line
+    // or Hexen skill node picks it, a click chooses it. Only what lands on the game's own picture
+    // counts: a click in the mod's boxes never reaches a menu beneath.
     const mouseScene = () => SceneManager._scene instanceof Scene_Title || SceneManager._scene instanceof Scene_Load;
+    const hexenOpen = () => !!(SceneManager._scene instanceof Scene_Map && window.$gameSwitches && $gameSwitches.value(1210));
+    const hexenReady = () => hexenOpen() && $gameSwitches.value(1212) && $gameSwitches.value(1213) && !(window.$gameMessage && $gameMessage.isBusy());
+    const HEXEN_NODES = [
+        [1, 241, 107], [2, 291, 133], [3, 369, 101], [4, 417, 101],
+        [11, 233, 161], [12, 283, 186], [13, 409, 156], [14, 469, 138],
+        [21, 139, 209], [22, 194, 210], [23, 431, 227], [24, 546, 222], [25, 216, 260],
+        [31, 163, 263], [32, 527, 273], [33, 586, 264],
+        [41, 142, 333], [42, 195, 342],
+        [51, 164, 383], [52, 435, 379], [53, 546, 340],
+        [61, 225, 436], [62, 270, 460], [63, 367, 462], [64, 419, 446], [65, 507, 413],
+    ];
+    function hexenHit(event) {
+        const cx = Graphics.pageToCanvasX(event.pageX);
+        const cy = Graphics.pageToCanvasY(event.pageY);
+        let best = 0, bestD = 30 * 30;
+        for (let k = 0; k < HEXEN_NODES.length; k++) {
+            const dx = cx - (HEXEN_NODES[k][1] + 41);
+            const dy = cy - (HEXEN_NODES[k][2] + 38.5);
+            const d = dx * dx + dy * dy;
+            if (d <= bestD) { bestD = d; best = HEXEN_NODES[k][0]; }
+        }
+        return best;
+    }
+    const hexenPulse = {};
+    function pulseHexenKey(key) {
+        if (hexenPulse[key]) clearTimeout(hexenPulse[key]);
+        Input._currentState[key] = true;
+        hexenPulse[key] = setTimeout(function () {
+            hexenPulse[key] = 0;
+            if (Input._currentState) Input._currentState[key] = false;
+        }, 120);
+    }
+    const _processMapTouch = Scene_Map.prototype.processMapTouch;
+    Scene_Map.prototype.processMapTouch = function () {
+        if (hexenOpen()) return;
+        _processMapTouch.call(this);
+    };
     const onPicture = (event) => event.target === Graphics._canvas || event.target === Graphics._upperCanvas;
     function activeList() {
         const layer = SceneManager._scene && SceneManager._scene._windowLayer;
         return layer ? layer.children.find((w) => w instanceof Window_Selectable && w.isOpenAndActive()) : null;
     }
-    TouchInput._onMouseDown = function (event) {
-        if (event.button === 0 && mouseScene() && onPicture(event)) this._onLeftButtonDown(event);
-    };
-    TouchInput._onMouseMove = function (event) {
-        const w = mouseScene() && onPicture(event) && activeList();
+    function hoverList(w, event) {
         if (!w) return;
         const i = w.hitTest(w.canvasToLocalX(Graphics.pageToCanvasX(event.pageX)), w.canvasToLocalY(Graphics.pageToCanvasY(event.pageY)));
         if (i >= 0 && i !== w.index() && w.isCursorMovable()) { w.select(i); SoundManager.playCursor(); }
+    }
+    TouchInput._onMouseDown = function (event) {
+        if (event.button === 0 && mouseScene() && onPicture(event)) this._onLeftButtonDown(event);
+        if (!hexenOpen() || !onPicture(event)) return;
+        if (event.button === 0) {
+            if (hexenReady()) {
+                const id = hexenHit(event);
+                if (id) { $gameVariables.setValue(166, id); pulseHexenKey('ok'); }
+            } else {
+                hoverList(activeList(), event);
+                this._onLeftButtonDown(event);
+            }
+        } else if (event.button === 2) {
+            if (hexenReady()) pulseHexenKey('cancel');
+            else this._onRightButtonDown(event);
+        }
+    };
+    TouchInput._onMouseMove = function (event) {
+        if (hexenOpen() && onPicture(event)) {
+            if (hexenReady()) {
+                const id = hexenHit(event);
+                if (Graphics._canvas) Graphics._canvas.style.cursor = id ? 'pointer' : '';
+                if (id && $gameVariables.value(166) !== id) {
+                    $gameVariables.setValue(166, id);
+                    SoundManager.playCursor();
+                }
+                return;
+            }
+            if (Graphics._canvas && Graphics._canvas.style.cursor === 'pointer') Graphics._canvas.style.cursor = '';
+            hoverList(activeList(), event);
+            return;
+        }
+        if (Graphics._canvas && Graphics._canvas.style.cursor === 'pointer') Graphics._canvas.style.cursor = '';
+        const w = mouseScene() && onPicture(event) && activeList();
+        hoverList(w, event);
+    };
+
+    // Host run option "Hexen anywhere": opens the unmodified local Map001 Hexen
+    // UI events transiently on any map when pressing H, keeping them private to this PC.
+    Coop._localEvents = Coop._localEvents || new Set();
+    const HEXEN_IDS = [232, 246, 247, 248, 249, 250];
+    let hexenTemplates = null;
+    let pocketHexen = null;
+    let pendingHexenFromMenu = false;
+
+    function loadHexenTemplates() {
+        if (hexenTemplates) return hexenTemplates;
+        if (!Coop.fetchSync) return null;
+        try {
+            const res = Coop.fetchSync('GET', 'data/Map001.json');
+            if (res.status !== 200) return null;
+            const data = JSON.parse(res.text);
+            const tpls = HEXEN_IDS.map((id) => data && data.events && data.events[id]);
+            if (tpls.some((t) => !t || !Array.isArray(t.pages))) return null;
+            hexenTemplates = tpls;
+            return hexenTemplates;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function existingHexenOpener() {
+        if (!window.$gameMap) return null;
+        return $gameMap.events().find((ev) => {
+            const d = ev && !ev._erased && ev.event();
+            if (!d || !Array.isArray(d.pages) || !d.pages[0]) return false;
+            const hasPage = d.pages.some((p) => p.conditions && p.conditions.switch1Valid && p.conditions.switch1Id === 1210);
+            const hasChoice = (d.pages[0].list || []).some((c) => c.code === 102 && Array.isArray(c.parameters[0]) && c.parameters[0].some((s) => /Use the Hexen/i.test(s)));
+            return hasPage && hasChoice;
+        }) || null;
+    }
+
+    function overlayOpen() {
+        if (document.querySelector('#coop-chat.open, #coop-lobby.open, #coop-together.open, #coop-setup.open')) return true;
+        const help = document.getElementById('coop-help');
+        return !!(help && help.style.display !== 'none');
+    }
+
+    function canOpenHexen(fromMenu) {
+        const scene = window.SceneManager && SceneManager._scene;
+        if (!(Coop.rules && Coop.rules.hexen)) return false;
+        if (!fromMenu && (!(scene instanceof Scene_Map) || !scene.isActive() || SceneManager.isSceneChanging())) return false;
+        if (Coop.dead || Coop.battle || (window.$gameParty && $gameParty.inBattle())) return false;
+        if (!window.$gameMap || !window.$dataMap || !window.$gamePlayer) return false;
+        if ($gameMap.isEventRunning() || $gamePlayer.isTransferring() || (window.$gameMessage && $gameMessage.isBusy())) return false;
+        if (!window.$gameSwitches || $gameSwitches.value(1210)) return false;
+        const mapId = $gameMap.mapId();
+        if (mapId === 10 || mapId === 86) return false;
+        return !overlayOpen();
+    }
+
+    function cleanupPocketHexen(sameMap) {
+        const cur = pocketHexen;
+        if (!cur) return;
+        pocketHexen = null;
+        for (const id of cur.ids) {
+            Coop._localEvents.delete(cur.mapId + ',' + id);
+            if (sameMap) {
+                if (window.$gameMap && Array.isArray($gameMap._events)) delete $gameMap._events[id];
+                if (window.$dataMap && Array.isArray($dataMap.events)) delete $dataMap.events[id];
+            }
+        }
+        if (sameMap && cur.origDataLen && window.$dataMap && Array.isArray($dataMap.events)) {
+            $dataMap.events.length = cur.origDataLen;
+        }
+        if (sameMap && cur.origEvLen && window.$gameMap && Array.isArray($gameMap._events)) {
+            $gameMap._events.length = cur.origEvLen;
+        }
+        if (cur.exitId && window.$gameSelfSwitches && $gameSelfSwitches._data) {
+            delete $gameSelfSwitches._data[cur.mapId + ',' + cur.exitId + ',A'];
+        }
+        if (sameMap && cur.usedTable && cur.tone && cur.tone.some((v) => v !== 0) && window.$gameScreen) {
+            $gameScreen.startTone(cur.tone, 15);
+        }
+    }
+
+    Coop.openHexen = function () {
+        if (!canOpenHexen()) return false;
+        const mapId = $gameMap.mapId();
+        const tone = window.$gameScreen && $gameScreen.tone ? $gameScreen.tone().slice() : [0, 0, 0, 0];
+        const existing = existingHexenOpener();
+        if (existing) {
+            pocketHexen = { mapId, ids: [], exitId: 0, origDataLen: 0, origEvLen: 0, tone, started: false, usedTable: false };
+            existing.start();
+            return true;
+        }
+        const tpls = loadHexenTemplates();
+        if (!tpls) return false;
+        const origDataLen = $dataMap.events.length;
+        const origEvLen = $gameMap._events.length;
+        const base = origDataLen + 1;
+        const ids = [];
+        for (let i = 0; i < tpls.length; i++) {
+            const id = base + i;
+            const clone = JSON.parse(JSON.stringify(tpls[i]));
+            clone.id = id;
+            clone.x = -1;
+            clone.y = -1;
+            for (const p of clone.pages) {
+                if (!p) continue;
+                p.image = Object.assign({}, p.image, { characterName: '', tileId: 0 });
+                p.through = true;
+                p.priorityType = 0;
+            }
+            Coop._localEvents.add(mapId + ',' + id);
+            $dataMap.events[id] = clone;
+            $gameMap._events[id] = new Game_Event(mapId, id);
+            ids.push(id);
+        }
+        $gameMap.refresh();
+        pocketHexen = { mapId, ids, exitId: base + 1, origDataLen, origEvLen, tone, started: false, usedTable: false };
+        $gameMap._events[base].start();
+        return true;
+    };
+
+    const _hexenMapUpdate = Scene_Map.prototype.update;
+    Scene_Map.prototype.update = function () {
+        _hexenMapUpdate.call(this);
+        if (pendingHexenFromMenu && this.isActive() && !SceneManager.isSceneChanging() && !(window.$gamePlayer && $gamePlayer.isTransferring())) {
+            pendingHexenFromMenu = false;
+            Coop.openHexen();
+        }
+        if (!pocketHexen) return;
+        if (!window.$gameMap || $gameMap.mapId() !== pocketHexen.mapId) {
+            cleanupPocketHexen(false);
+            return;
+        }
+        if (window.$gameSwitches && $gameSwitches.value(1210)) pocketHexen.usedTable = true;
+        const active = (window.$gameSwitches && $gameSwitches.value(1210))
+            || $gameMap.isEventRunning()
+            || !!(pocketHexen.exitId && window.$gameSelfSwitches && $gameSelfSwitches.value([pocketHexen.mapId, pocketHexen.exitId, 'A']));
+        if (active) pocketHexen.started = true;
+        else if (pocketHexen.started) cleanupPocketHexen(true);
+    };
+
+    document.addEventListener('keydown', function (e) {
+        if (e.code !== 'KeyH' || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+        if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+        if (Coop.openHexen()) e.preventDefault();
+    });
+
+    const _hexenMenuCommands = Window_MenuCommand.prototype.makeCommandList;
+    Window_MenuCommand.prototype.makeCommandList = function () {
+        _hexenMenuCommands.call(this);
+        if (!(Coop.rules && Coop.rules.hexen)) return;
+        const at = this._list.findIndex((c) => c.symbol === 'options');
+        const entry = { name: 'Hexen', symbol: 'coopHexen', enabled: canOpenHexen(true), ext: null };
+        if (at >= 0) this._list.splice(at, 0, entry);
+        else this._list.push(entry);
+    };
+    const _hexenMenuDraw = Window_MenuCommand.prototype.drawItem;
+    Window_MenuCommand.prototype.drawItem = function (index) {
+        if (this.commandSymbol(index) === 'coopHexen') {
+            const rect = this.itemRectForText(index);
+            this.resetTextColor();
+            this.changePaintOpacity(this.isCommandEnabled(index));
+            this.drawIcon(273, rect.x - 4, rect.y + 2);
+            return;
+        }
+        _hexenMenuDraw.call(this, index);
+    };
+    const _hexenMenuCreate = Scene_Menu.prototype.createCommandWindow;
+    Scene_Menu.prototype.createCommandWindow = function () {
+        _hexenMenuCreate.call(this);
+        this._commandWindow.setHandler('coopHexen', function () {
+            pendingHexenFromMenu = true;
+            SceneManager.pop();
+        });
     };
 
     // The hut village (map 22) has doors that lead to map 41, which the game
@@ -526,4 +772,40 @@
             return orig.call(this, g ? Object.assign({}, se, { volume: se.volume * g }) : se);
         };
     }
+
+    // Map 101 (Passageway) EV54 forgot the switch 3520 (Filter Effects) gate that
+    // every other filter map has, so with Filter Effects off it fights CE 309
+    // (DISABLE_FILTER_EFFECTS) every frame and strobes the screen at 30 Hz.
+    const _pluginCommand = Game_Interpreter.prototype.pluginCommand;
+    Game_Interpreter.prototype.pluginCommand = function (command, args) {
+        const cmd = String(command || '').toUpperCase();
+        if ((cmd === 'CREATEFILTER' || cmd === 'SETFILTER') && window.$gameSwitches && !$gameSwitches.value(3520)) return;
+        _pluginCommand.call(this, command, args);
+    };
+
+    // A troop-wide lethal wipe (command 331: -1, decrease, >= 9999, allow KO)
+    // skips hidden members because changeHp checks isAlive(), and
+    // HIME_EndPhaseTriggers runs later turn-end pages before checkBattleEnd().
+    // A troop whose parts appear on a later page (troop 191 p7 -> p10) then
+    // brings those parts in alive after the body died. Knock out hidden
+    // members too when a troop-wide wipe kills every appeared enemy, and do not
+    // unhide members that are already knocked out.
+    const _command331 = Game_Interpreter.prototype.command331;
+    Game_Interpreter.prototype.command331 = function () {
+        const p = this._params;
+        const ret = _command331.call(this);
+        if (p[0] === -1 && p[1] === 1 && p[4] && this.operateValue(p[1], p[2], p[3]) <= -9999 && $gameTroop.isAllDead()) {
+            for (const e of $gameTroop.members()) if (e.isHidden() && !e.isDeathStateAffected()) e.addNewState(e.deathStateId());
+        }
+        return ret;
+    };
+    const _command335 = Game_Interpreter.prototype.command335;
+    Game_Interpreter.prototype.command335 = function () {
+        const target = this._params[0];
+        if (target >= 0) {
+            const e = $gameTroop.members()[target];
+            if (e && e.isDeathStateAffected()) return true;
+        }
+        return _command335.call(this);
+    };
 })();

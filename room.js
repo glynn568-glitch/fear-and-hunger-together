@@ -37,7 +37,7 @@ class Room {
         this.decider = null; // the host person last told so (tellDecider)
         this.runId = '';
         this.world = { sw: {}, va: {}, ss: {}, el: {}, fs: {} };
-        this.rules = { balance: true, loot: false }; // the host's run options (Balance changes, Instanced loot), for everyone
+        this.rules = { balance: true, loot: false, hexen: false }; // the host's run options (Balance changes, Instanced loot, Hexen anywhere), for everyone
         this.founded = false; // a run is in progress with at least one player in it
         this.entered = new Set(); // names that have been in the current run since it was founded
         this.baseStamp = 0; // the save the run was carried on from, if it was
@@ -567,6 +567,41 @@ class Room {
             this.trace('Join', peer);
             this.trace('BeginLoad', peer);
             this.send(peer, { t: 'go' });
+            break;
+        }
+        case 'claim': { // Atomic Pick + Ready (or Join if founded)
+            const run = this.lobbyRun(peer);
+            if (!run) { no('The host has not chosen the run yet.'); break; }
+            if (!this.atTitle(peer)) { no(notAtTitle); break; }
+            if (this.inLine(peer)) { no('You are already on your way in.'); break; }
+            if (lob.away) { no('You were away. Press any key and try again.'); break; }
+            if (peer !== host && lob.ready) { no('Unready first.'); break; }
+            const wantPick = character(msg.pick);
+            const wantHas = character(msg.has);
+            const want = wantPick || wantHas;
+            if (!want) { no('Choose a character.'); break; }
+            if (peer === host && !this.founded && (run.kind !== 'new' || !wantPick)) { no('You are carrying your save on, so you come in as who it is.'); break; }
+            if (msg.join || this.founded) {
+                if (!this.founded) { no('The run has not started yet.'); break; }
+                if (this.lobbyBusy().has(want)) { no(taken(want)); break; }
+                lob.pick = wantPick;
+                if (!wantPick) lob.has = wantHas;
+                lob.ready = false;
+                this.lobby.line.add(peer.name.toLowerCase());
+                this.trace('ClaimJoin', peer, { p: wantPick, h: wantPick ? 0 : wantHas });
+                this.trace('BeginLoad', peer);
+                this.send(peer, { t: 'go' });
+                break;
+            }
+            if (this.lobby.line.size) { no(onTheWay); break; }
+            if (others.some((p) => (p === host || (p.lob && p.lob.ready)) && this.lobbyChar(p) === want) || this.lobbyBusy().has(want)) {
+                no(taken(want));
+                break;
+            }
+            lob.pick = wantPick;
+            if (!wantPick) lob.has = wantHas;
+            lob.ready = peer !== host;
+            this.trace('Claim', peer, { p: wantPick, h: wantPick ? 0 : wantHas });
             break;
         }
         case 'leave': // called, and not coming after all (their save is gone): as if their line had dropped

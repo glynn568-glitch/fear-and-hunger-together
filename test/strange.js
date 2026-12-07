@@ -41,7 +41,7 @@ function copy(from, to) {
 // What the server needs, copied (a junction would be resolved back to this folder).
 async function copyMod(dir) {
     await fs.promises.rm(dir, { recursive: true, force: true });
-    for (const rel of ['server.js', 'room.js', 'partners.js', 'package.json', 'client', 'node_modules/ws']) copy(path.join(ROOT, rel), path.join(dir, rel));
+    for (const rel of ['server.js', 'room.js', 'partners.js', 'package.json', 'client', 'relay', 'node_modules/ws']) copy(path.join(ROOT, rel), path.join(dir, rel));
     for (const name of fs.readdirSync(path.join(ROOT, 'tools')).filter((n) => n.endsWith('.js'))) copy(path.join(ROOT, 'tools', name), path.join(dir, 'tools', name));
     await fs.promises.rm(path.join(dir, 'client', 'mapnames.json'), { force: true });
     return dir;

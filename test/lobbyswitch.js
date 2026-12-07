@@ -6,7 +6,7 @@
 const { startServer, launch, openPlayer, waitFor, sleep } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
-const { titleReady, menu, hud, hudIs, key, choose, menuIs, watch, toTitle, who, errorsOf } = require('./lobbylib');
+const { titleReady, hudIs, lobbyIs, lobbyState, clickLobby, clickCard, watch, toTitle, who, errorsOf } = require('./lobbylib');
 
 const ENKI = 8560, PHO = 8660;
 
@@ -46,25 +46,22 @@ const ENKI = 8560, PHO = 8660;
         await waitFor(p, titleReady, 30000, 'pho at the title').catch(() => {});
 
         // Enki continues his save; pho chooses.
-        await menuIs(e, ['Run: choose...', 'As: -~', 'Start~', 'Together']);
-        await choose(e, 'Run: choose...');
-        await choose(e, 'Continue');
-        await waitFor(e, () => SceneManager._scene instanceof Scene_Load && SceneManager.isCurrentSceneStarted() && !SceneManager.isSceneChanging(), 20000, 'the load screen');
-        await sleep(300);
-        await key(e, 'Enter');
-        await waitFor(e, titleReady, 20000, 'Enki back at the title').catch(() => {});
-        await menuIs(p, ['As: choose...', 'Together']);
-        await choose(p, 'As: choose...');
-        await waitFor(p, () => Coop.lobby.mode === 'pick', 5000, 'pho\'s list').catch(() => {});
-        await sleep(300);
-        const list = await menu(p);
-        const lines = list.lines.join('|');
-        check('Cahara is his: free new, and his own run\'s save offered', /^Cahara\|D'arce\|Enki \(Enki\)~\|Ragnvaldr\|Cahara, other run, Lv \d+\|Back$/.test(lines),
-            lines + ' || ' + JSON.stringify(await p.evaluate(() => ({ rows: Coop.lobby.rows, held: Coop.lobby.held, others: Coop.others().map((o) => [o.id, o.name, o.st, o.ini]) }))));
-        await choose(p, list.lines.find((l) => /^Cahara, other run/.test(l)) || 'Back');
-        await choose(p, ((await menu(p)).lines[0]) || 'Back');
-        check('brought: Enki can start', await menuIs(e, [(await menu(e)).lines[0], 'As: Enki (the save)~', 'Start', 'Together']) && await hudIs(e, /pho Cahara/), JSON.stringify(await menu(e)) + ' ' + await hud(e));
-        await choose(e, 'Start');
+        await lobbyIs(e);
+        await clickLobby(e, '[data-save-slot="1"]');
+        await lobbyIs(p);
+        await waitFor(p, () => !!document.querySelector('#coop-lobby [data-card-act="other"][data-char="661"]'), 15000, 'pho sees Cahara Bring save');
+        const stP = await lobbyState(p);
+        const cahara = stP.cards.find((c) => c.char === 661);
+        const enki = stP.cards.find((c) => c.char === 663);
+        check('Cahara is his: free new, and his own run\'s save offered',
+            cahara && !cahara.taken && cahara.acts.some((x) => x.act === 'pick') && cahara.acts.some((x) => x.act === 'other') && enki && enki.taken && /Taken by Enki/.test(enki.badge),
+            JSON.stringify(stP));
+        await clickCard(p, 'other', 661);
+        await sleep(200);
+        await clickCard(p, 'other', 661);
+        await waitFor(e, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Enki Start enabled');
+        check('brought: Enki can start', !(await lobbyState(e)).startDisabled && await hudIs(e, /pho Cahara/), JSON.stringify(await lobbyState(e)));
+        await clickLobby(e, '[data-do=start]');
         const live = () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring() && SceneManager._scene.isActive();
         const inE = await waitFor(e, live, 40000, 'Enki in').then(() => true, () => false);
         const inP = await waitFor(p, live, 40000, 'pho in').then(() => true, () => false);
@@ -75,7 +72,7 @@ const ENKI = 8560, PHO = 8660;
         await sleep(2500);
         let log = '';
         try { log = require('fs').readFileSync(require('path').join(require('path').dirname(own.saves), 'server-' + PHO + '.log'), 'utf8'); } catch (err) { /* none */ }
-        check('pho\'s own PC kept the lobby after the switch', /joined http/.test(log) && /note pho: lobby menu: .*Cahara, other run/.test(log), log.split('\n').filter((l) => / note pho/.test(l)).slice(-6).join(' || '));
+        check('pho\'s own PC kept the lobby after the switch', /joined http/.test(log) && /note pho: lobby modal: .*Bring save/.test(log), log.split('\n').filter((l) => / note pho/.test(l)).slice(-6).join(' || '));
         await errors('a switched link');
     } catch (err) {
         console.error(err);

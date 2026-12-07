@@ -16,7 +16,8 @@
 const path = require('path');
 const fs = require('fs');
 const { spawnSync } = require('child_process');
-const puppeteer = require('puppeteer-core');
+const cdp = require('./cdp');
+const { partnersDir } = require('./paths');
 const installBot = require('./bot-page');
 const { createBrain, detect } = require('./brain');
 
@@ -131,17 +132,15 @@ process.on('uncaughtException', (e) => {
     if (!CHROME) { console.error('Chrome or Edge was not found. Set CHROME to its path.'); process.exit(1); }
     const url = new URL(urlArg);
     url.searchParams.set('name', botName);
-    browser = await puppeteer.launch({
+    browser = await cdp.launch({
         executablePath: CHROME,
-        headless: show ? false : 'new',
+        headless: !show,
         defaultViewport: show ? null : { width: 816, height: 624 },
         args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio', '--window-size=880,720',
             '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'],
-        // One profile per partner name, kept in the mod's own folder and reused:
+        // One profile per partner name, kept in the user data folder and reused:
         // a fresh one each time piled up in the system temp folder.
-        userDataDir: path.join(FLATPAK ? path.join(process.env.HOME || '', '.var', 'app', FLATPAK, 'data', 'fh-partners') : path.join(__dirname, '..', 'data', 'partners'), (url.port || '80') + '-' + (botName.replace(/\W/g, '') || 'partner')),
-        // Shutting down is ours to do (it leaves the world first), not puppeteer's.
-        handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+        userDataDir: path.join(FLATPAK ? path.join(process.env.HOME || '', '.var', 'app', FLATPAK, 'data', 'fh-partners') : partnersDir(), (url.port || '80') + '-' + (botName.replace(/\W/g, '') || 'partner')),
     });
     page = (await browser.pages())[0] || await browser.newPage();
     page.on('console', (m) => { const t = m.text(); if (t.startsWith('[bot]') || (process.env.BOT_VERBOSE && t.startsWith('[coop]'))) console.log(t); });

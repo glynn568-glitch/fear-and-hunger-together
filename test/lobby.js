@@ -9,7 +9,7 @@
 const { startServer, launch, openPlayer, goOnline, waitFor, sleep } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
-const { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
+const { titleReady, hud, hudIs, dimRows, key, choose, menuIs, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
 
 const PORT = 8541;
 
@@ -48,14 +48,12 @@ async function tunnelRun(check) {
         await b.evaluate(() => Coop.together.close());
         await sleep(500);
         await waitFor(b, () => Coop.lobby.on, 15000, 'Bo in the lobby').catch(() => {});
-        check('two at the title over the tunnel: the host chooses the run', await menuIs(a, ['Run: choose...', 'As: -~', 'Start~', 'Together']), JSON.stringify(await menu(a)));
-        await choose(a, 'Run: choose...');
-        await choose(a, 'New run');
-        await choose(a, 'Enki');
-        await choose(b, 'As: choose...');
-        await choose(b, 'Ragnvaldr');
-        check('everyone has chosen: Start', await menuIs(a, ['Run: New', 'As: Enki', 'Start', 'Together']), JSON.stringify(await menu(a)));
-        await choose(a, 'Start');
+        check('two at the title over the tunnel: the lobby opens for both', await lobbyIs(a) && await lobbyIs(b), JSON.stringify([await lobbyState(a), await lobbyState(b)]));
+        await clickCard(a, 'hostpick', 663);
+        await clickCard(b, 'pick', 664);
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled over tunnel');
+        check('everyone has chosen: Start', !(await lobbyState(a)).startDisabled, JSON.stringify(await lobbyState(a)));
+        await clickLobby(a, '[data-do=start]');
         for (const p of pages) await waitFor(p, () => SceneManager._scene instanceof Scene_Map, 30000, p.label + '\'s game to start').catch(() => {});
         const inAB = await playIn(pages, 300000);
         check('both come through the opening into one run', inAB[0] && inAB[1] && (await a.evaluate(() => Coop.world.runId)) === (await b.evaluate(() => Coop.world.runId)), JSON.stringify(inAB));
@@ -66,10 +64,8 @@ async function tunnelRun(check) {
         check('each corner list names the other', /^Bo /.test(cornerA) && /^Ann /.test(cornerB), cornerA + ' || ' + cornerB);
         for (const p of pages) await p.evaluate(() => T.settle());
         await toTitle(b);
-        check('at the title with the run under way: Join', await menuIs(b, ['Join', 'Together']), JSON.stringify(await menu(b)));
-        await choose(b, 'Join');
-        await waitFor(b, () => Coop.lobby.mode === 'pick', 5000, 'Bo\'s list').catch(() => {});
-        await key(b, 'Enter');
+        check('at the title with the run under way: Join card', await lobbyIs(b) && !!(await lobbyState(b)).cards.find((c) => c.char === 664 && c.acts.some((x) => x.act === 'join')), JSON.stringify(await lobbyState(b)));
+        await clickCard(b, 'join', 664);
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map, 30000, 'Bo in the opening');
         const inB = await playIn([b], 300000, true);
         const wb2 = await who(b);
@@ -100,7 +96,20 @@ async function tunnelRun(check) {
         await a.evaluate(install);
         await a.evaluate(watch);
         await sleep(600);
-        check('alone at the title: the game\'s own menu', (await menu(a)).lines.join('|') === 'New Game|Continue~|Together', JSON.stringify(await menu(a)));
+        check('alone at the title: the game\'s own menu', await menuIs(a, ['New Game', 'Continue~', 'Together']), JSON.stringify(await a.evaluate(() => SceneManager._scene._commandWindow._list.map((c) => c.name))));
+        const soloTogether = await a.evaluate(() => {
+            const w = SceneManager._scene._commandWindow, i = w._list.findIndex((c) => c.name === 'Together');
+            const r = w.itemRect(i), box = Graphics._canvas.getBoundingClientRect(), k = box.width / Graphics.width;
+            return { x: box.left + (w.x + w.padding + r.x + r.width / 2) * k, y: box.top + (w.y + w.padding + r.y + r.height / 2) * k };
+        });
+        await a.mouse.move(soloTogether.x, soloTogether.y);
+        await sleep(200);
+        const hovered = await a.evaluate(() => SceneManager._scene._commandWindow.index());
+        await a.mouse.click(soloTogether.x, soloTogether.y);
+        await sleep(200);
+        const clickedOpen = await a.evaluate(() => Coop.together.isOpen());
+        await a.evaluate(() => Coop.together.close());
+        check('solo title menu takes the mouse (hover and click on Together)', hovered === 2 && clickedOpen, JSON.stringify({ hovered, clickedOpen }));
         // Bo's PC is slow: lobby.js comes in 2 s after the line is up, and the room's one word on the lobby before it.
         const b = await openPlayer(browser, `http://localhost:${PORT + 100}/?name=Bo`, 'Bo', { 'lobby.js': 2000 });
         pages = [a, b];
@@ -113,8 +122,9 @@ async function tunnelRun(check) {
         // The second page in, through its own server. Under load its lobby.js came in after the room had said
         // the lobby was on, and the room says it again only when it changes (gate 11/14): Bo sat out the lobby.
         await waitFor(b, () => Coop.lobby.on, 15000, 'Bo in the lobby').catch(() => {});
-        check('two at the title: the host chooses the run', await menuIs(a, ['Run: choose...', 'As: -~', 'Start~', 'Together']), JSON.stringify(await menu(a)));
-        check('and the friend\'s As: waits for it, the host shown choosing', await menuIs(b, ['As: (Ann is choosing the run)~', 'Together']) && await hudIs(b, /Ann choosing the run/), JSON.stringify(await menu(b)) + ' / ' + await hud(b));
+        check('two at the title: the lobby opens for the host and hides the title menu', await lobbyIs(a), JSON.stringify(await lobbyState(a)));
+        const waitB = await lobbyIs(b) ? await lobbyState(b) : null;
+        check('and the friend waits for the host to choose the run, shown in HUD', !!waitB && /Waiting for Ann to choose a run/.test(waitB.runText) && await hudIs(b, /Ann choosing the run/), JSON.stringify(waitB) + ' / ' + await hud(b));
 
         //--- run options in Together: the host ticks, the friend sees them and cannot tick
         // Each option: ticked +/-, greyed (faint) !, and ~ where it takes no clicks.
@@ -124,75 +134,70 @@ async function tunnelRun(check) {
         await a.evaluate(() => Coop.together.open());
         await b.evaluate(() => Coop.together.open());
         await sleep(300);
-        check('Together shows the host the run options, to tick', /^loot- balance\+ \| $/.test(await rulesBox(a)), await rulesBox(a));
+        check('Together shows the host the run options, to tick', /^loot- balance\+ hexen- \| $/.test(await rulesBox(a)), await rulesBox(a));
         // The friend's box, once the host's word has come down the line (80 ms each way on the gate's poor line).
         const boxSays = async (re) => { for (let end = Date.now() + 5000; Date.now() < end && !re.test(await rulesBox(b));) await sleep(100); return rulesBox(b); };
         await a.click('#coop-together [data-rule=loot]');
         const ticked = await boxSays(/^loot\+/);
-        check('the friend\'s Together ticks it as the host sees it, not greyed, set by the host', /^loot\+~ balance\+~ \| set by the host$/.test(ticked), ticked);
+        check('the friend\'s Together ticks it as the host sees it, not greyed, set by the host', /^loot\+~ balance\+~ hexen-~ \| set by the host$/.test(ticked), ticked);
         check('and the corner list does not say it again (his playtest 11/14)', await hudIs(b, /^(?![\s\S]*Instanced loot)/), await hud(b));
         check('and the host\'s choice is kept', await a.evaluate(() => ConfigManager.coopLoot === true && Coop.rules.loot === true && ConfigManager.makeData().coopLoot === true));
         await b.click('#coop-together [data-rule=balance]').catch(() => {});
         await sleep(300);
-        check('the friend cannot change them', await b.evaluate(() => Coop.rules.balance === true && ConfigManager.coopBalance === true) && /^loot\+~ balance\+~/.test(await rulesBox(b)), await rulesBox(b));
+        check('the friend cannot change them', await b.evaluate(() => Coop.rules.balance === true && ConfigManager.coopBalance === true) && /^loot\+~ balance\+~ hexen-~/.test(await rulesBox(b)), await rulesBox(b));
         await a.click('#coop-together [data-rule=loot]');
         const unticked = await boxSays(/^loot-/);
-        check('ticked off: the friend\'s box follows', /^loot-~ balance\+~/.test(unticked), unticked);
+        check('ticked off: the friend\'s box follows', /^loot-~ balance\+~ hexen-~/.test(unticked), unticked);
         await a.evaluate(() => Coop.together.close());
         await b.evaluate(() => Coop.together.close());
         await sleep(300);
-        await choose(a, 'Run: choose...');
-        check('Run: offers a new run or a save', await menuIs(a, ['New run', 'Continue~', 'Back']), JSON.stringify(await menu(a)));
-        await choose(a, 'New run');
-        check('New run asks who the host plays', await menuIs(a, ['Cahara', "D'arce", 'Enki', 'Ragnvaldr', 'Back']), JSON.stringify(await menu(a)));
-        await choose(a, 'Enki');
-        check('the host\'s lines say the run, who they are, and whom Start waits on', await menuIs(a, ['Run: New', 'As: Enki', 'Start (waiting on Bo)~', 'Together']), JSON.stringify(await menu(a)));
-        check('the friend is asked who they come in as', await menuIs(b, ['As: choose...', 'Together']), JSON.stringify(await menu(b)));
-        await sleep(400);
+
+        check('host lobby offers New run and all 4 character cards', (await lobbyState(a)).saves.some((x) => x.run === 'new') && (await lobbyState(a)).cards.length === 4, JSON.stringify(await lobbyState(a)));
+        await clickCard(a, 'hostpick', 663); // Enki -> also picks New run atomically
+        await waitFor(a, () => {
+            const s = document.querySelector('#coop-lobby [data-do=start]');
+            return s && s.disabled && /waiting on Bo/.test(s.textContent);
+        }, 10000, 'Start says waiting on Bo');
+        const pickedHost = await lobbyState(a);
+        check('host state says New run, who host picked, and whom Start waits on', pickedHost.saves.some((x) => x.run === 'new' && x.on) && pickedHost.cards.find((c) => c.char === 663).mine && pickedHost.startDisabled && /waiting on Bo/.test(pickedHost.startText), JSON.stringify(pickedHost));
+        await waitFor(b, () => /Host selected: New run/.test((document.querySelector('#coop-lobby [data-part=run]') || {}).textContent || ''), 10000, 'friend sees New run');
+        await sleep(300);
         check('the corner list says who is who, the run on the host\'s row', /^Ann new run, Enki \| Bo choosing/.test(await hud(b)), await hud(b));
-        await choose(a, 'Start (waiting on Bo)'); // greyed: nothing
+        await a.evaluate(() => document.querySelector('#coop-lobby [data-do=start]').click());
         await sleep(300);
-        check('a greyed Start does nothing', await a.evaluate(() => !Coop.lobby.going && !Coop.lobby.line.length));
-        // His playtest 11/14: a greyed Ready only buzzed until "Come in as..." had been used. Now choosing is the ready (11/22).
-        // And the title's menu takes the mouse, as Together does: pointing picks a line, a click chooses it.
-        const lineAt = (p, name) => p.evaluate((name) => {
-            const w = SceneManager._scene._commandWindow, i = w._list.findIndex((c) => c.name === name);
-            const r = w.itemRect(i), box = Graphics._canvas.getBoundingClientRect(), k = box.width / Graphics.width;
-            return { x: box.left + (w.x + w.padding + r.x + r.width / 2) * k, y: box.top + (w.y + w.padding + r.y + r.height / 2) * k };
-        }, name);
-        // A Steam Deck is 1280x800 (11/22). The line a mouse uses has to sit on the picture there too.
+        check('a disabled Start does nothing', await a.evaluate(() => !Coop.lobby.going && !Coop.lobby.line.length));
+
+        // Steam Deck 1280x800 layout & greyed taken card named with holder
         await b.setViewport({ width: 1280, height: 800 });
-        await sleep(400);
-        const together = await lineAt(b, 'Together');
-        check('a lobby menu at 1280x800: the line sits on the picture', together.x >= 0 && together.y >= 0 && together.x < 1280 && together.y < 800, JSON.stringify(together));
-        await b.mouse.move(together.x, together.y);
-        await sleep(200);
-        check('pointing at a line of the title menu puts the cursor there', (await menu(b)).at === 1, JSON.stringify(await menu(b)));
-        const asLine = await lineAt(b, 'As: choose...');
-        await b.mouse.move(asLine.x, asLine.y);
-        await sleep(200);
-        await b.mouse.click(asLine.x, asLine.y);
-        check('As: opens the character list, the host\'s greyed with their name', await menuIs(b, ['Cahara', "D'arce", 'Enki (Ann)~', 'Ragnvaldr', 'Back']), JSON.stringify(await menu(b)));
-        await b.setViewport({ width: 900, height: 700 });
         await sleep(300);
-        await choose(b, "D'arce");
-        check('and choosing readies them: the line says who', await menuIs(b, ["As: D'arce, new", 'Together']) && await b.evaluate(() => !!(Coop.lobby.rows[Coop.id] || {}).ready), JSON.stringify(await menu(b)));
-        await choose(b, "As: D'arce, new");
-        check('As: again: the list opens with the cursor on their pick', await menuIs(b, ['Cahara', "D'arce", 'Enki (Ann)~', 'Ragnvaldr', 'Back']) && (await menu(b)).at === 1, JSON.stringify(await menu(b)));
-        await choose(b, 'Ragnvaldr');
-        check('a change of mind while ready: still ready, as the new one', await menuIs(b, ['As: Ragnvaldr, new', 'Together']) && await b.evaluate(() => { const r = Coop.lobby.rows[Coop.id] || {}; return r.ready && r.pick === 664; }), JSON.stringify(await b.evaluate(() => Coop.lobby.rows[Coop.id])));
-        // Their list was up while the host took Enki: the room drops that pick, and the ready sent with it must not stand as
-        // Ragnvaldr (Grok 11/14); the refusal says why (11/21).
+        const fitsDeck = await b.evaluate(() => Array.from(document.querySelectorAll('#coop-lobby .coop-card, #coop-lobby [data-do=together]')).every((el) => {
+            const r = el.getBoundingClientRect();
+            return r.left >= 0 && r.top >= 0 && r.right <= 1280 && r.bottom <= 800;
+        }));
+        const enkiOnB = (await lobbyState(b)).cards.find((c) => c.char === 663);
+        check('lobby cards sit inside 1280x800 Deck viewport and grey Enki with host name', fitsDeck && enkiOnB.taken && /Taken by Ann/.test(enkiOnB.badge) && enkiOnB.acts.length === 0, JSON.stringify({ fitsDeck, enkiOnB }));
+        await b.setViewport({ width: 900, height: 700 });
+        await sleep(200);
+
+        await clickCard(b, 'pick', 662); // D'arce
+        await waitFor(b, () => (Coop.lobby.rows[Coop.id] || {}).ready && (Coop.lobby.rows[Coop.id] || {}).pick === 662, 10000, 'Bo ready as D\'arce');
+        check('clicking a character card claims and readies them', /Ready/.test((await lobbyState(b)).cards.find((c) => c.char === 662).badge), JSON.stringify(await lobbyState(b)));
+
+        await clickCard(b, 'pick', 664); // Switch while ready -> unready + reclaim Ragnvaldr
+        await waitFor(b, () => (Coop.lobby.rows[Coop.id] || {}).ready && (Coop.lobby.rows[Coop.id] || {}).pick === 664, 10000, 'Bo switches while ready to Ragnvaldr');
+        check('clicking another card while ready switches and stays ready as the new character', (await lobbyState(b)).cards.find((c) => c.char === 664).mine && /Ready/.test((await lobbyState(b)).cards.find((c) => c.char === 664).badge), JSON.stringify(await lobbyState(b)));
+
+        // Wire-level clash: a pick dropped by the room must not leave them ready as their old character.
         await b.evaluate(() => { Coop.send({ t: 'lobby', do: 'ready', on: false }); Coop.send({ t: 'lobby', do: 'pick', pick: 663 }); Coop.send({ t: 'lobby', do: 'ready', on: true, pick: 663 }); });
         await sleep(600);
         check('a pick the room drops does not ready them as their old one, and says why', await b.evaluate(() => { const r = Coop.lobby.rows[Coop.id] || {}; return !r.ready && r.pick === 664 && Coop.log.some((l) => /pick refused: Enki is taken by Ann/.test(l)); }), JSON.stringify(await b.evaluate(() => Coop.lobby.rows[Coop.id])));
-        check('not ready: their row is dim, and Start waits on them', (await dimRows(a)).some((r) => /Bo choosing/.test(r)) && await menuIs(a, ['Run: New', 'As: Enki', 'Start (waiting on Bo)~', 'Together']), JSON.stringify(await dimRows(a)));
-        await choose(b, 'As: choose...');
-        check('the list opens with the cursor on their pick', await menuIs(b, ['Cahara', "D'arce", 'Enki (Ann)~', 'Ragnvaldr', 'Back']) && (await menu(b)).at === 3, JSON.stringify(await menu(b)));
-        await key(b, 'Enter');
-        check('everyone has chosen: Start', await menuIs(a, ['Run: New', 'As: Enki', 'Start', 'Together']), JSON.stringify(await menu(a)));
-        check('chosen: their row is lit and says who', !(await dimRows(a)).some((r) => /Bo/.test(r)) && /Bo Ragnvaldr/.test(await hud(a)), await hud(a));
-        await choose(a, 'Start');
+        check('not ready: their row is dim, and Start waits on them', (await dimRows(a)).some((r) => /Bo choosing/.test(r)) && /Start \(waiting on Bo\)/.test((await lobbyState(a)).startText) && (await lobbyState(a)).startDisabled, JSON.stringify(await dimRows(a)));
+
+        await clickCard(b, 'pick', 664);
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled');
+        check('everyone has chosen: Start', !(await lobbyState(a)).startDisabled && (await lobbyState(a)).startText === 'Start', JSON.stringify(await lobbyState(a)));
+        check('chosen: their row is lit and says who', await hudIs(a, /Bo Ragnvaldr/) && !(await dimRows(a)).some((r) => /Bo/.test(r)), await hud(a));
+        await clickLobby(a, '[data-do=start]');
         for (const p of [a, b]) await waitFor(p, () => SceneManager._scene instanceof Scene_Map, 20000, p.label + '\'s game to start').catch(() => {});
         check('Start starts both games at once', await a.evaluate(() => SceneManager._scene instanceof Scene_Map) && await b.evaluate(() => SceneManager._scene instanceof Scene_Map));
         const inAB = await playIn([a, b], 300000);
@@ -207,19 +212,18 @@ async function tunnelRun(check) {
         //--- 2. the run under way: Join ------------------------------------------
         for (const p of [a, b]) await p.evaluate(() => T.settle());
         await toTitle(b);
-        check('at the title with the run under way: Join', await menuIs(b, ['Join', 'Together']), JSON.stringify(await menu(b)));
+        check('at the title with the run under way: Join card', await lobbyIs(b) && !!(await lobbyState(b)).cards.find((c) => c.char === 664 && c.acts.some((x) => x.act === 'join')), JSON.stringify(await lobbyState(b)));
         await sleep(600);
         check('the corner list says who is in, and where, and who is not', /^Ann in( · [^|]*)? \| Bo not in/.test(await hud(b)), await hud(b));
-        // The same for Join: Enki is Ann's in the run, so that pick is dropped and the Join with it too.
+        // The same for Join: Enki is Ann's in the run, so a pick the room drops must not call them in as their old one (664).
         await b.evaluate(() => { Coop.send({ t: 'lobby', do: 'pick', pick: 663 }); Coop.send({ t: 'lobby', do: 'join', pick: 663 }); });
         await sleep(600);
         check('a pick the room drops does not call them in as their old one', await b.evaluate(() => !Coop.lobby.going && Coop.lobby.line.indexOf(Coop.id) < 0 && SceneManager._scene instanceof Scene_Title), JSON.stringify(await b.evaluate(() => ({ going: Coop.lobby.going, line: Coop.lobby.line }))));
+        await b.evaluate(() => { Coop.send({ t: 'lobby', do: 'claim', pick: 663, join: true }); });
+        await sleep(300);
+        check('a claim+join for a taken character is refused', await b.evaluate(() => !Coop.lobby.going && Coop.lobby.line.indexOf(Coop.id) < 0 && SceneManager._scene instanceof Scene_Title), JSON.stringify(await b.evaluate(() => ({ going: Coop.lobby.going, line: Coop.lobby.line }))));
         await b.evaluate(() => { window.__shown = 0; });
-        await choose(b, 'Join');
-        await waitFor(b, () => Coop.lobby.mode === 'pick', 5000, 'Bo\'s list').catch(() => {});
-        const list = await menu(b);
-        check('Join opens the list, the cursor on their own character', /Ragnvaldr/.test(list.lines[list.at] || ''), JSON.stringify(list));
-        await key(b, 'Enter');
+        await clickCard(b, 'join', 664);
         // The line drops while the opening plays (Grok g14): the page comes back to its call.
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map && Coop.lobby.going, 30000, 'Bo in the opening');
         const idWas = await b.evaluate(() => { const id = Coop.id; Coop._ws.close(); return id; });

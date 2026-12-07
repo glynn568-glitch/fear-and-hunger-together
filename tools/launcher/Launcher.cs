@@ -27,7 +27,7 @@ static class Launcher
 {
     const int Port = 8420;
     const string Title = "Fear & Hunger Together";
-    static string Root, App, Node, LogFile;
+    static string Root, App, DataDir, Node, LogFile;
 
     [STAThread]
     static int Main(string[] args)
@@ -35,14 +35,21 @@ static class Launcher
         Root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
         // The zip keeps the mod in app\ beside this exe; a source checkout has it right here.
         App = File.Exists(Path.Combine(Root, "app", "server.js")) ? Path.Combine(Root, "app") : Root;
-        try { Directory.CreateDirectory(Path.Combine(App, "data")); }
+        string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FearAndHungerTogether");
+        DataDir = File.Exists(Path.Combine(Root, ".portable")) ? Path.Combine(App, "data") : appData;
+        try { Directory.CreateDirectory(DataDir); }
         catch (Exception)
         {
-            // Run from inside the zip, or from a folder Windows protects.
-            MessageBox.Show("Fear & Hunger Together can't save anything in this folder.\n\nUnzip it first, somewhere like your Desktop or Documents, and start it from there.", Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return 1;
+            DataDir = Path.Combine(App, "data");
+            try { Directory.CreateDirectory(DataDir); }
+            catch (Exception)
+            {
+                // Run from inside the zip, or from a folder Windows protects.
+                MessageBox.Show("Fear & Hunger Together can't save anything in this folder.\n\nUnzip it first, somewhere like your Desktop or Documents, and start it from there.", Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
         }
-        LogFile = Path.Combine(App, "data", "launcher.log");
+        LogFile = Path.Combine(DataDir, "launcher.log");
 
         string link = null, checkOut = null;
         for (int i = 0; i < args.Length; i++)
@@ -235,7 +242,7 @@ static class Launcher
 
     // --- the window -------------------------------------------------------------
 
-    static string Profile { get { return Path.Combine(App, "data", "window"); } }
+    static string Profile { get { return Path.Combine(DataDir, "window"); } }
 
     static void OpenWindow(string browser)
     {
@@ -352,12 +359,14 @@ static class Launcher
 
     // --- links ------------------------------------------------------------------
 
-    // fhtogether://join?link=<the host's link>, or the host's link itself.
+    // fhtogether://join?code=<CODE>, fhtogether://join?link=<the host's link>, or the host's link itself.
     static string ParseLink(string arg)
     {
         if (string.IsNullOrEmpty(arg)) return null;
         if (arg.StartsWith("fhtogether:", StringComparison.OrdinalIgnoreCase))
         {
+            int codeAt = arg.IndexOf("code=", StringComparison.OrdinalIgnoreCase);
+            if (codeAt >= 0) return Uri.UnescapeDataString(arg.Substring(codeAt + 5).Split('&')[0]).Trim();
             int at = arg.IndexOf("link=", StringComparison.OrdinalIgnoreCase);
             if (at < 0) return null;
             arg = Uri.UnescapeDataString(arg.Substring(at + 5).Split('&')[0]);

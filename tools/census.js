@@ -53,6 +53,8 @@ const SW_WORLD_TWO_WAY = new RegExp([
 const SW_PRIVATE_IDS = new Set([
     1, 2, 3, 4, 41, 52, 79, 200, 201, 202, 212, 213, 214, 215, 216, 295, 296, 297, 298, 299, 300, 371, 410,
     695, 800, 802, 813, 814, 815, 816, 837, 863, 1041, 1042, 1043, 1044, 1045, 1530, 3151,
+    // Map 160 EV483 opening fade-in: each player arriving transparent/black-screened must run p0/p1 locally.
+    2644,
 ]);
 // A playable character's own limbs (CE 240 and the HUNGER_of_* events write
 // them) belong to whoever plays that character and travel in their save.
@@ -89,7 +91,12 @@ for (const id of DUE_SCENES) SW_PRIVATE_IDS.add(id);
 // switch, a wake on one floor woke the other floor's copy for a partner standing there (Grok 11/14), and any
 // door anywhere sent her away for everyone. So they are shared per floor (swFloor, client/state.js World.fs):
 // everyone on her floor sees her wake, and a door on that floor sends her away for everyone on it.
-const SW_FLOOR_IDS = [3451, 3453, 3454, 3457];
+// Crow Mauler's hunt state (772 Crow_stuck, 773 Crow_route1, 774 Crow_route2, 775 Crow_nextPhase,
+// 779 Crow_controllerSET): common event 104 (Room_CHANGE) sets 775=true (blank invisible Page 12) and
+// 779=false on every room transition. Keeping 775 private left a partner stuck on blank Page 12 while the
+// other player's crow_controller rolled him (775=false, 773/774=true, 779=true) — invisible Crow Mauler!
+// Sharing all five per floor keeps both screens aligned without letting a room change on another floor despawn him here.
+const SW_FLOOR_IDS = [772, 773, 774, 775, 779, 3451, 3453, 3454, 3457];
 // The smash pit's guard (map 62 EV34, his call 11/14): his own timer arms him (2933) to walk up and strike on
 // touch, the blow's scene (EV1) holds him while it plays (2934) and turns both off. Kept per player, he hunted
 // one player while the partner saw him stand still. Shared, he goes after whoever is nearest and stands still
@@ -97,7 +104,7 @@ const SW_FLOOR_IDS = [3451, 3453, 3454, 3457];
 // else's). Not his swing pose (2935: six flips a blow, which the room takes for a script's scratch flag).
 // (The hounds' 1781 is read on two maps too, the Fortress and the Oldegård forests, but the Rondon maps turn
 // it off from a third: per floor, the hounds would stay out at home. Left as one switch.)
-const SW_WORLD_IDS = new Set([2190, 3153, 3155, 3480, 773, 774, 779, 1781, 360, 2933, 2934]);
+const SW_WORLD_IDS = new Set([2190, 3153, 3155, 3480, 1781, 360, 2933, 2934]);
 for (const id of SW_FLOOR_IDS) SW_PRIVATE_IDS.add(id); // not in sw: the floor's value is in fs
 // His blows are counted per body (2937 after the first, 2938 after the second; the third kills). The game
 // only ever turns them on, so the census took them for world latches: one player's blows counted against
@@ -162,6 +169,9 @@ for (const key of keys(self)) {
     ssTotal++;
     if (self[key] === 3) ssPrivate[key] = 1;
 }
+// Map 160 EV483 p1 restores transparency, followers, menu access and screen tone
+// for the arriving player; shared, the first player to finish left the other black-screened.
+ssPrivate['160,483,A'] = 1;
 
 // LEVEL1-3_random1..3 decide which enemies and items stand on a dozen maps.
 // A parallel event throws them, which is why the general rule left them

@@ -157,7 +157,10 @@ const got = (ws, t) => ws.inbox.filter((m) => m.t === t);
         fs.mkdirSync(path.join(notFh1, 'www', 'data'), { recursive: true });
         fs.writeFileSync(path.join(notFh1, 'www', 'index.html'), '<html></html>');
         fs.writeFileSync(path.join(notFh1, 'www', 'data', 'System.json'), JSON.stringify({ gameTitle: 'Fear & Hunger 2: Termina' }));
-        const wrongGame = require('child_process').spawnSync(process.execPath, [path.join(__dirname, '..', 'server.js')], { env: Object.assign({}, process.env, { FH_GAME: notFh1, PORT: '8475' }), encoding: 'utf8', timeout: 15000 });
+        const useRust = process.env.FH_SERVER === 'rust';
+        const wrongBin = useRust ? path.join(__dirname, '..', 'native', 'target', 'release', process.platform === 'win32' ? 'fh-together.exe' : 'fh-together') : process.execPath;
+        const wrongArgs = useRust ? ['--serve'] : [path.join(__dirname, '..', 'server.js')];
+        const wrongGame = require('child_process').spawnSync(wrongBin, wrongArgs, { env: Object.assign({}, process.env, { FH_GAME: notFh1, PORT: '8475' }), encoding: 'utf8', timeout: 15000 });
         check('a folder with another game in it is refused, saying which', wrongGame.status === 1 && /was not found at .*holds "Fear & Hunger 2: Termina"/.test(wrongGame.stderr), (wrongGame.stderr || '').split('\n')[0]);
 
         // Only this PC reaches the server at all: other machines on the network get no answer.

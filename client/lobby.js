@@ -1,24 +1,15 @@
 //=============================================================================
-// fh-coop: the lobby. With two or more people at the title, the host's game
-// says what this night is (a new run, or one of their saves), everyone else
-// chooses who they come in as (a new character, their save of the run, or a
-// save of another run brought into this one), and the host's Start calls
-// everybody in at once. The title menu's lines say how things stand (Run:,
-// As:, Start (waiting on ...)); the corner list says who is here. Nothing here
-// decides anything: room.js does (lobbySay), and this page shows it and asks.
+// fh-coop: the lobby modal. With two or more people at the title, the host
+// picks a New run or Continue (directly from their saves) and everyone clicks
+// one of the four character cards (or brings their save) to claim who they
+// come in as. room.js (lobbySay) validates and broadcasts every state change.
 //=============================================================================
 (function () {
     const World = Coop.world;
-    // The character switches the opening sets (client/state.js STARTED_AS), the picker's number
-    // for each (map 10, variable 9) and the switch the picker leaves on for the one chosen.
-    const CHARS = [
-        { id: 661, name: 'Cahara', picker: 1, chosen: 246 },
-        { id: 662, name: "D'arce", picker: 2, chosen: 242 },
-        { id: 663, name: 'Enki', picker: 3, chosen: 243 },
-        { id: 664, name: 'Ragnvaldr', picker: 4, chosen: 244 },
-    ];
-    const charOfId = (id) => CHARS.find((c) => c.id === id) || null;
-    const charName = (id) => (charOfId(id) || { name: '' }).name;
+    const CHARS = Coop.CHARS;
+    const charOfId = Coop.charOfId;
+    const charName = Coop.charName;
+    const esc = Coop.esc;
 
     const L = Coop.lobby = {
         on: false, // two or more people here, and a host or a run to join
@@ -30,25 +21,54 @@
         rows: {}, // player number -> { ready, pick, has, away }
         going: false, // called in: this game is starting
         locked: 0, // the character this game's opening is held to
-        mode: 'main', // which list the title menu shows: main | pick
         own: null, // this player's own save of the run: { slot, char, map, runId, stamp, level }
-        mine: null, // the save this player would load: their own of the run, or one of another run they chose
-        confirm: null, // a save of another run, waiting for "Bring ... in"
+        mine: null, // the save this player would load: their own of the run, or one of another run
+        confirm: null, // a save of another run waiting for one confirmation click
         awayAfter: 300000,
     };
 
     let mapNames = {};
-    fetch('coop/mapnames.json').then((r) => (r.ok ? r.json() : {})).then((names) => { mapNames = names || {}; }).catch(() => {});
+    fetch('coop/mapnames.json').then((r) => (r.ok ? r.json() : {})).then((names) => { mapNames = names || {}; render(); }).catch(() => {});
 
     const myRow = () => L.rows[Coop.id] || {};
     const isHost = () => L.host === Coop.id;
     const onTitle = () => SceneManager._scene instanceof Scene_Title;
-    // What a row's player would come in as: their pick, else their own save of the run.
     const charOf = (row) => (row && (row.pick || row.has)) || 0;
-    const nameOf = (id) => (id === Coop.id ? Coop.name : ((Coop.peers.get(id) || {}).name || 'someone'));
+    const nameOf = (id) => (id === Coop.id ? (Coop.name || 'You') : ((Coop.peers.get(id) || {}).name || 'someone'));
     const say = (what, more) => Coop.send(Object.assign({ t: 'lobby', do: what }, more || {}));
+    const place = (map) => (mapNames[map] ? ' \u00b7 ' + mapNames[map] : '');
 
-    //--- what a save file is ---------------------------------------------------
+    //--- DOM shell -------------------------------------------------------------
+    const box = document.createElement('div');
+    box.id = 'coop-lobby';
+    box.className = 'coop-modal';
+    box.innerHTML = ''
+        + '<div class="lob-top">'
+        + '  <h2>Fear &amp; Hunger Together</h2>'
+        + '  <div class="lob-top-acts">'
+        + '    <span class="lob-code" data-field="code" hidden></span>'
+        + '    <button data-do="copy" hidden>Copy</button>'
+        + '    <button data-do="together">Together</button>'
+        + '    <button data-do="leave" hidden>Leave</button>'
+        + '  </div>'
+        + '</div>'
+        + '<div class="lob-run" data-part="run"></div>'
+        + '<div class="lob-grid" data-part="grid"></div>'
+        + '<div class="lob-foot">'
+        + '  <div class="lob-why" data-field="why"></div>'
+        + '  <div class="lob-acts" data-part="acts"></div>'
+        + '</div>';
+    (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(box));
+    const $ = (sel) => box.querySelector(sel);
+
+    let lastWhy = '';
+    function setWhy(text) {
+        lastWhy = text || '';
+        const el = $('[data-field=why]');
+        if (el) el.textContent = lastWhy;
+    }
+
+    //--- saves -----------------------------------------------------------------
     function readSave(slot) {
         try {
             const c = JsonEx.parse(StorageManager.load(slot));
@@ -59,8 +79,6 @@
         } catch (e) { return null; }
     }
 
-    // This player's save of the host's run: from the same moment, else their latest earlier one
-    // (room.js 'world?' lets someone "behind" come in as they last were).
     function saveOf(run) {
         if (!run || run.kind !== 'save' || !run.runId || !Coop.name) return null;
         const slots = World.slotsOf(run.runId);
@@ -69,9 +87,6 @@
         return stamp ? readSave(slots[stamp]) : null;
     }
 
-    // This player's saves of other runs, the latest of each character. Any of them can be brought into
-    // this run (his ruling 11/21: the host's run takes priority, nobody's save is blocked). Read once per
-    // run and set of saves: each is a whole save file.
     let othersKey = '', othersList = [];
     function otherSaves() {
         const runId = (L.run && L.run.runId) || '';
@@ -83,7 +98,6 @@
         info.forEach((i, slot) => {
             if (!i || !slot || (runId && i.coopRun === runId)) return;
             const save = readSave(slot);
-            // Saved dead (alongside someone else's save): not a character to bring anywhere.
             if (!save || !save.char || save.dead) return;
             const at = i.timestamp || 0;
             if (!best[save.char] || at > best[save.char].at) best[save.char] = Object.assign(save, { other: true, at });
@@ -92,7 +106,25 @@
         return othersList;
     }
 
-    //--- the room's word ---------------------------------------------------------
+    let hostSavesKey = '', hostSavesList = [];
+    function hostSaves() {
+        const info = DataManager.loadGlobalInfo() || [];
+        const key = Coop.name + '|' + info.map((i) => (i ? i.timestamp || 1 : 0)).join(',');
+        if (key === hostSavesKey) return hostSavesList;
+        hostSavesKey = key;
+        const list = [];
+        info.forEach((i, slot) => {
+            if (!i || !slot) return;
+            const save = readSave(slot);
+            if (!save || !save.char) list.push({ slot, char: 0, map: 0, runId: '', stamp: 0, level: 0, at: i.timestamp || 0 });
+            else list.push(Object.assign(save, { at: i.timestamp || 0 }));
+        });
+        list.sort((a, b) => (b.at || 0) - (a.at || 0) || a.slot - b.slot);
+        hostSavesList = list;
+        return hostSavesList;
+    }
+
+    //--- the room's word -------------------------------------------------------
     let runKey = '';
     let heardKey = '';
     function heard(msg) {
@@ -114,47 +146,43 @@
         L.line = msg.line || [];
         L.held = msg.held || [];
         L.rows = msg.rows || {};
-        // Which save of mine this run means, worked out once per run and told to the room.
         const key = L.run ? [L.run.kind, L.run.runId, L.run.stamp, Coop.name].join('|') : '';
         if (key !== runKey) {
             runKey = key;
             if (!(isHost() && L.run && L.run.kind === 'save' && L.mine && L.mine.runId === L.run.runId && L.mine.stamp === L.run.stamp)) L.mine = saveOf(L.run);
             L.own = L.mine;
-            // The list a joiner had open was for another run: its lines mean something else now.
-            if (!isHost() && (L.mode === 'pick' || L.mode === 'confirm')) { L.mode = 'main'; L.confirm = null; }
+            L.confirm = null;
         }
         const has = L.mine ? L.mine.char : 0;
         if (L.on && L.rows[Coop.id] && (L.rows[Coop.id].has || 0) !== has) say('has', { has });
-        // Called in, then the start was called off (the host's game dropped): back to the title.
         if (L.going && !World.live && !L.founded && !L.line.length) {
             L.going = false;
             L.locked = 0;
             L.goNow = false;
             World.hostWait = '';
             clearTimeout(World._hostTimer);
-            // (The title screen may already be on its way out: a scene only changes on the next frame.)
             if (!onTitle() || SceneManager.isSceneChanging()) { World._bounce = true; if (Coop.toast) Coop.toast('The start was called off. Back to the title.', 6000); }
         }
-        if (!L.on) L.mode = 'main';
+        if (!L.on) L.confirm = null;
+        render();
     }
     Coop.on('lobby', heard);
-    // The room did not take a word of this page's: why, on screen and in the log.
     Coop.on('lobbyno', function (msg) {
         Coop.note('lobby: ' + msg.do + ' refused: ' + msg.why);
+        setWhy(msg.why || '');
         if (Coop.toast) Coop.toast(String(msg.why || ''), 7000);
     });
-    Coop.on('offline', function () { L.on = false; L.rows = {}; L.line = []; L.held = []; runKey = ''; });
-    Coop.on('entered', function () { L.going = false; });
-    // Refused on the way in (another run, a taken character): no longer on the way.
-    for (const t of ['worldbusy', 'worldclash', 'worldstale', 'worldwhen']) Coop.on(t, function () { L.going = false; });
+    Coop.on('offline', function () { L.on = false; L.rows = {}; L.line = []; L.held = []; runKey = ''; render(); });
+    Coop.on('entered', function () { L.going = false; close(); });
+    for (const t of ['worldbusy', 'worldclash', 'worldstale', 'worldwhen']) Coop.on(t, function () { L.going = false; render(); });
+    Coop.on('go', function () { L.going = true; L.goNow = true; render(); });
+    for (const t of ['rules', 'nameok', 'appstate', 'peers', 'peerjoin', 'peerleft']) Coop.on(t, render);
 
-    // Called in: this game starts as soon as the title can take it.
-    Coop.on('go', function () { L.going = true; L.goNow = true; });
-
-    //--- starting the game the lobby settled on ------------------------------------
+    //--- starting the game the lobby settled on --------------------------------
     function begin(scene) {
         const row = myRow();
         if (Coop.together && Coop.together.isOpen()) Coop.together.close();
+        close();
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
         if (row.pick) {
             L.locked = row.pick;
@@ -166,14 +194,11 @@
             scene.commandContinue();
             return;
         }
-        // Nothing to come in as after all (the save is gone): said, and not on the way.
         L.going = false;
         say('leave');
         if (Coop.toast) Coop.toast('Your save of this run could not be found. Pick a character to come in as.', 8000);
     }
 
-    // The save screen, opened by the lobby, loads the save without a key: the same steps
-    // (and the same plugins' steps) as a player pressing Continue and choosing it.
     const _loadStart = Scene_Load.prototype.start;
     Scene_Load.prototype.start = function () {
         _loadStart.call(this);
@@ -184,15 +209,12 @@
         this.onSavefileOk();
     };
 
-    // The host choosing which save this night carries on: the save screen says which, and
-    // nothing loads until Start.
     const _loadOk = Scene_Load.prototype.onSavefileOk;
     Scene_Load.prototype.onSavefileOk = function () {
         if (!L.choosing) return _loadOk.call(this);
         const slot = this.savefileId();
         const save = DataManager.isThisGameFile(slot) ? readSave(slot) : null;
         if (!save || !save.char) {
-            // Said, not only buzzed: the lobby never refuses in silence (11/21 item 2; 11/24 review found this one).
             const why = save ? 'That save has no character in it yet. Pick another.' : 'That save could not be read. Pick another.';
             SoundManager.playBuzzer();
             Coop.note('lobby: save ' + slot + ' refused: ' + why);
@@ -212,10 +234,7 @@
         L.choosing = false;
     };
 
-    //--- the opening, held to the character picked in the lobby --------------------
-    // The picker (map 10) reads left, right and the action key; variable 9 is who is shown. The choice was made in
-    // the lobby, so the picker walks to it and takes it by itself. It reads only buttons, which a mouse or a touch
-    // never presses, and on 11/21 a friend on a Deck sat on it ("stuck on enki nothing i do works").
+    //--- the opening, held to the character picked in the lobby ----------------
     function picking() {
         return L.locked && window.$gameMap && $gameMap.mapId() === 10 && $gameSwitches.value(296) && !$gameSwitches.value(214)
             && SceneManager._scene instanceof Scene_Map;
@@ -226,25 +245,22 @@
             if (picking()) {
                 const shown = $gameVariables.value(9) === charOfId(L.locked).picker;
                 if (name === 'left') return false;
-                if (name === 'right') return !shown; // walks to the one picked, and stays
+                if (name === 'right') return !shown;
                 if (name === 'ok') return shown;
             }
             return orig.call(this, name);
         };
     }
-    // Whatever was on screen when the choice was confirmed, the one chosen is the one picked.
     const _setSwitch = Game_Switches.prototype.setValue;
     Game_Switches.prototype.setValue = function (id, value) {
         if (id === 214 && value && L.locked && window.$gameMap && $gameMap.mapId() === 10) {
             for (const c of CHARS) this._data[c.chosen] = c.id === L.locked;
         }
         _setSwitch.call(this, id, value);
-        if (L.locked && value && charOfId(id)) L.locked = 0; // the opening has made them that character
+        if (L.locked && value && charOfId(id)) L.locked = 0;
     };
 
-    //--- the title menu -----------------------------------------------------------
-    // Who else has a character: someone here who would come in as it, someone in the run, or a call held for
-    // someone whose line dropped. A greyed line says so (his 11/21 ask: the menu was not clear enough).
+    //--- state helpers ---------------------------------------------------------
     function takenBy(id) {
         for (const key in L.rows) if (Number(key) !== Coop.id && charOf(L.rows[key]) === id) return nameOf(Number(key));
         for (const p of Coop.others()) if (p.st && p.st !== 'title' && p.ini && p.ini.indexOf(id) >= 0) return p.name;
@@ -262,196 +278,450 @@
         for (const p of Coop.others()) if (p.st && p.st !== 'title' && p.ini && p.ini.indexOf(mine) >= 0) return charName(mine);
         return '';
     }
-    // Who Start waits on: everyone here at the title and not away who has not chosen (room.js 'start' checks again).
     function waitingOn() {
         const out = [];
         for (const p of Coop.others()) {
             const row = L.rows[p.id];
-            if (!row || p.id === L.host) continue; // a partner has no row
-            if ((p.st || 'title') !== 'title' || p.up || row.away) continue; // in the run, or their game is starting
+            if (!row || p.id === L.host) continue;
+            if ((p.st || 'title') !== 'title' || p.up || row.away) continue;
             if (!row.ready) out.push(p.name);
         }
         return out;
     }
+    function inRunNames() {
+        return Coop.others().filter((p) => p.st && p.st !== 'title').map((p) => p.name);
+    }
 
-    // A save as a line: "Enki, my save, Lv 2", "Cahara, other run, Lv 5", "D'arce, solo save" (made outside any run:
-    // alone, or in an opening before the world was joined).
     const saveWords = (save) => charName(save.char) + ', ' + (!save.other ? 'my save' : save.runId ? 'other run' : 'solo save') + (save.level ? ', Lv ' + save.level : '');
-    // What a row comes in as, as the As: line says it.
-    function asWords(row) {
-        if (row.pick) return charName(row.pick) + ', new';
-        if (L.mine && row.has === L.mine.char) return saveWords(L.mine);
-        return charName(row.has);
-    }
-    const place = (map) => (mapNames[map] ? ' · ' + mapNames[map] : '');
-    const runWords = () => (!L.run ? 'choose...' : L.run.kind === 'new' ? 'New' : 'Continue' + place(L.run.map));
 
-    // Characters to come in as: new ones, this player's save of the run, and their saves of other runs.
-    // Greyed lines say whose they are.
-    function pickList(me) {
-        const forHost = L.pickFor === 'run' || L.pickFor === 'host';
-        const list = CHARS.map((c) => {
-            const by = takenBy(c.id);
-            return { name: c.name + (by ? ' (' + by + ')' : ''), act: 'pick:' + c.id, enabled: !by, at: forHost ? charOf(me) === c.id : me.pick === c.id };
-        });
-        if (!forHost) {
-            const saves = (L.own ? [L.own] : []).concat(otherSaves().filter((o) => !L.own || o.char !== L.own.char));
-            for (const save of saves) {
-                const by = takenBy(save.char);
-                list.push({ name: saveWords(save) + (by ? ' (' + by + ')' : ''), act: 'save:' + save.slot, enabled: !by, at: !me.pick && !!L.mine && L.mine.slot === save.slot });
+    //--- rendering -------------------------------------------------------------
+    function renderTop() {
+        const app = Coop.lastAppState || {};
+        const codeEl = $('[data-field=code]');
+        const copyBtn = $('[data-do=copy]');
+        const leaveBtn = $('[data-do=leave]');
+        const banner = app.code || (app.mode === 'online' && app.ready ? app.link : '');
+        if (codeEl) {
+            codeEl.hidden = !banner;
+            codeEl.textContent = banner || '';
+        }
+        if (copyBtn) copyBtn.hidden = !(app.mode === 'online' && app.ready && (app.link || app.code));
+        if (leaveBtn) leaveBtn.hidden = app.mode !== 'joined';
+    }
+
+    let lastRunHtml = '';
+    function renderRun() {
+        const el = $('[data-part=run]');
+        if (!el) return;
+        const mine = !!Coop.decides;
+        const lootOn = mine ? !!ConfigManager.coopLoot : !!(Coop.rules && Coop.rules.loot);
+        const balOn = mine ? !!ConfigManager.coopBalance : !!(Coop.rules && Coop.rules.balance);
+        const hexOn = mine ? !!ConfigManager.coopHexen : !!(Coop.rules && Coop.rules.hexen);
+        const rulesHtml = '<div class="lob-rules">'
+            + '<label' + (mine ? '' : ' class="theirs"') + '><input type="checkbox" data-rule="loot"' + (lootOn ? ' checked' : '') + (mine ? '' : ' tabindex="-1"') + '> Instanced loot</label>'
+            + '<label' + (mine ? '' : ' class="theirs"') + '><input type="checkbox" data-rule="balance"' + (balOn ? ' checked' : '') + (mine ? '' : ' tabindex="-1"') + '> Balance changes</label>'
+            + '<label' + (mine ? '' : ' class="theirs"') + '><input type="checkbox" data-rule="hexen"' + (hexOn ? ' checked' : '') + (mine ? '' : ' tabindex="-1"') + '> Hexen anywhere</label>'
+            + (!mine ? '<span>(Host rules)</span>' : '')
+            + '</div>';
+
+        let html;
+        if (!isHost() || L.founded) {
+            const active = L.founded ? inRunNames() : [];
+            const summary = !L.run
+                ? 'Waiting for ' + esc(nameOf(L.host)) + ' to choose a run...'
+                : L.founded
+                    ? 'Run under way' + (active.length ? ' (' + esc(active.join(', ')) + ' still in)' : '') + (L.run.kind === 'save' ? ' \u00b7 Continue' + esc(place(L.run.map)) : '')
+                    : 'Host selected: ' + (L.run.kind === 'new' ? 'New run' : 'Continue' + esc(place(L.run.map)));
+            html = '<div>' + summary + '</div>' + (L.run ? rulesHtml : '');
+        } else {
+            const saves = hostSaves();
+            const isNew = L.run && L.run.kind === 'new';
+            let savesHtml = '<button data-run="new"' + (isNew ? ' class="on"' : '') + '>New run</button>';
+            for (const s of saves) {
+                const active = L.run && L.run.kind === 'save' && L.mine && L.mine.slot === s.slot;
+                const label = s.char ? (charName(s.char) + place(s.map) + (s.level ? ' \u00b7 Lv ' + s.level : '') + ' (Slot ' + s.slot + ')') : ('Save (Slot ' + s.slot + ')');
+                savesHtml += '<button data-save-slot="' + s.slot + '"' + (active ? ' class="on"' : '') + '>'
+                    + esc(label)
+                    + '</button>';
             }
+            html = '<div>Run mode (Host):</div><div class="lob-saves">' + savesHtml + '</div>' + rulesHtml;
         }
-        list.push({ name: 'Back', act: 'back' });
-        return list;
+        if (html !== lastRunHtml) {
+            lastRunHtml = html;
+            el.innerHTML = html;
+        }
     }
 
-    // The lines of the title menu while the lobby is on; null leaves the game's own. They say how things
-    // stand (his OK 11/22 of the 11/21 proposal): Run: and As: for the host, Start (waiting on ...); As: for
-    // everyone else, and choosing who you come in as is being ready.
-    L.menu = function () {
-        if (!L.on) return null;
-        if (L.going || L.line.indexOf(Coop.id) >= 0) return [];
+    let lastGridHtml = '';
+    function renderGrid() {
+        const grid = $('[data-part=grid]');
+        if (!grid) return;
         const me = myRow();
-        if (L.mode === 'runs') return [{ name: 'New run', act: 'newrun' }, { name: 'Continue', act: 'chooserun', enabled: DataManager.isAnySavefileExists() }, { name: 'Back', act: 'back' }];
-        if (L.mode === 'confirm' && L.confirm) {
-            return [{ name: 'Bring ' + charName(L.confirm.char) + (L.confirm.level ? ' (Lv ' + L.confirm.level + ')' : '') + ' into this run', act: 'bring' }, { name: 'Back', act: 'back' }];
+        const myChar = charOf(me);
+        const hostLockedToSave = isHost() && L.run && L.run.kind === 'save' && !L.founded;
+        const otherByChar = {};
+        if (L.run) {
+            for (const o of otherSaves()) otherByChar[o.char] = o;
         }
-        if (L.mode === 'pick') return pickList(me);
-        if (L.founded) return [{ name: 'Join', act: 'join' }, { name: 'Together', symbol: 'together' }];
+
+        let html = '';
+        for (const ch of CHARS) {
+            const taken = takenBy(ch.id);
+            const isMine = myChar === ch.id;
+            const cls = 'coop-card' + (isMine ? ' mine' : taken ? ' taken' : '');
+            let badge = 'Available';
+            if (isMine) {
+                badge = (me.pick ? 'Your pick (New)' : L.mine ? saveWords(L.mine) : 'Your pick') + (!isHost() && me.ready ? ' \u00b7 Ready' : '');
+            } else if (taken) {
+                badge = 'Taken by ' + taken;
+            } else if (hostLockedToSave) {
+                badge = 'Available to friends';
+            }
+
+            let acts = '';
+            if (!taken) {
+                if (isHost()) {
+                    if (L.founded) {
+                        if (isMine) acts += '<button class="big" data-card-act="rejoin" data-char="' + ch.id + '">Rejoin</button>';
+                        else if (!myChar) {
+                            acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">Join as New</button>';
+                            if (L.own && L.own.char === ch.id) acts += '<button data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                        }
+                    } else if (!hostLockedToSave) {
+                        acts += '<button' + (isMine ? ' class="big"' : '') + ' data-card-act="hostpick" data-char="' + ch.id + '">' + (isMine ? 'Picked' : 'Pick') + '</button>';
+                    }
+                } else if (L.run) {
+                    if (L.founded) {
+                        acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">Join as New</button>';
+                        if (L.own && L.own.char === ch.id) {
+                            acts += '<button class="big" data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                        }
+                        const other = otherByChar[ch.id];
+                        if (other && (!L.own || L.own.slot !== other.slot)) {
+                            const confirming = L.confirm && L.confirm.slot === other.slot;
+                            acts += '<button data-card-act="joinother" data-char="' + ch.id + '" data-slot="' + other.slot + '">' + esc(confirming ? 'Confirm bring' : 'Bring save' + (other.level ? ' Lv ' + other.level : '')) + '</button>';
+                        }
+                    } else {
+                        const newSel = isMine && !!me.pick;
+                        acts += '<button' + (newSel ? ' class="big"' : '') + ' data-card-act="pick" data-char="' + ch.id + '">' + (newSel ? 'Ready (New)' : 'Pick New') + '</button>';
+                        if (L.own && L.own.char === ch.id) {
+                            const ownSel = isMine && !me.pick && L.mine && L.mine.slot === L.own.slot;
+                            acts += '<button' + (ownSel ? ' class="big"' : '') + ' data-card-act="own" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc((ownSel ? 'Ready: ' : '') + 'My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                        }
+                        const other = otherByChar[ch.id];
+                        if (other && (!L.own || L.own.slot !== other.slot)) {
+                            const confirming = L.confirm && L.confirm.slot === other.slot;
+                            acts += '<button data-card-act="other" data-char="' + ch.id + '" data-slot="' + other.slot + '">' + esc(confirming ? 'Confirm bring' : 'Bring save' + (other.level ? ' Lv ' + other.level : '')) + '</button>';
+                        }
+                    }
+                }
+            }
+
+            html += '<div class="' + cls + '" data-char="' + ch.id + '">'
+                + '<div class="card-head"><span class="card-name">' + esc(ch.name) + '</span><span class="card-role">' + esc(ch.role) + '</span></div>'
+                + '<div class="card-badge">' + esc(badge) + '</div>'
+                + '<div class="card-acts">' + acts + '</div>'
+                + '</div>';
+        }
+        if (html !== lastGridHtml) {
+            lastGridHtml = html;
+            grid.innerHTML = html;
+        }
+    }
+
+    let lastActsHtml = '';
+    function renderFoot() {
+        const acts = $('[data-part=acts]');
+        if (!acts) return;
+        const me = myRow();
+        const myChar = charOf(me);
+        const wait = L.run && !L.founded ? waitingOn() : [];
+        let html = '';
         if (isHost()) {
-            const fresh = !!L.run && L.run.kind === 'new';
-            const wait = L.run ? waitingOn() : [];
-            return [
-                { name: 'Run: ' + runWords(), act: 'runs' },
-                { name: 'As: ' + (!L.run ? '-' : (charName(charOf(me)) || 'choose...') + (fresh ? '' : ' (the save)')), act: 'hostpick', enabled: fresh },
-                { name: 'Start' + (wait.length ? ' (waiting on ' + wait.join(', ') + ')' : ''), act: 'start', enabled: !!L.run && !!charOf(me) && !wait.length },
-                { name: 'Together', symbol: 'together' },
-            ];
-        }
-        // Before the host has chosen the run the line shows and waits (his playtest 11/14: a lone Together was disorienting).
-        if (!L.run) return [{ name: 'As: (' + nameOf(L.host) + ' is choosing the run)', act: 'as', enabled: false }, { name: 'Together', symbol: 'together' }];
-        return [{ name: 'As: ' + (me.ready ? asWords(me) : 'choose...'), act: 'as' }, { name: 'Together', symbol: 'together' }];
-    };
-
-    // Coming in as someone is being ready, or the Join with a run under way. A change of mind takes the
-    // ready back first (the room keeps a ready player's character); the pick goes with the ready or join,
-    // and one the room drops takes them along (asPicked).
-    function comeAs(pick, save) {
-        const me = myRow();
-        if (me.ready) say('ready', { on: false });
-        if (save) { L.mine = save; say('has', { has: save.char }); }
-        say('pick', { pick });
-        if (L.pickFor === 'join') say('join', { pick });
-        else say('ready', { on: true, pick });
-    }
-
-    function act(scene, what) {
-        const w = scene._commandWindow;
-        if (what === 'runs') L.mode = 'runs';
-        else if (what === 'newrun') { L.mode = 'pick'; L.pickFor = 'run'; }
-        else if (what === 'hostpick') { L.mode = 'pick'; L.pickFor = 'host'; }
-        else if (what === 'back') { L.mode = 'main'; L.confirm = null; }
-        else if (what === 'chooserun') { L.mode = 'main'; L.choosing = true; scene.commandContinue(); return; }
-        else if (what === 'start') say('start');
-        // The host back at the title of their run comes in as who they were (room.js refuses them a pick then).
-        else if (what === 'join' && isHost() && charOf(myRow())) say('join');
-        else if (what === 'join' || what === 'as') { L.mode = 'pick'; L.pickFor = what; }
-        else if (/^pick:/.test(what)) {
-            const id = Number(what.slice(5));
-            L.mode = 'main';
-            if (L.pickFor === 'run') say('run', { run: { kind: 'new' }, pick: id });
-            else if (L.pickFor === 'host') say('pick', { pick: id });
-            else comeAs(id, null);
-        } else if (/^save:/.test(what)) {
-            const slot = Number(what.slice(5));
-            const save = L.own && L.own.slot === slot ? L.own : otherSaves().find((o) => o.slot === slot);
-            // Another run's: said what that means before it is chosen (his 11/22: "we should be clear").
-            if (save && save.other) {
-                L.mode = 'confirm';
-                L.confirm = save;
-                if (Coop.toast) Coop.toast(charName(save.char) + ' comes in as that save has them: level, gear, items and wounds. The world and story are this run\'s, so that run\'s progress stays behind.', 12000);
+            if (L.founded) {
+                if (myChar) html += '<button class="big" data-do="joinrun">Rejoin run</button>';
             } else {
-                L.mode = 'main';
-                if (save) comeAs(0, save);
+                const canStart = !!L.run && !!myChar && !wait.length;
+                html += '<button class="big" data-do="start"' + (canStart ? '' : ' disabled') + '>Start' + (wait.length ? ' (waiting on ' + esc(wait.join(', ')) + ')' : '') + '</button>';
             }
-        } else if (what === 'bring') {
-            const save = L.confirm;
-            L.mode = 'main';
-            L.confirm = null;
-            if (save) comeAs(0, save);
+        } else if (!L.founded && me.ready) {
+            html += '<button data-do="unready">Unready</button>';
         }
-        menuKey = '';
-        w.activate();
+        if (html !== lastActsHtml) {
+            lastActsHtml = html;
+            acts.innerHTML = html;
+        }
+
+        const clash = clashName();
+        const whyEl = $('[data-field=why]');
+        if (whyEl) {
+            if (clash) whyEl.textContent = clash + ' is already taken. Pick another character.';
+            else if (lastWhy) whyEl.textContent = lastWhy;
+            else if (L.founded) {
+                const active = inRunNames();
+                const who = active.length ? active.join(', ') : 'Another player';
+                whyEl.textContent = isHost()
+                    ? who + ' is still in the run. To load a save or start over, everyone must return to the title screen \u2014 or pick a character to rejoin.'
+                    : 'Run is already in progress (' + who + ' still in). Pick an available character to join, or have everyone return to the title to load a save.';
+            }
+            else if (!isHost() && !L.run) whyEl.textContent = 'Waiting for the host to pick New run or a save.';
+            else if (!isHost() && me.ready) whyEl.textContent = 'Ready! Waiting for ' + nameOf(L.host) + ' to start.';
+            else if (!isHost()) whyEl.textContent = 'Click a character card to ready up.';
+            else if (!L.run) whyEl.textContent = 'Choose New run or a save, or click a character card to start a New run.';
+            else if (!myChar) whyEl.textContent = 'Pick a character card for yourself.';
+            else if (wait.length) whyEl.textContent = 'Waiting on ' + wait.join(', ') + ' to pick.';
+            else whyEl.textContent = 'Everyone is ready. Press Start!';
+        }
     }
 
-    const _makeList = Window_TitleCommand.prototype.makeCommandList;
-    Window_TitleCommand.prototype.makeCommandList = function () {
-        const items = L.menu();
-        if (!items) return _makeList.call(this);
-        for (const it of items) this.addCommand(it.name, it.symbol || 'lobby', it.enabled !== false, it.act || null);
-    };
-    const _createCommand = Scene_Title.prototype.createCommandWindow;
-    Scene_Title.prototype.createCommandWindow = function () {
-        _createCommand.call(this);
-        const scene = this;
-        this._commandWindow.setHandler('lobby', function () { act(scene, scene._commandWindow.currentExt()); });
-        menuKey = '';
-    };
-    // Wide enough for its longest line, tall enough for all of them.
-    const _windowWidth = Window_TitleCommand.prototype.windowWidth;
-    Window_TitleCommand.prototype.windowWidth = function () {
-        const base = _windowWidth.call(this);
-        // Asked first while the window is being made, before it has anything to measure text with.
-        if (!this._list || !this._windowContentsSprite || !this.contents || !L.menu()) return base;
-        let widest = 0;
-        for (const item of this._list) widest = Math.max(widest, this.textWidth(item.name));
-        return Math.max(base, widest + (this.standardPadding() + this.textPadding()) * 2 + 8);
-    };
-
-    // The menu follows the room: rebuilt when what it would show has changed.
-    let menuKey = '';
-    function fitMenu(scene) {
-        const w = scene._commandWindow;
-        if (!w || !scene.isActive() || SceneManager.isSceneChanging()) return;
-        const items = L.menu();
-        const key = items ? items.map((it) => it.name + (it.enabled === false ? '~' : '')).join('|') + '#' + L.mode : 'own';
-        if (key === menuKey) return;
-        const first = menuKey === '';
-        if (items) Coop.note('lobby menu: ' + key);
-        const acts = (w._list || []).map((c) => c.symbol + ':' + c.ext).join('|');
-        menuKey = key;
-        const index = w.index();
-        w.clearCommandList();
-        w.makeCommandList();
-        const same = acts === w._list.map((c) => c.symbol + ':' + c.ext).join('|');
-        w.width = w.windowWidth();
-        w.height = w.fittingHeight(Math.max(1, w._list.length));
-        w.updatePlacement();
-        w.createContents();
-        w.refresh();
-        w.visible = w._list.length > 0;
-        if (!w._list.length) { w.deactivate(); return; }
-        // The same lines (by what they do), one now worded or allowed otherwise: the cursor stays. Other lines: the marked one, else the top.
-        w.select(same && !first ? Math.min(Math.max(index, 0), w._list.length - 1) : Math.max(0, (items || []).findIndex((it) => it.at)));
-        const panelOpen = Coop.together && Coop.together.isOpen();
-        if (!panelOpen && w.isOpen() && !w.active) w.activate();
+    let lastModalNote = '';
+    function render() {
+        renderTop();
+        renderRun();
+        renderGrid();
+        renderFoot();
+        if (L.on) {
+            const summary = Array.from(box.querySelectorAll('.coop-card')).map((c) => {
+                const name = (c.querySelector('.card-name') || {}).textContent || '';
+                const badge = (c.querySelector('.card-badge') || {}).textContent || '';
+                const acts = Array.from(c.querySelectorAll('.card-acts button')).map((b) => b.textContent).join('/');
+                return name + '[' + badge + (acts ? ': ' + acts : '') + ']';
+            }).join(' | ');
+            if (summary !== lastModalNote) {
+                lastModalNote = summary;
+                Coop.note('lobby modal: ' + summary);
+            }
+        } else {
+            lastModalNote = '';
+        }
     }
 
-    //--- away ------------------------------------------------------------------
+    //--- user actions in #coop-lobby -------------------------------------------
+    function ensureName() {
+        if (Coop.name) return true;
+        const corner = document.querySelector('#coop-name input');
+        if (corner && corner.value.trim()) Coop.setName(corner.value.trim());
+        if (Coop.name) return true;
+        setWhy('Type your name first (bottom left).');
+        if (Coop.toast) Coop.toast('Type a name first (bottom left).', 4000);
+        if (corner) corner.focus();
+        return false;
+    }
+
+    function claimSlot(pick, save) {
+        if (!ensureName()) return;
+        setWhy('');
+        L.confirm = null;
+        if (!isHost() && myRow().ready) say('ready', { on: false });
+        if (save) {
+            L.mine = save;
+            say('claim', { pick: 0, has: save.char, ready: !isHost() });
+        } else {
+            L.mine = L.own;
+            say('claim', { pick: pick, has: 0, ready: !isHost() });
+        }
+    }
+
+    box.addEventListener('change', function (e) {
+        const rule = e.target.getAttribute && e.target.getAttribute('data-rule');
+        if (!rule) return;
+        if (!Coop.decides) return;
+        if (rule === 'loot') ConfigManager.coopLoot = e.target.checked;
+        if (rule === 'balance') ConfigManager.coopBalance = e.target.checked;
+        if (rule === 'hexen') ConfigManager.coopHexen = e.target.checked;
+        ConfigManager.save();
+        renderRun();
+    });
+
+    box.addEventListener('click', function (e) {
+        touched();
+        const b = e.target.closest('button');
+        if (!b) {
+            const card = e.target.closest('.coop-card');
+            if (!card || card.classList.contains('taken')) return;
+            const firstBtn = card.querySelector('.card-acts button:not(:disabled)');
+            if (firstBtn) firstBtn.click();
+            return;
+        }
+
+        const runAct = b.getAttribute('data-run');
+        if (runAct === 'new') {
+            setWhy('');
+            L.confirm = null;
+            const me = myRow();
+            const myPick = me.pick || (L.mine && L.mine.char) || (CHARS.find((c) => !takenBy(c.id)) || CHARS[0]).id;
+            say('run', { run: { kind: 'new' }, pick: myPick });
+            return;
+        }
+
+        const saveSlot = b.getAttribute('data-save-slot');
+        if (saveSlot) {
+            setWhy('');
+            L.confirm = null;
+            const save = DataManager.isThisGameFile(Number(saveSlot)) ? readSave(Number(saveSlot)) : null;
+            if (!save || !save.char) {
+                const why = save ? 'That save has no character in it yet. Pick another.' : 'That save could not be read. Pick another.';
+                if (window.SoundManager) SoundManager.playBuzzer();
+                Coop.note('lobby: save ' + saveSlot + ' refused: ' + why);
+                setWhy(why);
+                if (Coop.toast) Coop.toast(why, 6000);
+                return;
+            }
+            L.mine = save;
+            say('run', { run: { kind: 'save', runId: save.runId, stamp: save.stamp, map: save.map }, has: save.char });
+            return;
+        }
+
+        const cardAct = b.getAttribute('data-card-act');
+        if (cardAct) {
+            const charId = Number(b.getAttribute('data-char'));
+            if (cardAct === 'hostpick') {
+                if (!ensureName()) return;
+                setWhy('');
+                if (!L.run) say('run', { run: { kind: 'new' }, pick: charId });
+                else say('claim', { pick: charId, has: 0, ready: false });
+            } else if (cardAct === 'pick') {
+                claimSlot(charId, null);
+            } else if (cardAct === 'own') {
+                const slot = Number(b.getAttribute('data-slot'));
+                const save = L.own && L.own.slot === slot ? L.own : readSave(slot);
+                if (save) claimSlot(0, save);
+            } else if (cardAct === 'other') {
+                const slot = Number(b.getAttribute('data-slot'));
+                const save = otherSaves().find((o) => o.slot === slot);
+                if (!save) return;
+                if (!L.confirm || L.confirm.slot !== save.slot) {
+                    L.confirm = save;
+                    setWhy(charName(save.char) + ' comes in as saved (level, gear, items and wounds); its run\'s progress stays behind. Click Confirm bring to apply.');
+                    renderGrid();
+                } else {
+                    claimSlot(0, save);
+                }
+            } else if (cardAct === 'join') {
+                if (!ensureName()) return;
+                setWhy('');
+                say('claim', { pick: charId, join: true });
+            } else if (cardAct === 'joinown') {
+                if (!ensureName()) return;
+                const slot = Number(b.getAttribute('data-slot'));
+                const save = L.own && L.own.slot === slot ? L.own : readSave(slot);
+                if (!save) return;
+                setWhy('');
+                L.mine = save;
+                say('claim', { pick: 0, has: save.char, join: true });
+            } else if (cardAct === 'joinother') {
+                if (!ensureName()) return;
+                const slot = Number(b.getAttribute('data-slot'));
+                const save = otherSaves().find((o) => o.slot === slot);
+                if (!save) return;
+                if (!L.confirm || L.confirm.slot !== save.slot) {
+                    L.confirm = save;
+                    setWhy(charName(save.char) + ' comes in as saved (level, gear, items and wounds); its run\'s progress stays behind. Click Confirm bring to apply.');
+                    renderGrid();
+                } else {
+                    setWhy('');
+                    L.confirm = null;
+                    L.mine = save;
+                    say('claim', { pick: 0, has: save.char, join: true });
+                }
+            } else if (cardAct === 'rejoin') {
+                if (!ensureName()) return;
+                setWhy('');
+                say('join');
+            }
+            return;
+        }
+
+        const act = b.getAttribute('data-do');
+        if (act === 'start') {
+            if (!ensureName()) return;
+            setWhy('');
+            say('start');
+        } else if (act === 'joinrun') {
+            if (!ensureName()) return;
+            setWhy('');
+            say('join');
+        } else if (act === 'unready') {
+            setWhy('');
+            say('ready', { on: false });
+        } else if (act === 'together') {
+            if (Coop.together) Coop.together.open();
+        } else if (act === 'copy') {
+            const app = Coop.lastAppState || {};
+            const text = app.link || app.code || '';
+            if (text && navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(() => setWhy('Copied to clipboard.'), () => {});
+            }
+        } else if (act === 'leave') {
+            if (Coop.together) Coop.together.act('leave');
+        }
+    });
+
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+        box.addEventListener(type, function (e) {
+            e.stopPropagation();
+            if (type === 'keydown' && e.key === 'Escape' && L.confirm) {
+                L.confirm = null;
+                setWhy('');
+                renderGrid();
+            }
+        });
+    }
+
+    function open() {
+        if (!box.classList.contains('open')) {
+            box.classList.add('open');
+            Input.clear();
+        }
+        render();
+    }
+    function close() {
+        if (box.classList.contains('open')) {
+            box.classList.remove('open');
+            if (box.contains(document.activeElement)) document.activeElement.blur();
+            Input.clear();
+        }
+    }
+    L.open = open;
+    L.close = close;
+    L.isOpen = () => box.classList.contains('open');
+    L.render = render;
+
+    //--- sync modal + Scene_Title command window & away tracking ---------------
     let lastInput = Date.now();
     let toldAway = false;
-    const touched = function () { lastInput = Date.now(); };
+    const touched = function () {
+        lastInput = Date.now();
+        if ((toldAway || myRow().away) && L.on && L.rows[Coop.id]) {
+            toldAway = false;
+            say('away', { on: false });
+        }
+    };
     for (const type of ['keydown', 'mousedown', 'touchstart']) document.addEventListener(type, touched, true);
+
+    function syncTitle(scene) {
+        const wantLobby = L.on && !L.going && L.line.indexOf(Coop.id) < 0 && !L.choosing;
+        const w = scene._commandWindow;
+        if (wantLobby) {
+            open();
+            if (w) { w.visible = false; w.deactivate(); }
+        } else {
+            close();
+            if (w && !L.going && !L.choosing) {
+                w.visible = true;
+                const modalOpen = (Coop.together && Coop.together.isOpen()) || !!document.querySelector('#coop-setup.open');
+                if (!modalOpen && w.isOpen() && !w.active && scene.isActive()) w.activate();
+            }
+        }
+    }
 
     function tick() {
         const scene = SceneManager._scene;
-        if (!(scene instanceof Scene_Title)) { menuKey = ''; return; }
+        if (!(scene instanceof Scene_Title)) { close(); return; }
         if (!SceneManager.isCurrentSceneStarted() || SceneManager.isSceneChanging()) return;
         if (L.goNow && Coop.name) { L.goNow = false; begin(scene); return; }
-        // Back at the title and no longer called (given up on, or the line is down): not on the way.
         if (L.going && !World.live && L.line.indexOf(Coop.id) < 0) L.going = false;
-        fitMenu(scene);
-        // A controller counts as being here too.
+        syncTitle(scene);
         if (Input._latestButton) touched();
         const me = myRow();
         const idle = L.on && !isHost() && !me.ready && Date.now() - lastInput > L.awayAfter;
@@ -460,22 +730,17 @@
     }
     setInterval(tick, 100);
 
-    //--- the corner list ----------------------------------------------------------
-    function esc(s) { return String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
-
-    // Rows for client/ui.js while the lobby is on; null leaves its own list. People only (the run is on the
-    // host's row): who is here and who each comes in as.
+    //--- the corner list (shared with client/ui.js) ----------------------------
     Coop.lobbyRows = function () {
         if (!L.on) return null;
         const out = [];
         const people = [{ id: Coop.id, name: Coop.name || 'You', st: 'title', me: true }].concat(Coop.others());
-        // The host first, then by player number: the same order on every screen.
         people.sort((a, b) => (b.id === L.host) - (a.id === L.host) || a.id - b.id);
         for (const p of people) {
             const row = L.rows[p.id];
             const st = p.me ? 'title' : (p.st || 'title');
             let word = '', kind = '';
-            if (!row) { // an AI partner
+            if (!row) {
                 if (!p.bot) continue;
                 word = st !== 'title' && st ? 'in' + place(p.m) : 'AI';
             } else if (st !== 'title') word = 'in' + place(p.m);
@@ -497,6 +762,5 @@
         return out;
     };
 
-    // The room's word from before this file came in (net.js keeps it).
     if (Coop.lastLobby) heard(Coop.lastLobby);
 })();

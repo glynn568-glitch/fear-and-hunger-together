@@ -178,7 +178,7 @@ async function click(page, sel) {
         await page.evaluate(() => { document.querySelector('#coop-together [data-field=join]').value = ''; });
         const joinErr = await click(page, '#coop-together [data-do=join]');
         const joinWhy = await page.evaluate(() => document.querySelector('#coop-together .why').textContent);
-        check('Join with no link says so', !joinErr && joinWhy === "Paste your friend's link first.", joinErr || joinWhy);
+        check('Join with no link says so', !joinErr && joinWhy === "Enter a room code or paste your friend's link first.", joinErr || joinWhy);
 
         const mindErr = await click(page, '#coop-together [data-do=mind]');
         const setupOpen = await until(page, () => document.getElementById('coop-setup').classList.contains('open'), 3000, 'setup open');
@@ -388,6 +388,26 @@ async function click(page, sel) {
         await page.evaluate(() => { if (window.__fetch) window.fetch = window.__fetch; window.__key('KeyB', 'B', { ctrlKey: true, shiftKey: true }); });
         const again = await until(page, () => window.__clip && window.__clip.indexOf('boom-marker') >= 0, 8000, 'the report includes the script error');
         check('the bug report includes the script error', again === true, again === true ? '' : again);
+
+        const strobe = await page.evaluate(() => {
+            if (!window.$gameSwitches || !window.$gameMap) return { ok: false, why: 'no game' };
+            const interp = new Game_Interpreter();
+            const was3520 = $gameSwitches.value(3520);
+            const orig = $gameMap.createFilter;
+            let offCalls = 0, onCalls = 0;
+            $gameMap.createFilter = function () { if ($gameSwitches.value(3520)) onCalls++; else offCalls++; };
+            try {
+                $gameSwitches.setValue(3520, false);
+                interp.pluginCommand('createFilter', ['GOD', 'godray-np', '21', 'screen']);
+                $gameSwitches.setValue(3520, true);
+                interp.pluginCommand('createFilter', ['GOD', 'godray-np', '21', 'screen']);
+            } finally {
+                $gameSwitches.setValue(3520, was3520);
+                $gameMap.createFilter = orig;
+            }
+            return { offCalls, onCalls };
+        });
+        check('filter commands are skipped while Filter Effects (sw 3520) is off', strobe.offCalls === 0 && strobe.onCalls === 1, JSON.stringify(strobe));
 
         // Last: about 30 seconds, and its toast would cover the ones above.
         await page.evaluate(() => Coop._receive({ t: 'hostdown' }));

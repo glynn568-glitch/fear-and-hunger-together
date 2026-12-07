@@ -49,6 +49,8 @@ Step(e) ==
       [] e.event = "Arrive" -> body[e.who] = e.c /\ Arrive(e.who)
       [] e.event = "BackToTitle" -> BackToTitle(e.who)
       [] e.event = "Join" -> Join(e.who)
+      [] e.event = "Claim" -> Claim(e.who, e.p, e.h)
+      [] e.event = "ClaimJoin" -> ClaimJoin(e.who, e.p, e.h)
       [] OTHER -> FALSE
 
 \* Only people the trace names act silently. Anyone else never connected to the room, so nothing

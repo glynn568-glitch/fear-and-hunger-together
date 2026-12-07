@@ -35,7 +35,7 @@
     Coop.plainText = plain;
 
     function listeners() {
-        if (!Coop.world.live || $gameParty.inBattle()) return [];
+        if (!Coop.world.live || $gameParty.inBattle() || !$gameMap || $gameMap.mapId() === 86) return [];
         return Coop.peersHere().filter((p) => Coop.distanceTo(p) <= EARSHOT);
     }
 

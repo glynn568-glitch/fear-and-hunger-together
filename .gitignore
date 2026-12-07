@@ -18,3 +18,4 @@ tools/node-*/
 data/game-window/
 data/partner-mind.json
 fcheck-out/
+native/target/
