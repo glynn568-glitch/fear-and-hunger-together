@@ -62,6 +62,27 @@ const row = (c, of) => (c.lobby && c.lobby.rows[(of || c).id]) || {};
         build = await getJson(`http://localhost:${PORT}/coop/hello`);
         const join = async (name, opts) => { const c = client(name, opts); open.push(c); await c.ready; await settle(); return c; };
 
+        // An unnamed player on the host PC still holds the run so a friend doesn't found it early.
+        const rawLocal = await new Promise((resolve, reject) => {
+            const q = `?fp=${encodeURIComponent(build.fp)}&build=${encodeURIComponent(build.build)}&mod=${encodeURIComponent(build.mod)}&v=${encodeURIComponent(build.version)}`;
+            const ws = new WebSocket(`ws://localhost:${PORT}/coop/ws${q}`);
+            ws.on('message', (raw, binary) => {
+                if (binary) return;
+                const msg = JSON.parse(raw);
+                if (msg.t === 'hello') resolve(ws);
+            });
+            ws.on('error', reject);
+        });
+        const J0 = await join('Juno', { joiner: true });
+        J0.enter(PRIEST);
+        await settle();
+        check('a remote joiner waits when an unnamed host is on the host PC',
+            J0.count('world') === 0 && J0.count('worldhost') >= 1 && J0.last('worldhost').by === 'the host',
+            JSON.stringify(J0.last('worldhost')));
+        await J0.close();
+        await new Promise((r) => { if (rawLocal.readyState >= 2) return r(); rawLocal.on('close', r); rawLocal.close(); });
+        await settle();
+
         // Who is here.
         let A = await join('Ann');
         check('one person: no lobby', A.lobby && A.lobby.on === false, JSON.stringify(A.lobby));
@@ -175,6 +196,22 @@ const row = (c, of) => (c.lobby && c.lobby.rows[(of || c).id]) || {};
 
         // The run ends with the last one out, and the lobby starts clean.
         await P.close();
+        await settle();
+        const K = await join('Kai', { joiner: true });
+        const markK = K.got.length;
+        K.say('claim', { pick: KNIGHT, join: true });
+        await settle();
+        const evs = K.got.slice(markK);
+        const lobAt = evs.findIndex((m) => m.t === 'lobby');
+        const goAt = evs.findIndex((m) => m.t === 'go');
+        const goMsg = goAt >= 0 ? evs[goAt] : null;
+        check('Claim into a founded run sends lobby before go with pick and has',
+            lobAt >= 0 && goAt > lobAt && goMsg && goMsg.pick === KNIGHT && goMsg.has === 0 && K.lobby && K.lobby.rows[K.id] && K.lobby.rows[K.id].pick === KNIGHT,
+            JSON.stringify({ lobAt, goAt, goMsg, row: K.lobby && K.lobby.rows && K.lobby.rows[K.id] }));
+        K.say('leave');
+        await settle();
+        await K.close();
+        await settle();
         for (const c of [B, C, A]) { c.send({ t: 'leftworld' }); c.presence('title'); }
         await settle();
         check('the last one out ends the run; the next is chosen afresh',

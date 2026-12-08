@@ -102,19 +102,30 @@ class Tunnel {
     // link was held 90 s). Over HTTPS only where this PC cannot ask them.
     watchPublished() {
         const round = ++this.round;
-        const name = new URL(this.url).hostname;
+        const targetUrl = this.url;
+        const name = new URL(targetUrl).hostname;
         const since = Date.now();
         const done = () => { if (round === this.round && !this.ready) { this.ready = true; if (this.onReady) this.onReady(); } };
-        // After a minute and a half the link is handed out anyway: better a link
-        // that may need a minute more than none at all.
-        const gone = () => {
+        const probeHello = () => fetch(targetUrl.replace(/\/+$/, '') + '/coop/hello', { signal: AbortSignal.timeout(5000) })
+            .then((r) => (r.ok ? true : r.status === 403 ? r.text().then((t) => t.includes('Ask the host for the full link'), () => false) : false), () => false);
+        // After a minute and a half the link is handed out if cloudflared is registered
+        // (or /coop/hello answers); otherwise recheck every 5s instead of marking an unreachable link ready.
+        const checkTimeout = (retry) => {
             if (round !== this.round || !this.url) return true;
-            if (Date.now() - since > 90000) { done(); return true; }
+            if (Date.now() - since > 90000) {
+                if (this.registered) { done(); return true; }
+                probeHello().then((ok) => {
+                    if (round !== this.round || !this.url) return;
+                    if (ok || this.registered) done();
+                    else setTimeout(retry, 5000);
+                });
+                return true;
+            }
             return false;
         };
         let failures = 0;
         const viaHttps = () => {
-            if (gone()) return;
+            if (checkTimeout(viaHttps)) return;
             fetch((process.env.FH_DOH || 'https://cloudflare-dns.com/dns-query') + '?name=' + name + '&type=A', { headers: { accept: 'application/dns-json' }, signal: AbortSignal.timeout(5000) })
                 .then((r) => r.json())
                 .then((j) => {
@@ -131,7 +142,7 @@ class Tunnel {
         const viaZone = (servers) => {
             const askers = servers.map((s) => { const r = new dns.promises.Resolver({ timeout: 2000, tries: 1 }); r.setServers([s]); return r; });
             const ask = () => {
-                if (gone()) return;
+                if (checkTimeout(ask)) return;
                 Promise.all(askers.map((r) => r.resolve4(name).then((a) => (a.length ? 'yes' : 'no'), (e) => (e.code === 'ENOTFOUND' || e.code === 'ENODATA' ? 'no' : 'none'))))
                     .then((said) => {
                         if (round !== this.round) return;

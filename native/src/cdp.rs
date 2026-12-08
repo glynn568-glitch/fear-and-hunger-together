@@ -3,8 +3,6 @@ use crate::brain::{create_brain, detect, BrainSession};
 use crate::find_game::{find_game, load_settings};
 use crate::paths::partners_dir;
 use futures_util::{SinkExt, StreamExt};
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,22 +28,33 @@ pub fn find_browser() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let mut candidates = Vec::new();
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            if let Ok(base) = env::var(var) {
-                let b = PathBuf::from(base);
-                candidates.push(b.join("Google").join("Chrome").join("Application").join("chrome.exe"));
-                candidates.push(b.join("Microsoft").join("Edge").join("Application").join("msedge.exe"));
-            }
-        }
-        for c in candidates {
-            if c.is_file() {
-                return Some(c);
+        let bases: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(|v| env::var(v).ok().filter(|s| !s.is_empty()).map(PathBuf::from))
+            .collect();
+        let rel_paths: &[&[&str]] = &[
+            &["Google", "Chrome", "Application", "chrome.exe"],
+            &["Microsoft", "Edge", "Application", "msedge.exe"],
+            &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
+            &["Programs", "Opera", "opera.exe"],
+            &["Opera", "opera.exe"],
+            &["Programs", "Opera GX", "opera.exe"],
+            &["Opera GX", "opera.exe"],
+        ];
+        for rel in rel_paths {
+            for b in &bases {
+                let mut c = b.clone();
+                for seg in *rel {
+                    c.push(seg);
+                }
+                if c.is_file() {
+                    return Some(c);
+                }
             }
         }
         if let Ok(path_var) = env::var("PATH") {
             for dir in env::split_paths(&path_var) {
-                for bin in ["chrome.exe", "msedge.exe"] {
+                for bin in ["chrome.exe", "msedge.exe", "brave.exe", "opera.exe"] {
                     let c = dir.join(bin);
                     if c.is_file() {
                         return Some(c);
@@ -63,6 +72,9 @@ pub fn find_browser() -> Option<PathBuf> {
             "chromium",
             "chromium-browser",
             "microsoft-edge",
+            "microsoft-edge-stable",
+            "brave-browser",
+            "opera",
         ] {
             if let Ok(path_var) = env::var("PATH") {
                 for dir in env::split_paths(&path_var) {
@@ -116,8 +128,62 @@ type BindingFn = Arc<
         + Sync,
 >;
 
+#[cfg(windows)]
+struct BrowserJob(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+unsafe impl Send for BrowserJob {}
+#[cfg(windows)]
+unsafe impl Sync for BrowserJob {}
+
+#[cfg(windows)]
+impl BrowserJob {
+    fn bind(child: &tokio::process::Child) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let raw = child.raw_handle()?;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok1 = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let ok2 = AssignProcessToJobObject(job, raw);
+            if ok1 == 0 || ok2 == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BrowserJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub struct CdpClient {
     child: Mutex<Option<tokio::process::Child>>,
+    #[cfg(windows)]
+    job: std::sync::Mutex<Option<BrowserJob>>,
     user_data_dir: PathBuf,
     ws_tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
@@ -174,6 +240,8 @@ impl CdpClient {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not launch browser: {}", e))?;
+        #[cfg(windows)]
+        let job = BrowserJob::bind(&child);
 
         let (port_tx, mut port_rx) = mpsc::unbounded_channel::<u16>();
         if let Some(err_stream) = child.stderr.take() {
@@ -267,6 +335,8 @@ impl CdpClient {
 
         let cdp = Arc::new(Self {
             child: Mutex::new(Some(child)),
+            #[cfg(windows)]
+            job: std::sync::Mutex::new(job),
             user_data_dir,
             ws_tx,
             next_id: AtomicU64::new(0),
@@ -536,20 +606,24 @@ impl CdpClient {
 
     pub async fn close(&self) {
         self.dead.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Ok(mut g) = self.job.lock() {
+            let _ = g.take();
+        }
         if let Some(mut c) = self.child.lock().await.take() {
-            #[cfg(windows)]
-            if let Some(pid) = c.id() {
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/pid", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(0x0800_0000)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
             let _ = c.kill().await;
             let _ = c.wait().await;
         }
         let _ = &self.user_data_dir;
+    }
+}
+
+impl Drop for CdpClient {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Ok(mut g) = self.job.lock() {
+            let _ = g.take();
+        }
     }
 }
 

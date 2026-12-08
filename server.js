@@ -7,6 +7,10 @@ const os = require('os');
 const zlib = require('zlib');
 const { WebSocketServer, WebSocket } = require('ws');
 
+const paths = require('./tools/paths');
+if (!process.env.FH_SAVES && !process.env.FH_DATA) {
+    paths.migrateLegacy(path.join(__dirname, 'data'), paths.dataDir());
+}
 const { findGame, SETTINGS, readGameJson } = require('./tools/find-game');
 const GAME = findGame();
 // The first game only: Termina, or any other RPG Maker game in the folder picked, is not it.
@@ -33,7 +37,6 @@ const { Room, writeWhy } = require('./room'); // reads the census
 const { Partners } = require('./partners');
 const { Tunnel } = require('./tools/tunnel');
 const { RelayHost, parseTarget } = require('./tools/relay-client');
-const paths = require('./tools/paths');
 
 const RELAY_URL = String(process.env.FH_RELAY_URL || SETTINGS.relay || '').trim().replace(/\/+$/, '');
 
@@ -56,9 +59,6 @@ let ACTUAL_PORT = PORT;
 const CLIENT = path.join(__dirname, 'client');
 const DATA = paths.dataDir();
 const SAVES = paths.savesDir();
-if (!process.env.FH_SAVES && !process.env.FH_DATA) {
-    paths.migrateLegacy(path.join(__dirname, 'data'), DATA);
-}
 
 // Everything the console shows (partners' lines included) also goes to a file,
 // so a session can be read back after the window is closed.
@@ -442,6 +442,19 @@ function useRelay() {
     return !!(RELAY_URL && !process.env.FH_TUNNEL_FAKE);
 }
 
+function listSavedPlayers() {
+    const dir = path.join(SAVES, 'players');
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return []; }
+    return entries.filter((entry) => {
+        if (!entry.isDirectory()) return false;
+        try {
+            return fs.readdirSync(path.join(dir, entry.name), { withFileTypes: true })
+                .some((slot) => slot.isFile() && /^file\d+\.rpgsave$/i.test(slot.name));
+        } catch (e) { return false; }
+    }).map((entry) => entry.name).sort();
+}
+
 function appState() {
     const isRelay = !!(relayHost && relayHost.code);
     const ready = online && (isRelay ? relayHost.ready : tunnel.ready);
@@ -457,6 +470,7 @@ function appState() {
         offer: offer,
         offerAt: offerAt,
         droppedAt: droppedAt,
+        savedPlayers: listSavedPlayers(),
     };
 }
 

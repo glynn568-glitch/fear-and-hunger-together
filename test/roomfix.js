@@ -147,6 +147,9 @@ const fileInstead = (dir) => {
         const titled = await quiet(page, () => window.SceneManager && SceneManager._scene instanceof Scene_Title && window.Coop && Coop.connected && Coop.name === 'Ann', 90000, 'title');
         check('the host\'s page is at the title', titled);
         if (titled) {
+            const whose = await quiet(page, () => ((document.getElementById('coop-toast') || {}).textContent || '') === 'Your saves are under the name enki.', 5000, 'whose saves toast');
+            const whoseToast = await page.evaluate(() => (document.getElementById('coop-toast') || {}).textContent || '');
+            check('a fresh profile under a new name is told which player name holds saves on disk', whose, whoseToast);
             await page.evaluate(install);
             const qv = (name, extra) => 'fp=' + encodeURIComponent(info.fp || '') + '&build=' + encodeURIComponent(extra || info.build || '')
                 + '&mod=' + encodeURIComponent(extra ? info.mod : 'deadbeef') + '&v=' + encodeURIComponent(extra ? info.version : '0.1.22')
@@ -247,6 +250,42 @@ const fileInstead = (dir) => {
                 await sleep(500);
                 const five = await page.evaluate(() => ({ exists: StorageManager.exists(5), info: !!(DataManager.loadGlobalInfo() || [])[5] }));
                 check('a slot that held no save is empty again', slotFile(5) === null && !five.exists && !five.info, JSON.stringify(five) + ' file ' + (slotFile(5) !== null));
+
+                const fullSetup = await page.evaluate(() => {
+                    const max = DataManager.maxSavefiles();
+                    const info = DataManager.loadGlobalInfo() || [];
+                    for (let i = 1; i <= max; i++) {
+                        StorageManager.save(i, 'OTHER-RUN-SLOT-' + i);
+                        info[i] = { coopRun: 'other-unrelated-run', coopStamp: 123, title: 'OTHER-' + i };
+                    }
+                    DataManager.saveGlobalInfo(info);
+                    Coop.emit('savepoint', { t: 'savepoint', slot: 4, stamp: 999, by: 'Bo', runId: Coop.world.runId });
+                    return max;
+                });
+                const fullDone = await quiet(page, (runId) => {
+                    const info = DataManager.loadGlobalInfo() || [];
+                    return Coop.log.some((l) => l.indexOf('save alongside skipped:') >= 0) || !!(info[4] && info[4].coopRun === runId);
+                }, 6000, 'full slots save alongside', runId);
+                const fullRes = await page.evaluate((max) => {
+                    const skipped = Coop.log.some((l) => l.indexOf('save alongside skipped:') >= 0);
+                    const toast = (document.getElementById('coop-toast') || {}).textContent || '';
+                    const info = DataManager.loadGlobalInfo() || [];
+                    let intact = true;
+                    let badSlot = 0;
+                    for (let i = 1; i <= max; i++) {
+                        if (StorageManager.load(i) !== 'OTHER-RUN-SLOT-' + i || !info[i] || info[i].coopRun !== 'other-unrelated-run') {
+                            intact = false;
+                            badSlot = i;
+                            break;
+                        }
+                    }
+                    for (let i = 1; i <= max; i++) StorageManager.remove(i);
+                    DataManager.saveGlobalInfo([]);
+                    return { skipped, toast, intact, badSlot };
+                }, fullSetup);
+                check('when all save slots belong to other runs, save alongside skips without overwriting',
+                    fullDone && fullRes.skipped && fullRes.intact && /Nothing was overwritten/.test(fullRes.toast),
+                    JSON.stringify(fullRes));
 
                 await page.evaluate(() => {
                     Coop.world.live = false;

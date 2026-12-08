@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Return directory containing the running executable.
 pub fn exe_dir() -> PathBuf {
@@ -10,41 +10,47 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Resolve the application root directory.
-/// When running in dev (`native/target/.../fh-together.exe` or `tools/...`), find the folder containing
-/// `package.json` or `client/`. In a packaged zip, `app/` may sit beside the exe or data sits next to exe.
-pub fn app_root() -> PathBuf {
-    if let Ok(explicit) = env::var("FH_APP_ROOT") {
-        let p = PathBuf::from(explicit);
-        if p.exists() {
-            return p;
-        }
-    }
-    let dir = exe_dir();
-    if dir.join("app").join("client").is_dir() {
-        return dir.join("app");
-    }
-    if dir.join("client").is_dir() && dir.join("settings.json").is_file() {
-        return dir;
-    }
-    // Check ancestors (for `native/target/{debug,release}/fh-together.exe`)
-    let mut cur = dir.as_path();
-    for _ in 0..5 {
-        if cur.join("client").is_dir() && cur.join("package.json").is_file() {
-            return cur.to_path_buf();
-        }
-        if let Some(parent) = cur.parent() {
-            cur = parent;
+pub(crate) fn has_dist_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case("dist")
+        )
+    })
+}
+
+pub(crate) fn resolve_app_root(dir: &Path, fh_app_root: Option<&str>) -> PathBuf {
+    if let Some(explicit) = fh_app_root {
+        if !explicit.trim().is_empty() {
+            let p = PathBuf::from(explicit);
+            if p.exists() {
+                return p;
+            }
         } else {
-            break;
+            return dir.to_path_buf();
         }
     }
-    if let Ok(cwd) = env::current_dir() {
-        if cwd.join("client").is_dir() && cwd.join("package.json").is_file() {
-            return cwd;
+    if !has_dist_component(dir) {
+        let mut cur = dir;
+        for _ in 0..5 {
+            if cur.join("client").is_dir() && cur.join("native").join("Cargo.toml").is_file() {
+                return cur.to_path_buf();
+            }
+            if let Some(parent) = cur.parent() {
+                cur = parent;
+            } else {
+                break;
+            }
         }
     }
-    dir
+    dir.to_path_buf()
+}
+
+/// Resolve the application root directory.
+/// When running in a dev checkout (`native/target/.../fh-together.exe`), returns the repo root
+/// unless running inside a `dist/` build directory. Otherwise returns `exe_dir()`.
+pub fn app_root() -> PathBuf {
+    resolve_app_root(&exe_dir(), env::var("FH_APP_ROOT").ok().as_deref())
 }
 
 pub fn is_portable() -> bool {
@@ -149,35 +155,73 @@ pub fn resolve_abs(raw: &str) -> PathBuf {
     }
 }
 
-fn copy_dir_if_missing(src: &Path, dst: &Path) {
-    let Ok(entries) = fs::read_dir(src) else { return };
+pub(crate) fn normalize_path_key(p: &Path) -> String {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        resolve_abs(&p.to_string_lossy())
+    };
+    let resolved = fs::canonicalize(&abs).unwrap_or(abs);
+    let s = resolved.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    #[cfg(windows)]
+    let norm = stripped.replace('/', "\\");
+    #[cfg(not(windows))]
+    let norm = stripped.to_string();
+    norm.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+fn copy_dir_if_missing(src: &Path, dst: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(src) else {
+        return false;
+    };
     let _ = fs::create_dir_all(dst);
+    let mut copied = false;
     for entry in entries.flatten() {
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if let Ok(ft) = entry.file_type() {
             if ft.is_dir() {
-                copy_dir_if_missing(&from, &to);
-            } else if ft.is_file() && !to.exists() {
-                let _ = fs::copy(&from, &to);
+                if copy_dir_if_missing(&from, &to) {
+                    copied = true;
+                }
+            } else if ft.is_file() && !to.exists() && fs::copy(&from, &to).is_ok() {
+                copied = true;
             }
         }
     }
+    copied
 }
 
 fn has_non_empty_settings(file: &Path) -> bool {
-    let Ok(bytes) = fs::read(file) else { return false };
+    let Ok(bytes) = fs::read(file) else {
+        return false;
+    };
     let text = crate::find_game::decode_text(&bytes);
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
-    if v.get("game").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    if v.get("game")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
         return true;
     }
-    if v.get("relay").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+    if v.get("relay")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
         return true;
     }
     if let Some(p) = v.get("partner").and_then(|x| x.as_object()) {
         for k in ["brain", "key", "url", "character", "follow"] {
-            if p.get(k).and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+            if p.get(k)
+                .and_then(|x| x.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -190,30 +234,101 @@ fn has_non_empty_settings(file: &Path) -> bool {
     false
 }
 
-/// One-time non-destructive copy of saves / partner-mind / non-empty settings
-/// from a previous in-folder `data/` directory into `dst_data`.
-pub fn migrate_legacy(legacy_data: &Path, dst_data: &Path) -> bool {
-    let src_norm = legacy_data.to_string_lossy().to_lowercase();
-    let dst_norm = dst_data.to_string_lossy().to_lowercase();
-    if src_norm == dst_norm {
+fn read_migrated_sources(file: &Path) -> Vec<String> {
+    let Ok(raw) = fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect()
+}
+
+fn write_migrated_sources(file: &Path, sources: &[String]) {
+    if let Some(parent) = file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json_text) = serde_json::to_string_pretty(sources) {
+        let _ = fs::write(file, json_text + "\n");
+    }
+}
+
+/// Candidate `(legacy_root, legacy_data)` pairs from previous packaged layouts:
+/// 1. `(exe_dir/app, exe_dir/app/data)` (0.1.x Windows/itch layout)
+/// 2. `(exe_dir, exe_dir/data)` (in-folder data layout)
+pub fn legacy_candidates() -> Vec<(PathBuf, PathBuf)> {
+    let ed = exe_dir();
+    let cur_data_key = normalize_path_key(&data_dir());
+    let raw = [
+        (ed.join("app"), ed.join("app").join("data")),
+        (ed.clone(), ed.join("data")),
+    ];
+    let mut seen = Vec::<String>::new();
+    let mut out = Vec::new();
+    for (root, d) in raw {
+        let key = normalize_path_key(&d);
+        if key == cur_data_key || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push((root, d));
+    }
+    out
+}
+
+/// Non-destructive migration of missing saves, partner-mind, non-empty settings, and
+/// browser `Local Storage` from `(legacy_root, legacy_data)` into `dst_data`, tracked
+/// per-source in `dst_data/.migrated-sources.json` so consumed or deleted files never return.
+pub fn migrate_legacy_from(legacy_root: &Path, legacy_data: &Path, dst_data: &Path) -> bool {
+    let src_key = normalize_path_key(legacy_data);
+    let dst_key = normalize_path_key(dst_data);
+    if src_key == dst_key {
         return false;
     }
+
+    let sources_file = dst_data.join(".migrated-sources.json");
+    let mut recorded = read_migrated_sources(&sources_file);
+    if recorded.iter().any(|s| s == &src_key) {
+        return false;
+    }
+
+    let data_exists = legacy_data.exists();
+    let legacy_settings = legacy_root.join("settings.json");
+    let settings_exists = legacy_settings.is_file();
+    if !data_exists && !settings_exists {
+        return false;
+    }
+
     let mut migrated = false;
+
     let legacy_saves = legacy_data.join("saves");
     let target_saves = dst_data.join("saves");
-    if legacy_saves.exists() && !target_saves.exists() {
-        copy_dir_if_missing(&legacy_saves, &target_saves);
-        migrated = true;
+    if legacy_saves.exists() {
+        for sub in ["players", "runs"] {
+            let src_sub = legacy_saves.join(sub);
+            if src_sub.exists() && copy_dir_if_missing(&src_sub, &target_saves.join(sub)) {
+                migrated = true;
+            }
+        }
+        let legacy_parked = legacy_saves.join("parked");
+        let target_parked = target_saves.join("parked");
+        if legacy_parked.exists() && !target_parked.exists() {
+            if copy_dir_if_missing(&legacy_parked, &target_parked) {
+                migrated = true;
+            }
+        }
     }
+
     let legacy_mind = legacy_data.join("partner-mind.json");
     let target_mind = dst_data.join("partner-mind.json");
-    if legacy_mind.exists() && !target_mind.exists() {
+    if legacy_mind.is_file() && !target_mind.exists() {
         let _ = fs::create_dir_all(dst_data);
         if fs::copy(&legacy_mind, &target_mind).is_ok() {
             migrated = true;
         }
     }
-    let legacy_settings = app_root().join("settings.json");
+
     let target_settings = dst_data.join("settings.json");
     if has_non_empty_settings(&legacy_settings) && !target_settings.exists() {
         let _ = fs::create_dir_all(dst_data);
@@ -221,5 +336,224 @@ pub fn migrate_legacy(legacy_data: &Path, dst_data: &Path) -> bool {
             migrated = true;
         }
     }
+
+    for win_dir in ["window", "game-window"] {
+        let legacy_ls = legacy_data
+            .join(win_dir)
+            .join("Default")
+            .join("Local Storage");
+        let target_ls = dst_data
+            .join(win_dir)
+            .join("Default")
+            .join("Local Storage");
+        if legacy_ls.exists() && !target_ls.exists() {
+            if copy_dir_if_missing(&legacy_ls, &target_ls) {
+                migrated = true;
+            }
+        }
+    }
+
+    if data_exists {
+        let recorded_key = normalize_path_key(legacy_data);
+        if !recorded.iter().any(|s| s == &recorded_key) {
+            recorded.push(recorded_key);
+        }
+        write_migrated_sources(&sources_file, &recorded);
+    }
+
     migrated
+}
+
+pub fn migrate_all_legacy(dst_data: &Path) -> bool {
+    let mut any = false;
+    for (legacy_root, legacy_data) in legacy_candidates() {
+        if migrate_legacy_from(&legacy_root, &legacy_data, dst_data) {
+            any = true;
+        }
+    }
+    any
+}
+
+/// Backwards-compatible wrapper around `migrate_legacy_from(&app_root(), legacy_data, dst_data)`.
+#[allow(dead_code)]
+pub fn migrate_legacy(legacy_data: &Path, dst_data: &Path) -> bool {
+    migrate_legacy_from(&app_root(), legacy_data, dst_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_temp(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("fh-paths-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn preexisting_target_saves_migrates_missing_once_without_overwriting_or_resurrecting_parked() {
+        let tmp = mk_temp("preexisting");
+        let legacy_root = tmp.join("legacy-app");
+        let legacy_data = legacy_root.join("data");
+        let dst_data = tmp.join("appdata");
+
+        fs::create_dir_all(legacy_data.join("saves").join("players").join("ann")).unwrap();
+        fs::create_dir_all(legacy_data.join("saves").join("players").join("bo")).unwrap();
+        fs::create_dir_all(legacy_data.join("saves").join("runs").join("run1")).unwrap();
+        fs::create_dir_all(legacy_data.join("saves").join("parked")).unwrap();
+        fs::write(
+            legacy_data.join("saves").join("players").join("ann").join("file1.rpgsave"),
+            "old-ann",
+        )
+        .unwrap();
+        fs::write(
+            legacy_data.join("saves").join("players").join("bo").join("file2.rpgsave"),
+            "legacy-bo",
+        )
+        .unwrap();
+        fs::write(
+            legacy_data.join("saves").join("runs").join("run1").join("world@10.json"),
+            r#"{"map":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy_data.join("saves").join("parked").join("tok.json"),
+            r#"{"blob":"parked1"}"#,
+        )
+        .unwrap();
+
+        // Pre-existing target saves directory with newer ann save (no parked yet).
+        fs::create_dir_all(dst_data.join("saves").join("players").join("ann")).unwrap();
+        fs::write(
+            dst_data.join("saves").join("players").join("ann").join("file1.rpgsave"),
+            "new-ann",
+        )
+        .unwrap();
+
+        assert!(migrate_legacy_from(&legacy_root, &legacy_data, &dst_data));
+        assert_eq!(
+            fs::read_to_string(
+                dst_data.join("saves").join("players").join("ann").join("file1.rpgsave")
+            )
+            .unwrap(),
+            "new-ann"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                dst_data.join("saves").join("players").join("bo").join("file2.rpgsave")
+            )
+            .unwrap(),
+            "legacy-bo"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                dst_data.join("saves").join("runs").join("run1").join("world@10.json")
+            )
+            .unwrap(),
+            r#"{"map":1}"#
+        );
+        assert!(dst_data.join("saves").join("parked").join("tok.json").is_file());
+
+        // Simulate consuming parked/ and deleting bo's save; second migration must not resurrect them.
+        fs::remove_dir_all(dst_data.join("saves").join("parked")).unwrap();
+        fs::remove_file(
+            dst_data.join("saves").join("players").join("bo").join("file2.rpgsave"),
+        )
+        .unwrap();
+
+        assert!(!migrate_legacy_from(&legacy_root, &legacy_data, &dst_data));
+        assert!(!dst_data.join("saves").join("parked").exists());
+        assert!(!dst_data
+            .join("saves")
+            .join("players")
+            .join("bo")
+            .join("file2.rpgsave")
+            .exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_data_and_local_storage_migrate_when_app_client_is_absent() {
+        let tmp = mk_temp("app-data");
+        let app_dir = tmp.join("install").join("app");
+        let app_data = app_dir.join("data");
+        let dst_data = tmp.join("user-data");
+
+        // No app/client directory present, only app/settings.json, saves, and Local Storage.
+        fs::create_dir_all(app_data.join("saves").join("players").join("enki")).unwrap();
+        fs::write(
+            app_data.join("saves").join("players").join("enki").join("file1.rpgsave"),
+            "enki-save",
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("settings.json"),
+            r#"{"game":"D:\\Games\\Fear & Hunger"}"#,
+        )
+        .unwrap();
+        let src_ls = app_data
+            .join("window")
+            .join("Default")
+            .join("Local Storage")
+            .join("leveldb");
+        fs::create_dir_all(&src_ls).unwrap();
+        fs::write(src_ls.join("000003.log"), b"token-bytes").unwrap();
+
+        assert!(migrate_legacy_from(&app_dir, &app_data, &dst_data));
+        assert_eq!(
+            fs::read_to_string(
+                dst_data.join("saves").join("players").join("enki").join("file1.rpgsave")
+            )
+            .unwrap(),
+            "enki-save"
+        );
+        assert!(dst_data.join("settings.json").is_file());
+        assert_eq!(
+            fs::read(
+                dst_data
+                    .join("window")
+                    .join("Default")
+                    .join("Local Storage")
+                    .join("leveldb")
+                    .join("000003.log")
+            )
+            .unwrap(),
+            b"token-bytes"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn app_root_under_dist_does_not_return_repo_and_ignores_app_client() {
+        let repo = mk_temp("repo");
+        fs::create_dir_all(repo.join("client")).unwrap();
+        fs::create_dir_all(repo.join("native").join("target").join("release")).unwrap();
+        fs::write(repo.join("native").join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
+
+        // Dev binary under native/target/release resolves to repo root.
+        assert_eq!(
+            resolve_app_root(&repo.join("native").join("target").join("release"), None),
+            repo
+        );
+
+        // Packaged binary under <repo>/dist/FearAndHunger-Together resolves to its own exe_dir.
+        let dist_exe_dir = repo.join("dist").join("FearAndHunger-Together");
+        fs::create_dir_all(&dist_exe_dir).unwrap();
+        assert_eq!(resolve_app_root(&dist_exe_dir, None), dist_exe_dir);
+
+        let upper_dist = repo.join("DIST").join("FearAndHunger-Together");
+        fs::create_dir_all(&upper_dist).unwrap();
+        assert_eq!(resolve_app_root(&upper_dist, None), upper_dist);
+
+        // Upgraded itch folder with leftover app/client resolves to exe_dir, not exe_dir/app.
+        let itch_dir = mk_temp("itch-root");
+        fs::create_dir_all(itch_dir.join("app").join("client")).unwrap();
+        assert_eq!(resolve_app_root(&itch_dir, None), itch_dir);
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&itch_dir);
+    }
 }

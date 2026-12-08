@@ -68,7 +68,7 @@
     // run's (state.js sends them); everyone else sees the run's, ticked as the host sees them.
     const RULE_SYMBOL = { loot: 'coopLoot', balance: 'coopBalance', hexen: 'coopHexen' };
     function showRules() {
-        const mine = !!Coop.decides;
+        const mine = Coop.canEditRules ? Coop.canEditRules() : !!Coop.decides;
         for (const input of box.querySelectorAll('[data-rule]')) {
             const name = input.getAttribute('data-rule');
             input.checked = mine ? !!ConfigManager[RULE_SYMBOL[name]] : !!(Coop.rules && Coop.rules[name]);
@@ -80,7 +80,7 @@
     box.addEventListener('change', function (e) {
         const name = e.target.getAttribute && e.target.getAttribute('data-rule');
         if (!name) return;
-        if (Coop.decides) {
+        if (Coop.canEditRules ? Coop.canEditRules() : Coop.decides) {
             ConfigManager[RULE_SYMBOL[name]] = e.target.checked;
             ConfigManager.save();
         }
@@ -97,8 +97,8 @@
     }
     $('[data-field=name]').addEventListener('change', commitTogetherName);
     $('[data-field=name]').addEventListener('blur', commitTogetherName);
-    for (const type of ['rules', 'nameok', 'nametaken']) Coop.on(type, function () {
-        if (type !== 'rules') {
+    for (const type of ['rules', 'nameok', 'nametaken', 'decides', 'online']) Coop.on(type, function () {
+        if (type === 'nameok' || type === 'nametaken') {
             const nameEl = $('[data-field=name]');
             if (nameEl && document.activeElement !== nameEl) nameEl.value = Coop.name || '';
         }
@@ -150,6 +150,7 @@
                 .catch((e) => { busy = false; why.textContent = e.message; why.classList.add('bad'); Coop.note('Together: ' + e.message); });
         };
         if (what === 'online') {
+            commitTogetherName();
             run('Going online... (the first time takes a little longer)', api('/online', { on: true, private: $('[data-do=private]').checked }), (s) => { if (s.ready) copy(s.link, 'Online. The link is copied: send it to your friends.'); else copyWhenReady = true; });
         } else if (what === 'offline') {
             run('', api('/online', { on: false, private: $('[data-do=private]').checked }));
@@ -160,10 +161,14 @@
             const link = $('[data-field=join]').value.trim();
             if (!link) { why.textContent = 'Enter a room code or paste your friend\'s link first.'; return; }
             Coop.refused = null;
-            run('Joining...', api('/join', { link, fromTitle: onTitle() }), () => { why.textContent = 'Joined. Start a new game or continue, as your friend did.'; });
+            run('Joining...', api('/join', { link, fromTitle: onTitle() }), () => {
+                if (Coop.reconnectNow) Coop.reconnectNow();
+                why.textContent = Coop.name ? 'Joined. Start a new game or continue, as your friend did.' : 'Joined. Type your name above (or bottom left) to enter the lobby.';
+                if (!Coop.name) { const nameEl = $('[data-field=name]'); if (nameEl) nameEl.focus(); }
+            });
         } else if (what === 'leave') {
             Coop.refused = null;
-            run('', api('/leave', { fromTitle: onTitle() }));
+            run('', api('/leave', { fromTitle: onTitle() }), () => { if (Coop.reconnectNow) Coop.reconnectNow(); });
         } else if (what === 'partner') {
             Coop.send({ t: 'partner', on: true });
         } else if (what === 'home') {
@@ -228,10 +233,10 @@
             'browser: ' + navigator.userAgent,
             '', '--- this game (end) ---', Coop.log.slice(-120).join('\n'),
         ].join('\n');
-        const unread = 'The server log could not be read. Send app\\data\\server-*.log and launcher.log.';
+        const unread = 'The server log could not be read. Send server-*.log and launcher.log from your FearAndHungerTogether data folder.';
         const finish = (server, said) => {
             const text = (server + '\n\n' + here).replace(/([?&]k=)[0-9a-zA-Z]+/g, '$1(key)');
-            return writeClipboard(text).then(() => said, () => said === unread ? unread : 'Could not copy. The logs are in the app\\data folder.');
+            return writeClipboard(text).then(() => said, () => said === unread ? unread : 'Could not copy. The logs are in your FearAndHungerTogether data folder.');
         };
         return fetch('coop/app/report', { headers: { 'x-fh-app': '1' } }).then((r) => {
             if (!r.ok) throw new Error('unread');
@@ -268,13 +273,23 @@
     // App state pushed over the local WS (no HTTP polling). A clicked fhtogether:// link
     // or a dropped tunnel arrives here as soon as server.js broadcasts it.
     let offered = 0;
+    let warnedOffer = 0; // the link a toast already pointed at the title for
     let dropSeen = null; // null until the first answer: a drop from before this page loaded is old news
     function checkOffer(s) {
-        if (!window.SceneManager || !SceneManager._scene) return;
+        if (!window.SceneManager || !SceneManager._scene || SceneManager._scene instanceof Scene_Boot) return;
         if (!s || !s.offer || s.offerAt === offered) return;
+        // Not taken yet: back at the title, Together opens with the link in.
+        if (!onTitle()) {
+            if (warnedOffer !== s.offerAt) { warnedOffer = s.offerAt; Coop.toast('A link to join a friend arrived. Go back to the title screen to join.', 8000); }
+            return;
+        }
         offered = s.offerAt;
-        if (!onTitle()) { Coop.toast('A link to join a friend arrived. Go back to the title screen to join.', 8000); return; }
-        if (s.mode === 'joined' && s.joined === s.offer) return;
+        if (s.mode === 'joined') {
+            if (s.joined === s.offer) return;
+            open(false);
+            why.textContent = 'A new invite arrived. Leave your current game first, then paste it to join.';
+            return;
+        }
         // Focus Join, not Host online: A or Enter would otherwise start hosting (11/22).
         open(true);
         $('[data-field=join]').value = s.offer;

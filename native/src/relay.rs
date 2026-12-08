@@ -599,10 +599,10 @@ async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: Stri
     let (mut sink, mut stream) = sock.split();
     let code = normalize_code(&raw);
     let (tx, mut rx) = mpsc::unbounded_channel::<RelayMsgOut>();
-    let setup = {
+    let setup = 'setup: {
         let mut guard = st.rooms.lock().unwrap();
-        let Some(room) = (!code.is_empty()).then(|| guard.get_mut(&code)).flatten() else {
-            return; // will close right below
+        let Some(room) = guard.get_mut(&code) else {
+            break 'setup None;
         };
         if room.joiners.len() >= MAX_JOINERS {
             None
@@ -740,6 +740,21 @@ pub async fn run_relay(port: u16) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_room_closes_join_with_4404() {
+        let state = RelayState { rooms: Arc::new(Mutex::new(HashMap::new())) };
+        let app = Router::new().route("/join/{code}", get(relay_join_ws)).with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut ws, _) = connect_async(format!("ws://{}/join/ABC-D23", addr)).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+        let Some(Ok(TMsg::Close(Some(frame)))) = msg else { panic!("expected a close frame, got {msg:?}") };
+        assert_eq!(u16::from(frame.code), 4404);
+        assert_eq!(frame.reason.as_str(), "Room not found");
+        server.abort();
+    }
 
     #[test]
     fn room_code_and_target_parsing() {

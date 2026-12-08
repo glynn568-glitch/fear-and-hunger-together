@@ -69,8 +69,8 @@ const TWINS = {
     'host-now': {
         why: '11/22: hello did not carry the host clock, so a page set 15 minutes off stamped its own',
         suite: 'stamps', file: 'room.js',
-        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now() });",
-        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules });",
+        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()) });",
+        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, mayDecide: !!(peer.host && !this.hostPerson()) });",
     },
     'clock-offset': {
         why: '11/22: the page ignored the host clock on hello, so its beds stayed on its own clock',
@@ -106,7 +106,7 @@ const TWINS = {
     'report-unread': {
         why: '11/22: a bug report whose server log could not be read still said it was copied',
         suite: 'uifix', file: 'client/together.js',
-        find: "        const unread = 'The server log could not be read. Send app\\\\data\\\\server-*.log and launcher.log.';",
+        find: "        const unread = 'The server log could not be read. Send server-*.log and launcher.log from your FearAndHungerTogether data folder.';",
         put: "        const unread = 'Bug report copied. Paste it into your message about the bug.';",
     },
     'report-state': {
@@ -1041,7 +1041,7 @@ const TWINS = {
     },
     'restart-host': {
         why: 'Stop hosting then Host online at once: the old cloudflared\'s exit took the new tunnel\'s place, and no link came',
-        suite: 'humans', file: 'tools/tunnel.js', env: { FH_TEST_TUNNEL: '1', FH_TEST_RELAY: '1' },
+        suite: 'publish', file: 'tools/tunnel.js',
         find: "if (this.proc !== proc) { reject(new Error('stopped')); return; }", put: '',
     },
     'name-trim': {
@@ -1356,6 +1356,60 @@ const TWINS = {
         suite: 'midfight', file: 'client/stream.js',
         find: '        Viewer.frames = 0;\n        Viewer.lastFrameAt = Date.now();\n        Viewer.clip = false;',
         put: '        Viewer.frames = 0;\n        Viewer.lastFrameAt = 0;\n        Viewer.clip = false;',
+    },
+    'unnamed-host-rules-hello': {
+        why: '0.2.0 live install: before entering a name on their own PC, the local host was locked out of Run options until hello carried mayDecide',
+        suite: 'uifix', file: 'room.js',
+        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()) });",
+        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now() });",
+    },
+    'unnamed-host-rules-ui': {
+        why: '0.2.0 live install: Together treated Coop.decides === null as another player\'s run even when Coop.canEditRules() was true',
+        suite: 'uifix', file: 'client/together.js',
+        find: '        const mine = Coop.canEditRules ? Coop.canEditRules() : !!Coop.decides;',
+        put: '        const mine = !!Coop.decides;',
+    },
+    'save-full-overwrite': {
+        why: '0.2.1: when all 20 save slots belonged to other runs, slotFor() fell through and overwrote wanted instead of skipping',
+        suite: 'roomfix', file: 'client/save.js',
+        find: '        for (let i = 1; i <= DataManager.maxSavefiles(); i++) if (usable(i)) return i;\n        return 0;',
+        put: '        for (let i = 1; i <= DataManager.maxSavefiles(); i++) if (usable(i)) return i;\n        return wanted;',
+    },
+    'whose-saves-disk': {
+        why: '0.2.1: on a fresh browser profile after an upgrade, tellWhoseSaves needed savedPlayers from disk',
+        suite: 'roomfix', file: 'client/save.js',
+        find: "        if (!savedAs && Coop.lastAppState && Array.isArray(Coop.lastAppState.savedPlayers)) {\n            const names = Coop.lastAppState.savedPlayers.filter((n) => String(n).toLowerCase() !== accepted.toLowerCase());\n            if (names.length) savedAs = names.join(', ');\n        }",
+        put: '',
+    },
+    'offer-boot-drop': {
+        why: '0.2.1: an invite offer arriving during Scene_Boot or off-title consumed offered and was dropped on return to title',
+        suite: 'uifix', file: 'client/together.js',
+        find: "        if (!window.SceneManager || !SceneManager._scene || SceneManager._scene instanceof Scene_Boot) return;\n        if (!s || !s.offer || s.offerAt === offered) return;\n        // Not taken yet: back at the title, Together opens with the link in.\n        if (!onTitle()) {\n            if (warnedOffer !== s.offerAt) { warnedOffer = s.offerAt; Coop.toast('A link to join a friend arrived. Go back to the title screen to join.', 8000); }\n            return;\n        }\n        offered = s.offerAt;",
+        put: "        if (!s || !s.offer || s.offerAt === offered) return;\n        offered = s.offerAt;\n        if (!onTitle()) {\n            Coop.toast('A link to join a friend arrived. Go back to the title screen to join.', 8000);\n            return;\n        }",
+    },
+    'refused-reconnect': {
+        why: '0.2.1: clicking Leave after a refusal did not clear Coop.refused or reconnect a closed socket',
+        suite: 'uifix', file: 'client/together.js',
+        find: "        } else if (what === 'leave') {\n            Coop.refused = null;\n            run('', api('/leave', { fromTitle: onTitle() }), () => { if (Coop.reconnectNow) Coop.reconnectNow(); });",
+        put: "        } else if (what === 'leave') {\n            run('', api('/leave', { fromTitle: onTitle() }));",
+    },
+    'claim-go-order': {
+        why: '0.2.1: founded claim sent go before lobbyTell and omitted pick/has from go',
+        suite: 'lobbyroom', file: 'room.js',
+        find: "                this.trace('ClaimJoin', peer, { p: wantPick, h: wantPick ? 0 : wantHas });\n                called.push(peer);\n                break;",
+        put: "                this.trace('ClaimJoin', peer, { p: wantPick, h: wantPick ? 0 : wantHas });\n                this.trace('BeginLoad', peer);\n                this.send(peer, { t: 'go' });\n                break;",
+    },
+    'unnamed-host-wait': {
+        why: '0.2.1: while the host on their own PC was still unnamed, a remote joiner founded the run ahead of them',
+        suite: 'lobbyroom', file: 'room.js',
+        find: "            const host = this.hostPerson() || [...this.peers.values()].find((p) => p.host && !p.deadWait && !this.isBot(p));",
+        put: "            const host = this.hostPerson();",
+    },
+    'stale-ws-close': {
+        why: '0.2.1: an older closing WebSocket could fire onclose and clear Coop.connected on a newer active socket',
+        suite: 'uifix', file: 'client/net.js',
+        find: '    ws.onclose = function (ev) {\n        if (Coop._ws !== ws) return;',
+        put: '    ws.onclose = function (ev) {',
     },
 };
 

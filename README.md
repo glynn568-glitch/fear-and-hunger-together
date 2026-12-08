@@ -17,12 +17,14 @@ On first online host without a custom relay, the mod downloads `cloudflared` fro
 
 ### Windows
 
-1. Unzip the Windows download anywhere (or launch through the itch app).
-2. Double-click **Fear & Hunger Together.exe** (a single ~4.7 MB standalone app; your browser opens automatically, and closing the window quits).
+1. Install through the [itch.io desktop app](https://itch.io/app) and launch from there. It also installs updates for you, and your browser's warning about unsigned downloads never comes up. Or download the Windows zip and unzip it anywhere.
+2. Double-click **Fear & Hunger Together.exe** (a single ~6.3 MB standalone app; your browser opens automatically, and closing the window quits).
 3. Enter your name (bottom left), then open **Together** or choose New Game / Continue:
-   - **Host online:** gives you a 6-character **room code** (such as `K7M-2P9`) and a shareable invite link, copied automatically.
+   - **Host online:** gives you a shareable invite link, copied automatically. With a relay server URL set in `settings.json`, you get a short 6-character **room code** (such as `K7M-2P9`) as well.
    - **Join a friend:** enter their room code or invite link (or click an invite link directly to launch and join).
    - **Lobby & Host Run Options:** pick a new run or a saved run, choose a character card (or load a save directly), toggle **Instanced loot**, **Balance changes**, or **Hexen anywhere**, and start when everyone is ready.
+
+If Chrome flags the downloaded zip, press **Ctrl+J** (or open `chrome://downloads`) and choose **Keep**.
 
 While the executable is unsigned, Windows SmartScreen may show **"Windows protected your PC"** on first run. Click **More info**, then **Run anyway**. See [docs/code-signing.md](docs/code-signing.md) for build details.
 

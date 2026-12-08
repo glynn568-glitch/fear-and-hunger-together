@@ -126,7 +126,27 @@ flatpak_browser() {
         if flatpak info "$id" >/dev/null 2>&1; then echo "$id"; return; fi
     done
 }
+clean_stale_lock() {
+    lock="$1/SingletonLock"
+    [ -L "$lock" ] || return 0
+    target=$(readlink "$lock" 2>/dev/null || true)
+    case "$target" in
+        *-*)
+            lhost=${target%-*}
+            lpid=${target##*-}
+            ;;
+        *) return 0 ;;
+    esac
+    case "$lpid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    chost=$(hostname 2>/dev/null || true)
+    if [ -n "$chost" ] && [ "$lhost" = "$chost" ] && ! kill -0 "$lpid" 2>/dev/null; then
+        rm -f "$lock"
+    fi
+}
 BROWSER_PID=''
+PROFILE_DIR=''
 open_game() {
     [ "$OPEN" = 1 ] || return 0
     URL="http://localhost:$PORT/"
@@ -144,13 +164,23 @@ open_game() {
     B=$(browser)
     F=$(flatpak_browser)
     DATA_DIR="${FH_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/fh-together}"
+    OLD_LS="$ROOT/data/game-window/Default/Local Storage"
+    NEW_LS="$DATA_DIR/game-window/Default/Local Storage"
+    if [ "$OLD_LS" != "$NEW_LS" ] && [ -d "$OLD_LS" ] && [ ! -e "$NEW_LS" ]; then
+        mkdir -p "$DATA_DIR/game-window/Default"
+        cp -R "$OLD_LS" "$NEW_LS" 2>/dev/null || true
+    fi
+    clean_stale_lock "$DATA_DIR/game-window"
     if [ -n "$B" ]; then
-        mkdir -p "$DATA_DIR/game-window"
-        "$B" $ARGS --user-data-dir="$DATA_DIR/game-window" >/dev/null 2>&1 &
+        PROFILE_DIR="$DATA_DIR/game-window"
+        mkdir -p "$PROFILE_DIR"
+        "$B" $ARGS --user-data-dir="$PROFILE_DIR" >/dev/null 2>&1 &
         BROWSER_PID=$!
     elif [ -n "$F" ]; then
         # A Flatpak browser keeps the profile in its own folder, the one it may always write to.
-        flatpak run "$F" $ARGS --user-data-dir="$HOME/.var/app/$F/data/fh-together" >/dev/null 2>&1 &
+        PROFILE_DIR="$HOME/.var/app/$F/data/fh-together"
+        clean_stale_lock "$PROFILE_DIR"
+        flatpak run "$F" $ARGS --user-data-dir="$PROFILE_DIR" >/dev/null 2>&1 &
         BROWSER_PID=$!
     elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$URL" >/dev/null 2>&1 &
     elif command -v open >/dev/null 2>&1; then open "$URL"
@@ -169,13 +199,25 @@ if [ -n "$BROWSER_PID" ]; then
     echo "Close the game window to stop."
     OPENED=$(date +%s)
     wait $BROWSER_PID 2>/dev/null || true
-    # Gone at once: it handed the page to a game window already open. Then that one is closed by hand.
+    # Gone at once: wrapper or handoff to an existing profile process. Watch the profile in ps/pgrep.
     if [ $(( $(date +%s) - OPENED )) -lt 5 ]; then
-        echo "The game window was already open; it plays there. Press Ctrl+C to stop."
-        wait $SERVER
-        exit 0
+        if [ -n "$PROFILE_DIR" ] && command -v pgrep >/dev/null 2>&1; then
+            PROFILE_PAT=$(printf '%s' "$PROFILE_DIR" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+            tries=0
+            while [ $tries -lt 6 ] && ! pgrep -f "user-data-dir=$PROFILE_PAT" >/dev/null 2>&1; do
+                tries=$((tries + 1))
+                sleep 0.5
+            done
+            while kill -0 "$SERVER" 2>/dev/null && pgrep -f "user-data-dir=$PROFILE_PAT" >/dev/null 2>&1; do
+                sleep 1
+            done
+        else
+            echo "The game window was already open; it plays there. Press Ctrl+C to stop."
+            wait $SERVER
+            exit 0
+        fi
     fi
-    kill $SERVER 2>/dev/null
+    kill $SERVER 2>/dev/null || true
     wait $SERVER 2>/dev/null || true
     exit 0
 fi

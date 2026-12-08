@@ -2,7 +2,7 @@ use crate::assets::{get_client_asset, COOP_SCRIPTS};
 use crate::brain::own_hermes;
 use crate::find_game::{find_game, load_settings, validate_game};
 use crate::partners::Partners;
-use crate::paths::{app_root, data_dir, migrate_legacy, saves_dir};
+use crate::paths::{data_dir, migrate_all_legacy, saves_dir};
 use crate::relay::{
     parse_target, JoinTarget, OnRelayClient, RelayHost, VirtualMsg, VirtualSocket,
 };
@@ -324,6 +324,37 @@ struct LocalSocketHandle {
     tx: mpsc::UnboundedSender<LocalSockCmd>,
 }
 
+#[derive(Default)]
+struct LocalSockets {
+    handles: HashMap<u64, LocalSocketHandle>,
+    empty_since: Option<Instant>,
+}
+
+/// How long no page may be connected before an FH_APP_FALLBACK=1 server stops by itself.
+const APP_FALLBACK_IDLE: Duration = Duration::from_secs(30);
+
+impl LocalSockets {
+    /// No page from this PC connected, without a break, for at least `idle`.
+    fn idle_for(&self, idle: Duration) -> bool {
+        self.handles.is_empty() && self.empty_since.is_some_and(|t| t.elapsed() >= idle)
+    }
+}
+
+struct LocalConnection {
+    state: Arc<ServerState>,
+    id: u64,
+}
+
+impl Drop for LocalConnection {
+    fn drop(&mut self) {
+        let mut sockets = self.state.local_sockets.lock().unwrap();
+        sockets.handles.remove(&self.id);
+        if sockets.handles.is_empty() {
+            sockets.empty_since = Some(Instant::now());
+        }
+    }
+}
+
 enum LocalSockCmd {
     Text(String),
     Close(u16, String),
@@ -357,10 +388,31 @@ struct ServerState {
     tunnel: Arc<Tunnel>,
     logger: Arc<Logger>,
     dyn_state: Mutex<DynamicState>,
-    local_sockets: Mutex<HashMap<u64, LocalSocketHandle>>,
+    local_sockets: Mutex<LocalSockets>,
+    had_local_socket: AtomicBool,
     next_local_id: AtomicU64,
     gz_cache: Mutex<HashMap<PathBuf, GzEntry>>,
     notes_kept: Mutex<NotesKept>,
+}
+
+fn list_saved_players(saves_dir: &Path) -> Vec<String> {
+    let Ok(players) = fs::read_dir(saves_dir.join("players")) else { return Vec::new() };
+    let mut names = Vec::new();
+    for player in players.flatten() {
+        if !player.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        let Ok(mut slots) = fs::read_dir(player.path()) else { continue };
+        if slots.any(|slot| {
+            let Ok(slot) = slot else { return false };
+            let name = slot.file_name().to_string_lossy().to_ascii_lowercase();
+            name.strip_prefix("file").and_then(|n| n.strip_suffix(".rpgsave"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && slot.file_type().is_ok_and(|t| t.is_file())
+        }) {
+            if let Ok(name) = player.file_name().into_string() { names.push(name); }
+        }
+    }
+    names.sort();
+    names
 }
 
 impl ServerState {
@@ -388,6 +440,7 @@ impl ServerState {
     }
 
     fn app_state(&self) -> Value {
+        let saved_players = list_saved_players(&self.saves_dir);
         let ds = self.dyn_state.lock().unwrap();
         let relay_code = ds
             .relay_host
@@ -449,13 +502,14 @@ impl ServerState {
             "offer": ds.offer,
             "offerAt": ds.offer_at,
             "droppedAt": ds.dropped_at,
+            "savedPlayers": saved_players,
         })
     }
 
     fn broadcast_app_state(&self) {
         let payload = json!({ "t": "appstate", "state": self.app_state() }).to_string();
         let handles: Vec<LocalSocketHandle> =
-            self.local_sockets.lock().unwrap().values().cloned().collect();
+            self.local_sockets.lock().unwrap().handles.values().cloned().collect();
         for h in handles {
             let _ = h.tx.send(LocalSockCmd::Text(payload.clone()));
         }
@@ -463,7 +517,7 @@ impl ServerState {
 
     fn reconnect_pages(&self) {
         let handles: Vec<LocalSocketHandle> =
-            self.local_sockets.lock().unwrap().values().cloned().collect();
+            self.local_sockets.lock().unwrap().handles.values().cloned().collect();
         for h in handles {
             let _ = h.tx.send(LocalSockCmd::Close(4003, "mode".to_string()));
         }
@@ -2031,6 +2085,16 @@ async fn handle_ws_socket(
     q: HashMap<String, String>,
     search: String,
 ) {
+    let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalSockCmd>();
+    let _connection = host_conn.then(|| {
+        let mut sockets = st.local_sockets.lock().unwrap();
+        let id = st.next_local_id.fetch_add(1, Ordering::Relaxed);
+        sockets.handles.insert(id, LocalSocketHandle { tx: local_tx });
+        sockets.empty_since = None;
+        st.had_local_socket.store(true, Ordering::Relaxed);
+        LocalConnection { state: st.clone(), id }
+    });
+
     let theirs_fp = q.get("fp").cloned().unwrap_or_default();
     let theirs_build = q.get("build").cloned().unwrap_or_else(|| "?".to_string());
     let theirs_mod = q.get("mod").cloned().unwrap_or_default();
@@ -2094,11 +2158,10 @@ async fn handle_ws_socket(
     }
 
     let join_opt = st.dyn_state.lock().unwrap().join.clone();
-    let local_id = if host_conn {
-        Some(st.next_local_id.fetch_add(1, Ordering::Relaxed) + 1)
-    } else {
-        None
-    };
+    if host_conn {
+        let init_app = json!({ "t": "appstate", "state": st.app_state() }).to_string();
+        let _ = socket.send(AxumWsMsg::Text(init_app.into())).await;
+    }
 
     if let Some(join) = join_opt {
         if !host_conn {
@@ -2110,26 +2173,13 @@ async fn handle_ws_socket(
                 .await;
             return;
         }
-        run_pass_on(st, socket, join, local_id, search).await;
+        run_pass_on(st, socket, join, local_rx, search).await;
         return;
     }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
-    let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalSockCmd>();
-    if let Some(lid) = local_id {
-        st.local_sockets
-            .lock()
-            .unwrap()
-            .insert(lid, LocalSocketHandle { tx: local_tx });
-        let init_app = json!({ "t": "appstate", "state": st.app_state() }).to_string();
-        let _ = socket.send(AxumWsMsg::Text(init_app.into())).await;
-    }
-
     let buffered = Arc::new(AtomicUsize::new(0));
     let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), host_conn) else {
-        if let Some(lid) = local_id {
-            st.local_sockets.lock().unwrap().remove(&lid);
-        }
         let _ = socket
             .send(AxumWsMsg::Close(Some(CloseFrame {
                 code: 4005,
@@ -2184,18 +2234,17 @@ async fn handle_ws_socket(
                     None => break "room closed".to_string(),
                 }
             }
-            lcmd = local_rx.recv() => {
+            Some(lcmd) = local_rx.recv() => {
                 match lcmd {
-                    Some(LocalSockCmd::Text(t)) => {
+                    LocalSockCmd::Text(t) => {
                         if ws_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
                             break "send error".to_string();
                         }
                     }
-                    Some(LocalSockCmd::Close(code, why)) => {
+                    LocalSockCmd::Close(code, why) => {
                         let _ = ws_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.clone().into() }))).await;
                         break why;
                     }
-                    None => {}
                 }
             }
             incoming = ws_rx.next() => {
@@ -2224,9 +2273,6 @@ async fn handle_ws_socket(
         }
     };
 
-    if let Some(lid) = local_id {
-        st.local_sockets.lock().unwrap().remove(&lid);
-    }
     st.room.drop_peer(peer_id, &reason);
 }
 
@@ -2234,19 +2280,9 @@ async fn run_pass_on(
     st: Arc<ServerState>,
     mut local: WebSocket,
     join: JoinTarget,
-    local_id: Option<u64>,
+    mut local_rx: mpsc::UnboundedReceiver<LocalSockCmd>,
     search: String,
 ) {
-    let (local_tx, mut local_rx) = mpsc::unbounded_channel::<LocalSockCmd>();
-    if let Some(lid) = local_id {
-        st.local_sockets
-            .lock()
-            .unwrap()
-            .insert(lid, LocalSocketHandle { tx: local_tx });
-        let init_app = json!({ "t": "appstate", "state": st.app_state() }).to_string();
-        let _ = local.send(AxumWsMsg::Text(init_app.into())).await;
-    }
-
     // Inject kept player name if omitted on reconnect.
     let mut final_search = search;
     let kept_name = st.notes_kept.lock().unwrap().name.clone();
@@ -2273,9 +2309,6 @@ async fn run_pass_on(
     };
 
     let Ok(mut req) = target_url.into_client_request() else {
-        if let Some(lid) = local_id {
-            st.local_sockets.lock().unwrap().remove(&lid);
-        }
         return;
     };
     if matches!(join, JoinTarget::Url { .. }) {
@@ -2312,9 +2345,6 @@ async fn run_pass_on(
                     reason: "joinfail".into(),
                 })))
                 .await;
-            if let Some(lid) = local_id {
-                st.local_sockets.lock().unwrap().remove(&lid);
-            }
             return;
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
@@ -2329,9 +2359,6 @@ async fn run_pass_on(
                     reason: "host unavailable".into(),
                 })))
                 .await;
-            if let Some(lid) = local_id {
-                st.local_sockets.lock().unwrap().remove(&lid);
-            }
             return;
         }
         Ok(Err(e)) => {
@@ -2346,9 +2373,6 @@ async fn run_pass_on(
                     reason: "host unreachable".into(),
                 })))
                 .await;
-            if let Some(lid) = local_id {
-                st.local_sockets.lock().unwrap().remove(&lid);
-            }
             return;
         }
         Err(_) => {
@@ -2363,22 +2387,22 @@ async fn run_pass_on(
                     reason: "host unreachable".into(),
                 })))
                 .await;
-            if let Some(lid) = local_id {
-                st.local_sockets.lock().unwrap().remove(&lid);
-            }
             return;
         }
     };
 
-    let (mut up_tx, mut up_rx) = up_stream.split();
-    let (mut lo_tx, mut lo_rx) = local.split();
+    let (up_sink, mut up_rx) = up_stream.split();
+    let (lo_sink, mut lo_rx) = local.split();
+    // Each side is written by its own task, so a stalled reader never holds up this loop: control
+    // (text, pings, close) is never dropped and goes ahead of queued video, and video beyond the
+    // queue is dropped here instead of waiting.
+    let (up_tx, up_task) = spawn_proxy_writer(up_sink);
+    let (lo_tx, lo_task) = spawn_proxy_writer(lo_sink);
 
     let mut beat = tokio::time::interval(Duration::from_millis(PING_EVERY_MS));
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     beat.tick().await;
     let mut heard = Instant::now();
-    let up_buffered = Arc::new(AtomicUsize::new(0));
-    let lo_buffered = Arc::new(AtomicUsize::new(0));
 
     loop {
         tokio::select! {
@@ -2389,48 +2413,41 @@ async fn run_pass_on(
                         "nothing from the host for {} s; the line is dead, reconnecting",
                         elapsed / 1000
                     ));
-                    let _ = lo_tx.send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into())).await;
-                    let _ = up_tx.close().await;
+                    lo_tx.control(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into()));
                     break;
                 }
-                if up_tx.send(TungMsg::Ping(Vec::new().into())).await.is_err() {
+                if !up_tx.control(TungMsg::Ping(Vec::new().into())) {
                     break;
                 }
             }
-            lcmd = local_rx.recv() => {
+            Some(lcmd) = local_rx.recv() => {
                 match lcmd {
-                    Some(LocalSockCmd::Text(t)) => {
-                        if lo_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
+                    LocalSockCmd::Text(t) => {
+                        if !lo_tx.control(AxumWsMsg::Text(t.into())) {
                             break;
                         }
                     }
-                    Some(LocalSockCmd::Close(code, why)) => {
-                        let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.into() }))).await;
-                        let _ = up_tx.close().await;
+                    LocalSockCmd::Close(code, why) => {
+                        lo_tx.control(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.into() })));
                         break;
                     }
-                    None => {}
                 }
             }
             lo_in = lo_rx.next() => {
                 match lo_in {
                     Some(Ok(AxumWsMsg::Text(t))) => {
                         st.keep_notes(&t);
-                        if up_tx.send(TungMsg::Text(t.to_string().into())).await.is_err() {
+                        if !up_tx.control(TungMsg::Text(t.to_string().into())) {
                             break;
                         }
                     }
                     Some(Ok(AxumWsMsg::Binary(b))) => {
-                        if up_buffered.load(Ordering::Relaxed) <= BEHIND_LIMIT {
-                            let sz = b.len();
-                            up_buffered.fetch_add(sz, Ordering::Relaxed);
-                            let r = up_tx.send(TungMsg::Binary(b)).await;
-                            up_buffered.fetch_sub(sz, Ordering::Relaxed);
-                            if r.is_err() { break; }
+                        let sz = b.len();
+                        if !up_tx.binary(TungMsg::Binary(b), sz) {
+                            break;
                         }
                     }
                     Some(Ok(AxumWsMsg::Close(_))) | Some(Err(_)) | None => {
-                        let _ = up_tx.close().await;
                         break;
                     }
                     Some(Ok(_)) => {}
@@ -2447,18 +2464,15 @@ async fn run_pass_on(
                             }
                             continue;
                         }
-                        if lo_tx.send(AxumWsMsg::Text(s.to_string().into())).await.is_err() {
+                        if !lo_tx.control(AxumWsMsg::Text(s.to_string().into())) {
                             break;
                         }
                     }
                     Some(Ok(TungMsg::Binary(b))) => {
                         heard = Instant::now();
-                        if lo_buffered.load(Ordering::Relaxed) <= BEHIND_LIMIT {
-                            let sz = b.len();
-                            lo_buffered.fetch_add(sz, Ordering::Relaxed);
-                            let r = lo_tx.send(AxumWsMsg::Binary(b)).await;
-                            lo_buffered.fetch_sub(sz, Ordering::Relaxed);
-                            if r.is_err() { break; }
+                        let sz = b.len();
+                        if !lo_tx.binary(AxumWsMsg::Binary(b), sz) {
+                            break;
                         }
                     }
                     Some(Ok(TungMsg::Pong(_))) | Some(Ok(TungMsg::Ping(_))) | Some(Ok(TungMsg::Frame(_))) => {
@@ -2473,18 +2487,18 @@ async fn run_pass_on(
                             } else {
                                 "That room is full."
                             };
-                            let _ = lo_tx.send(AxumWsMsg::Text(json!({"t": "joinfail", "why": why}).to_string().into())).await;
-                            let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code: 4002, reason: "joinfail".into() }))).await;
+                            lo_tx.control(AxumWsMsg::Text(json!({"t": "joinfail", "why": why}).to_string().into()));
+                            lo_tx.control(AxumWsMsg::Close(Some(CloseFrame { code: 4002, reason: "joinfail".into() })));
                         } else {
                             let c = if (4000..5000).contains(&code) { code } else { 1011 };
                             let r: String = reason.chars().take(100).collect();
-                            let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code: c, reason: r.into() }))).await;
+                            lo_tx.control(AxumWsMsg::Close(Some(CloseFrame { code: c, reason: r.into() })));
                         }
                         break;
                     }
                     Some(Err(_)) | None => {
-                        let _ = lo_tx.send(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into())).await;
-                        let _ = lo_tx.send(AxumWsMsg::Close(Some(CloseFrame { code: 1011, reason: "host disconnected".into() }))).await;
+                        lo_tx.control(AxumWsMsg::Text(json!({"t": "hostdown"}).to_string().into()));
+                        lo_tx.control(AxumWsMsg::Close(Some(CloseFrame { code: 1011, reason: "host disconnected".into() })));
                         break;
                     }
                 }
@@ -2492,9 +2506,104 @@ async fn run_pass_on(
         }
     }
 
-    if let Some(lid) = local_id {
-        st.local_sockets.lock().unwrap().remove(&lid);
+    // Dropping the writers lets each task send what control is still queued, then close its side.
+    // A side whose reader has stopped for good does not keep its task (and socket) for ever.
+    drop(up_tx);
+    drop(lo_tx);
+    let (up_abort, lo_abort) = (up_task.abort_handle(), lo_task.abort_handle());
+    if tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = up_task.await;
+        let _ = lo_task.await;
+    })
+    .await
+    .is_err()
+    {
+        up_abort.abort();
+        lo_abort.abort();
     }
+}
+
+/// Video frames queued per side of a join proxy before more are dropped.
+const PROXY_BINARY_QUEUE: usize = 8;
+
+/// The sending half of a join-proxy side, written by its own task (spawn_proxy_writer).
+struct ProxyWriter<M> {
+    control: mpsc::UnboundedSender<M>,
+    binary: mpsc::Sender<(M, usize)>,
+    behind: Arc<AtomicUsize>,
+}
+
+impl<M> ProxyWriter<M> {
+    /// Text, pings and close: never dropped, sent ahead of queued video. False once the side is gone.
+    fn control(&self, msg: M) -> bool {
+        self.control.send(msg).is_ok()
+    }
+
+    /// A video frame: dropped (still true) when the side is behind. False once the side is gone.
+    fn binary(&self, msg: M, size: usize) -> bool {
+        if self.behind.load(Ordering::Relaxed) > BEHIND_LIMIT {
+            return !self.binary.is_closed();
+        }
+        self.behind.fetch_add(size, Ordering::Relaxed);
+        match self.binary.try_send((msg, size)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.behind.fetch_sub(size, Ordering::Relaxed);
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.behind.fetch_sub(size, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+}
+
+fn spawn_proxy_writer<S, M>(mut sink: S) -> (ProxyWriter<M>, tokio::task::JoinHandle<()>)
+where
+    S: futures_util::Sink<M> + Unpin + Send + 'static,
+    M: Send + 'static,
+{
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<M>();
+    let (binary_tx, mut binary_rx) = mpsc::channel::<(M, usize)>(PROXY_BINARY_QUEUE);
+    let behind = Arc::new(AtomicUsize::new(0));
+    let behind_w = behind.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (msg, size) = tokio::select! {
+                biased;
+                m = control_rx.recv() => match m {
+                    Some(m) => (m, 0),
+                    None => break, // the proxy is done: what control was queued has gone out
+                },
+                Some(b) = binary_rx.recv() => b,
+            };
+            let sent = sink.send(msg).await.is_ok();
+            if size > 0 {
+                behind_w.fetch_sub(size, Ordering::Relaxed);
+            }
+            if !sent {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    (ProxyWriter { control: control_tx, binary: binary_tx, behind }, task)
+}
+
+fn say_already_running(port: u16) {
+    println!("The co-op server is already running on this PC (port {}).", port);
+    println!(
+        "Nothing more to start: open http://localhost:{}/ in Chrome.",
+        port
+    );
+    if env::var("FH_PARTNER")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        println!("To bring in an AI partner, press F8 in the game.");
+    }
+    let _ = std::io::stdout().flush();
 }
 
 fn shutdown_all(st: &ServerState) {
@@ -2508,6 +2617,10 @@ fn shutdown_all(st: &ServerState) {
 }
 
 pub async fn run_server() -> i32 {
+    let data_dir = data_dir();
+    if env::var("FH_SAVES").is_err() && env::var("FH_DATA").is_err() {
+        migrate_all_legacy(&data_dir);
+    }
     let settings = load_settings();
     let game = find_game();
     if let Err(err) = validate_game(&game) {
@@ -2562,11 +2675,7 @@ pub async fn run_server() -> i32 {
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(8420);
 
-    let data_dir = data_dir();
     let saves_dir = saves_dir();
-    if env::var("FH_SAVES").is_err() && env::var("FH_DATA").is_err() {
-        migrate_legacy(&app_root().join("data"), &data_dir);
-    }
     if let Some(p) = saves_dir.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -2621,7 +2730,8 @@ pub async fn run_server() -> i32 {
             offer_at: 0,
             dropped_at: 0,
         }),
-        local_sockets: Mutex::new(HashMap::new()),
+        local_sockets: Mutex::new(LocalSockets::default()),
+        had_local_socket: AtomicBool::new(false),
         next_local_id: AtomicU64::new(0),
         gz_cache: Mutex::new(HashMap::new()),
         notes_kept: Mutex::new(NotesKept {
@@ -2639,18 +2749,7 @@ pub async fn run_server() -> i32 {
     let v4_listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            println!("The co-op server is already running on this PC (port {}).", port);
-            println!(
-                "Nothing more to start: open http://localhost:{}/ in Chrome.",
-                port
-            );
-            if env::var("FH_PARTNER")
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-            {
-                println!("To bring in an AI partner, press F8 in the game.");
-            }
-            let _ = std::io::stdout().flush();
+            say_already_running(port);
             return 0;
         }
         Err(e) => {
@@ -2660,15 +2759,24 @@ pub async fn run_server() -> i32 {
     };
     let actual_port = v4_listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
-    if let Ok(v6_listener) = tokio::net::TcpListener::bind(("::1", actual_port)).await {
-        let app_v6 = app.clone();
-        tokio::spawn(async move {
-            let _ = axum::serve(
-                v6_listener,
-                app_v6.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await;
-        });
+    // localhost may resolve to [::1] first: a server already there (one holding only IPv6) is a
+    // server already running, while a PC without IPv6 just serves on 127.0.0.1.
+    match tokio::net::TcpListener::bind(("::1", actual_port)).await {
+        Ok(v6_listener) => {
+            let app_v6 = app.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    v6_listener,
+                    app_v6.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await;
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            say_already_running(actual_port);
+            return 0;
+        }
+        Err(_) => {}
     }
 
     partners.set_port(actual_port);
@@ -2708,6 +2816,26 @@ pub async fn run_server() -> i32 {
             std::process::exit(0);
         }
     });
+
+    // Opened in a browser instead of the app's own window (FH_APP_FALLBACK=1), nothing tells the
+    // server the game was closed: once a page has been here and none has been for a while, stop.
+    if env::var("FH_APP_FALLBACK").as_deref() == Ok("1") {
+        let st_idle = state.clone();
+        let sf_idle = shutdown_flag.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let idle = st_idle.had_local_socket.load(Ordering::Relaxed)
+                    && st_idle.local_sockets.lock().unwrap().idle_for(APP_FALLBACK_IDLE);
+                if idle && !sf_idle.swap(true, Ordering::Relaxed) {
+                    st_idle.logger.log("the game page has been closed for 30 s; stopping");
+                    shutdown_all(&st_idle);
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
 
     if let Err(e) = axum::serve(
         v4_listener,
@@ -2750,5 +2878,120 @@ mod tests {
         assert_eq!(parse_range("bytes=0-10", 100), Some((0, 10)));
         assert_eq!(parse_range("bytes=90-", 100), Some((90, 99)));
         assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
+    }
+
+    #[test]
+    fn saved_players_are_folders_holding_a_save_slot() {
+        let saves = env::temp_dir().join(format!("fh-srv-players-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&saves);
+        let players = saves.join("players");
+        for (who, file) in [
+            ("Bo", "file1.rpgsave"),
+            ("ann", "File12.RPGSAVE"),
+            ("Cy", "global.rpgsave"),
+            ("Dee", "file.rpgsave"),
+            ("Eve", "file2.rpgsave.bak"),
+        ] {
+            fs::create_dir_all(players.join(who)).unwrap();
+            fs::write(players.join(who).join(file), b"x").unwrap();
+        }
+        fs::create_dir_all(players.join("Fay").join("file3.rpgsave")).unwrap(); // a folder, not a save
+        fs::write(players.join("file4.rpgsave"), b"x").unwrap(); // a save, not a player
+        assert_eq!(list_saved_players(&saves), vec!["Bo".to_string(), "ann".to_string()]);
+        assert!(list_saved_players(&saves.join("nowhere")).is_empty());
+        let _ = fs::remove_dir_all(&saves);
+    }
+
+    #[test]
+    fn app_fallback_waits_for_a_continuous_empty_spell() {
+        let mut socks = LocalSockets::default();
+        assert!(!socks.idle_for(Duration::ZERO), "never connected is not idle");
+        socks.empty_since = Some(Instant::now() - Duration::from_secs(31));
+        assert!(socks.idle_for(APP_FALLBACK_IDLE));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        socks.handles.insert(1, LocalSocketHandle { tx });
+        assert!(!socks.idle_for(APP_FALLBACK_IDLE), "a page is connected");
+        socks.handles.clear();
+        socks.empty_since = Some(Instant::now());
+        assert!(!socks.idle_for(APP_FALLBACK_IDLE), "the empty spell starts over");
+    }
+
+    /// A sink that takes nothing until `open` is set, and logs what it took.
+    struct GateSink {
+        open: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<std::task::Waker>>>,
+        took: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl futures_util::Sink<String> for GateSink {
+        type Error = ();
+        fn poll_ready(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), ()>> {
+            if self.open.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, item: String) -> Result<(), ()> {
+            self.took.lock().unwrap().push(item);
+            Ok(())
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), ()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_proxy_side_drops_video_but_never_control() {
+        let open = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(Mutex::new(None));
+        let took = Arc::new(Mutex::new(Vec::new()));
+        let sink = GateSink { open: open.clone(), waker: waker.clone(), took: took.clone() };
+        let (w, task) = spawn_proxy_writer::<_, String>(sink);
+
+        // The first frame is taken by the writer, which then waits on the stalled reader.
+        assert!(w.binary("b0".into(), 10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // None of these may wait: a full queue drops the frame instead.
+        for i in 1..20 {
+            assert!(w.binary(format!("b{i}"), 10));
+        }
+        assert_eq!(w.behind.load(Ordering::SeqCst), 10 * (1 + PROXY_BINARY_QUEUE));
+        assert!(w.control("ping".into()));
+        assert!(w.control("close".into()));
+
+        open.store(true, Ordering::SeqCst);
+        if let Some(wk) = waker.lock().unwrap().take() {
+            wk.wake();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Control went ahead of the frames still queued; the frames past the queue were dropped.
+        let mut want = vec!["b0".to_string(), "ping".into(), "close".into()];
+        want.extend((1..=PROXY_BINARY_QUEUE).map(|i| format!("b{i}")));
+        assert_eq!(*took.lock().unwrap(), want);
+        assert_eq!(w.behind.load(Ordering::SeqCst), 0, "sent frames are counted back");
+        drop(w);
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn video_past_behind_limit_is_dropped_and_counted_back() {
+        let open = Arc::new(AtomicBool::new(true));
+        let took = Arc::new(Mutex::new(Vec::new()));
+        let sink = GateSink { open, waker: Arc::new(Mutex::new(None)), took: took.clone() };
+        let (w, task) = spawn_proxy_writer::<_, String>(sink);
+        w.behind.store(BEHIND_LIMIT + 1, Ordering::SeqCst);
+        assert!(w.binary("late".into(), 10), "dropped, not an error");
+        w.behind.store(0, Ordering::SeqCst);
+        assert!(w.binary("fresh".into(), 10));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*took.lock().unwrap(), vec!["fresh".to_string()]);
+        assert_eq!(w.behind.load(Ordering::SeqCst), 0, "sent frames are counted back");
+        drop(w);
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
     }
 }

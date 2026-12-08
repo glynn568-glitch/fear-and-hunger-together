@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::paths::{app_root, settings_file};
+use crate::paths::{app_root, normalize_path_key, settings_file};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PartnerSettings {
@@ -80,16 +80,7 @@ fn read_settings_value(file: &Path) -> Option<Value> {
     }
 }
 
-pub fn load_settings() -> Settings {
-    let root_settings = app_root().join("settings.json");
-    let user_settings = settings_file();
-    let local = read_settings_value(&root_settings).unwrap_or_else(|| Value::Object(Default::default()));
-    let user = if root_settings.to_string_lossy().to_lowercase() == user_settings.to_string_lossy().to_lowercase() {
-        Value::Object(Default::default())
-    } else {
-        read_settings_value(&user_settings).unwrap_or_else(|| Value::Object(Default::default()))
-    };
-
+fn merge_settings_values(local: &Value, user: &Value) -> Settings {
     let mut merged = serde_json::Map::new();
     if let Some(m) = local.as_object() {
         for (k, v) in m {
@@ -101,10 +92,16 @@ pub fn load_settings() -> Settings {
             merged.insert(k.clone(), v.clone());
         }
     }
-    if let Some(g) = local.get("game").and_then(|x| x.as_str()) {
-        if !g.is_empty() {
-            merged.insert("game".to_string(), Value::String(g.to_string()));
-        }
+    let user_game = user
+        .get("game")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let local_game = local
+        .get("game")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty());
+    if let Some(g) = user_game.or(local_game) {
+        merged.insert("game".to_string(), Value::String(g.to_string()));
     }
     let mut partner_map = serde_json::Map::new();
     if let Some(p) = local.get("partner").and_then(|x| x.as_object()) {
@@ -122,6 +119,19 @@ pub fn load_settings() -> Settings {
     }
 
     serde_json::from_value(Value::Object(merged)).unwrap_or_default()
+}
+
+pub fn load_settings() -> Settings {
+    let root_settings = app_root().join("settings.json");
+    let user_settings = settings_file();
+    let local = read_settings_value(&root_settings).unwrap_or_else(|| Value::Object(Default::default()));
+    let user = if normalize_path_key(&root_settings) == normalize_path_key(&user_settings) {
+        Value::Object(Default::default())
+    } else {
+        read_settings_value(&user_settings).unwrap_or_else(|| Value::Object(Default::default()))
+    };
+
+    merge_settings_values(&local, &user)
 }
 
 fn www_of(dir: &Path) -> Option<PathBuf> {
@@ -294,15 +304,7 @@ pub fn validate_game(game: &Path) -> Result<(), String> {
 
 pub fn set_game(dir: &Path) -> Result<PathBuf, String> {
     let resolved = crate::paths::resolve_abs(&dir.to_string_lossy());
-    let root_settings = app_root().join("settings.json");
-    let local = read_settings_value(&root_settings);
-    let has_local_game = local
-        .as_ref()
-        .and_then(|v| v.get("game"))
-        .and_then(|g| g.as_str())
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-    let target = if has_local_game { root_settings } else { settings_file() };
+    let target = settings_file();
     let mut obj = read_settings_value(&target)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
@@ -360,5 +362,46 @@ mod tests {
         .unwrap();
         assert!(validate_game(&dir).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_settings_precede_local_settings_with_fallback_when_empty() {
+        let local: Value = serde_json::from_str(r#"{"game":"D:\\Old\\Game","relay":"wss://local"}"#).unwrap();
+        let user_override: Value = serde_json::from_str(r#"{"game":"E:\\New\\Game"}"#).unwrap();
+        let merged1 = merge_settings_values(&local, &user_override);
+        assert_eq!(merged1.game, r"E:\New\Game");
+        assert_eq!(merged1.relay, "wss://local");
+
+        let user_empty_game: Value = serde_json::from_str(r#"{"game":""}"#).unwrap();
+        let merged2 = merge_settings_values(&local, &user_empty_game);
+        assert_eq!(merged2.game, r"D:\Old\Game");
+    }
+
+    #[test]
+    fn set_game_writes_settings_file_so_reload_wins_over_root_settings() {
+        let tmp = env::temp_dir().join(format!("fh-setgame-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let local_file = tmp.join("root-settings.json");
+        let user_file = tmp.join("user-settings.json");
+        fs::write(&local_file, r#"{"game":"D:\\Old\\RootGame"}"#).unwrap();
+        fs::write(&user_file, r#"{"game":"D:\\Old\\UserGame"}"#).unwrap();
+
+        let prev_settings = env::var_os("FH_SETTINGS");
+        unsafe { env::set_var("FH_SETTINGS", &user_file); }
+        let picked = tmp.join("PickedGame");
+        let written = set_game(&picked).unwrap();
+        if let Some(prev) = prev_settings {
+            unsafe { env::set_var("FH_SETTINGS", prev); }
+        } else {
+            unsafe { env::remove_var("FH_SETTINGS"); }
+        }
+
+        assert_eq!(normalize_path_key(&written), normalize_path_key(&user_file));
+        let local_val = read_settings_value(&local_file).unwrap();
+        let user_val = read_settings_value(&user_file).unwrap();
+        let merged = merge_settings_values(&local_val, &user_val);
+        assert_eq!(normalize_path_key(Path::new(&merged.game)), normalize_path_key(&picked));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

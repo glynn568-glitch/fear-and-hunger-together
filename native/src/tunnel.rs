@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -50,10 +50,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+static FETCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static PART_SEQ: AtomicU32 = AtomicU32::new(0);
+
 async fn fetch_cloudflared() -> Result<PathBuf, String> {
     let Some((file, expected_sha, local_name)) = build_spec() else {
         return Err("hosting online is not available on this system".to_string());
     };
+    let _guard = FETCH_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let legacy = app_root().join("tools").join(local_name);
     if legacy.is_file() {
         if let Ok(b) = fs::read(&legacy) {
@@ -97,9 +104,37 @@ async fn fetch_cloudflared() -> Result<PathBuf, String> {
     if sha256_hex(&bytes) != expected_sha {
         return Err("could not download cloudflared: the download did not match its published checksum".to_string());
     }
-    let tmp = exe.with_extension("part");
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{}.{}.{}.part", local_name, std::process::id(), seq));
     fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &exe).map_err(|e| e.to_string())?;
+    let mut rename_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, &exe) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) => {
+                if exe.is_file() {
+                    if let Ok(b) = fs::read(&exe) {
+                        if sha256_hex(&b) == expected_sha {
+                            let _ = fs::remove_file(&tmp);
+                            rename_err = None;
+                            break;
+                        }
+                    }
+                }
+                rename_err = Some(e);
+                if attempt < 4 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+    }
+    if let Some(e) = rename_err {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -442,12 +477,36 @@ async fn query_udp_dns(server: SocketAddr, host: &str) -> DnsAnswer {
     }
 }
 
+async fn probe_tunnel_hello(target_url: &str) -> bool {
+    let url = format!("{}/coop/hello", target_url.trim_end_matches('/'));
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get(&url).send().await else {
+        return false;
+    };
+    if resp.status().is_success() {
+        return true;
+    }
+    if resp.status().as_u16() == 403 {
+        if let Ok(body) = resp.text().await {
+            return body.contains("Ask the host for the full link");
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_doh_watch(
     round_ref: Arc<AtomicU32>,
     url_ref: Arc<Mutex<String>>,
     ready_ref: Arc<AtomicBool>,
     reg_ref: Arc<AtomicBool>,
     round: u32,
+    target_url: String,
     host: String,
     since: Instant,
     on_ready: Arc<dyn Fn() + Send + Sync>,
@@ -459,8 +518,11 @@ async fn run_doh_watch(
         if round_ref.load(Ordering::Relaxed) != round || url_ref.lock().unwrap().is_empty() {
             return;
         }
-        if since.elapsed() > Duration::from_secs(90) {
-            if !ready_ref.swap(true, Ordering::SeqCst) {
+        let timed_out = since.elapsed() > Duration::from_secs(90);
+        if timed_out
+            && (reg_ref.load(Ordering::Relaxed) || probe_tunnel_hello(&target_url).await)
+        {
+            if round_ref.load(Ordering::Relaxed) == round && !ready_ref.swap(true, Ordering::SeqCst) {
                 on_ready();
             }
             return;
@@ -495,7 +557,8 @@ async fn run_doh_watch(
             }
             return;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let wait = if timed_out { Duration::from_secs(5) } else { Duration::from_secs(2) };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -519,7 +582,10 @@ fn spawn_publish_watch(
         let since = Instant::now();
         let servers = resolve_zone_servers().await;
         if servers.is_empty() || host.is_empty() {
-            run_doh_watch(round_ref, url_ref, ready_ref, reg_ref, round, host, since, on_ready).await;
+            run_doh_watch(
+                round_ref, url_ref, ready_ref, reg_ref, round, target_url, host, since, on_ready,
+            )
+            .await;
             return;
         }
         let mut unanswered = 0u32;
@@ -527,8 +593,13 @@ fn spawn_publish_watch(
             if round_ref.load(Ordering::Relaxed) != round || url_ref.lock().unwrap().is_empty() {
                 return;
             }
-            if since.elapsed() > Duration::from_secs(90) {
-                if !ready_ref.swap(true, Ordering::SeqCst) {
+            let timed_out = since.elapsed() > Duration::from_secs(90);
+            if timed_out
+                && (reg_ref.load(Ordering::Relaxed) || probe_tunnel_hello(&target_url).await)
+            {
+                if round_ref.load(Ordering::Relaxed) == round
+                    && !ready_ref.swap(true, Ordering::SeqCst)
+                {
                     on_ready();
                 }
                 return;
@@ -549,7 +620,11 @@ fn spawn_publish_watch(
                 unanswered += 1;
                 if unanswered >= 3 {
                     log_fn("trycloudflare.com's nameservers do not answer here; asking over HTTPS".to_string());
-                    run_doh_watch(round_ref, url_ref, ready_ref, reg_ref, round, host, since, on_ready).await;
+                    run_doh_watch(
+                        round_ref, url_ref, ready_ref, reg_ref, round, target_url, host, since,
+                        on_ready,
+                    )
+                    .await;
                     return;
                 }
             } else {
@@ -561,7 +636,8 @@ fn spawn_publish_watch(
                     return;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let wait = if timed_out { Duration::from_secs(5) } else { Duration::from_secs(1) };
+            tokio::time::sleep(wait).await;
         }
     });
 }

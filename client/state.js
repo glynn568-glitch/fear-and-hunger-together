@@ -981,6 +981,7 @@
 
     // The run someone else is playing right now, while this player is still at the title.
     World.on = null;
+    let heldRules = null;
     Coop.on('online', function () { World.on = null; });
     if (Coop.decides === undefined) Coop.decides = false; // set from nameok, which can beat this file (null: a line up, no nameok yet)
     Coop.on('nameok', function (msg) {
@@ -999,6 +1000,12 @@
             ConfigManager.coopHexen = Coop.rules.hexen;
         }
         Coop.decides = !!msg.on;
+        Coop.mayDecide = false;
+        if (!Coop.decides && heldRules) {
+            const r = heldRules;
+            heldRules = null;
+            setRules(r, false);
+        }
     });
     Coop.on('run', function (msg) { World.on = msg.run || null; });
 
@@ -1171,17 +1178,16 @@
     }
     // The host's machine: its choices become the run's, and the room is told.
     Coop.sendRules = function () {
-        if (!Coop.decides) return;
+        if (!(Coop.canEditRules ? Coop.canEditRules() : Coop.decides)) return;
         setRules(myRules(), true);
         if (Coop.connected) Coop.send({ t: 'rules', rules: myRules() });
     };
     // The room's word, except on the host's own machine: a restarted server forgets, and
     // says the defaults until told again. The host's saved choices stand and are sent back.
     // Before this line's nameok, whose they are is not known yet: kept until it comes (Grok 11/14).
-    let heldRules = null;
     function roomRules(r, say) {
         if (!r || typeof r !== 'object') return;
-        if (Coop.decides === null) { heldRules = r; return; }
+        if (Coop.decides === null) { heldRules = r; if (!Coop.mayDecide) setRules(r, false); return; }
         if (!Coop.decides) { setRules(r, say); return; }
         const mine = myRules();
         setRules(mine, say);
@@ -1190,6 +1196,7 @@
     Coop.on('rules', function (msg) { roomRules(msg.rules, true); });
     // Named: the room's word kept till now is a joiner's to take (the host's own were just sent).
     Coop.on('nameok', function () { const r = heldRules; heldRules = null; if (r && !Coop.decides) setRules(r); });
+    if (Coop.helloRules) roomRules(Coop.helloRules, false);
 
     function holdsRecruit(id) {
         const actor = (World.census.recruits || {})[id];

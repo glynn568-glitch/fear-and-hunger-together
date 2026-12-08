@@ -102,6 +102,10 @@ Coop.isAlone = function () {
     return Coop.peers.size === 0;
 };
 
+Coop.canEditRules = function () {
+    return Coop.decides === true || (Coop.decides === null && !!Coop.mayDecide);
+};
+
 Coop.loadName = function () {
     let name = '';
     try { name = localStorage.getItem('fhcoop.name') || ''; } catch (e) { /* storage blocked */ }
@@ -147,6 +151,7 @@ Coop.connect = function () {
     ws.binaryType = 'arraybuffer';
     Coop._ws = ws;
     ws.onopen = function () {
+        if (Coop._ws !== ws) return;
         Coop._retry = 0;
         const drop = Coop._drop;
         Coop._drop = null;
@@ -163,6 +168,7 @@ Coop.connect = function () {
         Coop._heldDrop = drop.note;
     };
     ws.onmessage = function (ev) {
+        if (Coop._ws !== ws) return;
         if (typeof ev.data !== 'string') {
             const head = new Uint8Array(ev.data, 0, 2);
             const fn = Coop._binaryHandlers[head[0]];
@@ -174,6 +180,7 @@ Coop.connect = function () {
         Coop._receive(msg);
     };
     ws.onclose = function (ev) {
+        if (Coop._ws !== ws) return;
         const was = Coop.connected;
         Coop.connected = false;
         if (was) {
@@ -185,11 +192,25 @@ Coop.connect = function () {
             for (const id of Array.from(Coop.peers.keys())) Coop._dropPeer(id);
             Coop.emit('offline', {});
         }
+        const fast = !!Coop._fastReconnect;
+        Coop._fastReconnect = false;
         Coop._sawHostDown = false;
-        Coop._retry = Math.min(Coop._retry + 1, 6);
-        setTimeout(Coop.connect, 500 * Coop._retry);
+        Coop._retry = fast ? 0 : Math.min(Coop._retry + 1, 6);
+        if (fast) Coop.connect();
+        else setTimeout(Coop.connect, 500 * Coop._retry);
     };
-    ws.onerror = function () { /* onclose follows */ };
+    ws.onerror = function () { if (Coop._ws !== ws) return; /* onclose follows */ };
+};
+
+Coop.reconnectNow = function () {
+    Coop.refused = null;
+    Coop._retry = 0;
+    if (!Coop._ws || Coop._ws.readyState === 3) {
+        Coop._fastReconnect = false;
+        Coop.connect();
+    } else {
+        Coop._fastReconnect = true;
+    }
 };
 
 Coop._dropPeer = function (id) {
@@ -217,6 +238,8 @@ Coop._receive = function (msg) {
         // Whose game sets the run is this line's nameok to say. Not the last line's: a page that
         // hosted its own room and then joined a friend's would still be taken for the host.
         Coop.decides = null;
+        Coop.mayDecide = !!msg.mayDecide;
+        Coop.helloRules = msg.rules || null;
         Coop.id = msg.id;
         Coop.connected = true;
         Coop.peers.clear();
@@ -252,6 +275,7 @@ Coop._receive = function (msg) {
         // Whose game sets the run. Kept here: the reply can arrive before the
         // later scripts have registered, and they must not miss it.
         Coop.decides = !!msg.decides;
+        Coop.mayDecide = false;
         Coop.emit('nameok', msg);
         break;
     case 'lobby':
@@ -286,6 +310,10 @@ Coop._receive = function (msg) {
     case 'replaced': // this tab's token came back on another line; retrying would only push that one off (11/22)
         Coop.refused = 'This game is open in another tab or window.';
         Coop.emit('refused', { text: Coop.refused });
+        break;
+    case 'decides':
+        Coop.mayDecide = false;
+        Coop.emit('decides', msg);
         break;
     case 'appstate':
         Coop.lastAppState = msg.state;

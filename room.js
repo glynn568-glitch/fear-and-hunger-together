@@ -103,7 +103,7 @@ class Room {
         console.log('player ' + id + ' connected' + (host ? ' (this PC)' : ''));
         // now is this machine's clock. A friend receives this same hello through their own server,
         // and a bed is numbered from it, so a page whose clock is wrong still sorts (11/22).
-        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now() });
+        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()) });
         this.broadcast({ t: 'join', id, name: peer.name, host: peer.host }, id);
         ws.on('message', (raw, isBinary) => {
             peer.heard = Date.now();
@@ -158,6 +158,11 @@ class Room {
         return [...this.peers.values()].find((p) => p.host && p.named && !p.deadWait && !this.isBot(p)) || null;
     }
 
+    canSetRules(peer) {
+        const host = this.hostPerson();
+        return peer === host || (!!peer.host && !this.isBot(peer) && !host);
+    }
+
     // nameok says whose word the run's options are; this says it again when that moves. Only two people on
     // the host's PC can move it: the first leaves (or waits dead), and the other's Options show the run's.
     tellDecider() {
@@ -166,6 +171,8 @@ class Room {
         this.decider = now;
         if (was && this.peers.get(was.id) === was) this.send(was, { t: 'decides', on: false });
         if (now) this.send(now, { t: 'decides', on: true });
+        // Another tab on the host's PC still unnamed was told it might decide (hello's mayDecide): no more.
+        if (now) for (const p of this.peers.values()) if (p.host && !p.named && p !== now) this.send(p, { t: 'decides', on: false });
     }
 
     // The host's word on the run options: only the ones that exist, only on or off. True if one moved.
@@ -464,6 +471,7 @@ class Room {
         const taken = (char) => (CHARACTER_NAMES[char] || 'That character') + ' is taken by ' + this.whoHas(char, peer) + '.';
         const notAtTitle = 'Your game is still running. Try again once you are back at the title.';
         const onTheWay = 'Someone is already on the way in. Wait until they are in.';
+        let called = [];
         switch (msg.do) {
         case 'run': { // ChooseRun: the host says what this night is, and nobody stays ready
             if (peer !== host) { no('Only the host chooses the run.'); break; }
@@ -547,10 +555,9 @@ class Room {
             if (!this.lobbyChar(peer)) { no('Choose who you come in as first.'); break; }
             const waiting = others.filter((p) => this.atTitle(p) && !(p.lob && p.lob.away) && !(p.lob && p.lob.ready));
             if (waiting.length) { no('Waiting on ' + waiting.map((p) => p.name).join(' and ') + ' to choose who they come in as.'); break; }
-            const called = [peer].concat(others.filter((p) => p.lob && p.lob.ready));
+            called = [peer].concat(others.filter((p) => p.lob && p.lob.ready));
             for (const p of called) this.lobby.line.add(p.name.toLowerCase());
             this.trace('Start', peer);
-            for (const p of called) { this.trace('BeginLoad', p); this.send(p, { t: 'go' }); }
             break;
         }
         case 'join': { // Join: into a run under way
@@ -565,8 +572,7 @@ class Room {
             if (this.lobbyBusy().has(mine)) { no(taken(mine)); break; }
             this.lobby.line.add(peer.name.toLowerCase());
             this.trace('Join', peer);
-            this.trace('BeginLoad', peer);
-            this.send(peer, { t: 'go' });
+            called.push(peer);
             break;
         }
         case 'claim': { // Atomic Pick + Ready (or Join if founded)
@@ -589,8 +595,7 @@ class Room {
                 lob.ready = false;
                 this.lobby.line.add(peer.name.toLowerCase());
                 this.trace('ClaimJoin', peer, { p: wantPick, h: wantPick ? 0 : wantHas });
-                this.trace('BeginLoad', peer);
-                this.send(peer, { t: 'go' });
+                called.push(peer);
                 break;
             }
             if (this.lobby.line.size) { no(onTheWay); break; }
@@ -611,6 +616,10 @@ class Room {
         default:
         }
         this.lobbyTell();
+        for (const p of called) {
+            this.trace('BeginLoad', p);
+            this.send(p, { t: 'go', pick: p.lob.pick || 0, has: p.lob.pick ? 0 : p.lob.has || 0 });
+        }
     }
 
     // Someone called in is gone (a dropped line, or back at the title without loading). The host
@@ -955,14 +964,14 @@ class Room {
             // instead of starting a run of their own that the host's then cannot
             // join. Not for ever: a host who has not started after two minutes is
             // not coming, and the one waiting goes on alone.
-            const host = this.hostPerson();
+            const host = this.hostPerson() || [...this.peers.values()].find((p) => p.host && !p.deadWait && !this.isBot(p));
             if (!this.founded && host && peer !== host && (!peer.host || this.isBot(peer))) {
                 const now = Date.now();
                 if (!peer.hostWaitSince || now - (peer.hostWaitLast || 0) > 15000) peer.hostWaitSince = now; // a fresh try starts a fresh wait
                 peer.hostWaitLast = now;
                 // Called in by the host's Start, there is no going on alone: the host's game is on its
                 // way, or the start is called off (lobbyGone) and everyone is back at the title.
-                if (now - peer.hostWaitSince < HOST_WAIT || this.inLine(host)) { this.send(peer, { t: 'worldhost', by: host.name }); break; }
+                if (now - peer.hostWaitSince < HOST_WAIT || this.inLine(host)) { this.send(peer, { t: 'worldhost', by: host.named ? host.name : 'the host' }); break; }
             }
             let mode = 'join';
             let newer = 0;
@@ -1023,7 +1032,7 @@ class Room {
             this.lobbySay(peer, msg);
             break;
         case 'rules': // the host changes a run option; a joiner's word is dropped
-            if (peer === this.hostPerson() && this.takeRules(msg.rules)) this.broadcast({ t: 'rules', rules: this.rules });
+            if (this.canSetRules(peer) && this.takeRules(msg.rules)) this.broadcast({ t: 'rules', rules: this.rules });
             break;
         case 'p': // where a player is; kept so that someone joining later
             // learns it at once, even from a player whose tab is asleep

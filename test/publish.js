@@ -27,6 +27,49 @@ const panel = (p) => p.evaluate(() => {
     check('Cloudflare out of reach is put in words', /could not be reached.*internet connection/.test(whyStopped(1, unreachable))
         && /busy day/.test(whyStopped(1, 'quick tunnel provisioning failed with status 429')));
 
+    // Stop hosting then Host online at once: the old cloudflared exiting late must not abort the new tunnel.
+    {
+        const EventEmitter = require('events');
+        const cp = require('child_process');
+        const origSpawn = cp.spawn;
+        const procs = [];
+        let mt = null;
+        const tunnelPath = require.resolve('../tools/tunnel');
+        let u1 = '', u2 = '', dropped = 0;
+        try {
+            cp.spawn = () => {
+                const p = new EventEmitter();
+                p.stderr = new EventEmitter();
+                p.kill = () => {};
+                procs.push(p);
+                return p;
+            };
+            delete require.cache[tunnelPath];
+            const { Tunnel: MockTunnel } = require('../tools/tunnel');
+            mt = new MockTunnel(8420);
+            mt.onDrop = () => { dropped++; };
+            const p1 = mt.start();
+            const waitP1 = Date.now() + 5000;
+            while (procs.length < 1 && Date.now() < waitP1) await sleep(5);
+            if (procs[0]) procs[0].stderr.emit('data', Buffer.from('INF |  https://first-restart-test.trycloudflare.com  |\n'));
+            u1 = await p1;
+            mt.stop();
+            const p2 = mt.start();
+            const waitP2 = Date.now() + 5000;
+            while (procs.length < 2 && Date.now() < waitP2) await sleep(5);
+            procs[0].emit('exit', 1);
+            if (procs[1]) procs[1].stderr.emit('data', Buffer.from('INF |  https://second-restart-test.trycloudflare.com  |\n'));
+            u2 = await Promise.race([p2.catch((e) => 'ERR:' + e.message), sleep(1000).then(() => 'TIMEOUT')]);
+        } finally {
+            if (mt) mt.stop();
+            cp.spawn = origSpawn;
+            delete require.cache[tunnelPath];
+        }
+        check('restarting hosting at once survives the old tunnel process exiting late',
+            u1 === 'https://first-restart-test.trycloudflare.com' && u2 === 'https://second-restart-test.trycloudflare.com' && dropped === 0,
+            JSON.stringify({ u1, u2, dropped }));
+    }
+
     // Cloudflare's service refuses a new address (as it does when busy, or after many in a
     // short time): the real cloudflared is told so by a stand-in, and the panel says what to do.
     const service = require('http').createServer((req, res) => { res.writeHead(429, { 'Content-Type': 'text/plain' }); res.end('error code: 1015'); });

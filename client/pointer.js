@@ -107,17 +107,17 @@
         put({
             Name: 'Balance changes', Symbol: 'coopBalance',
             HelpDesc: JSON.stringify(RULE_HELP.balance),
-            ShowHide: JSON.stringify('show = !!(window.Coop && Coop.decides);'),
+            ShowHide: JSON.stringify('show = !!(window.Coop && (Coop.canEditRules ? Coop.canEditRules() : Coop.decides));'),
         });
         put({
             Name: 'Instanced loot', Symbol: 'coopLoot',
             HelpDesc: JSON.stringify(RULE_HELP.loot),
-            ShowHide: JSON.stringify('show = !!(window.Coop && Coop.decides);'),
+            ShowHide: JSON.stringify('show = !!(window.Coop && (Coop.canEditRules ? Coop.canEditRules() : Coop.decides));'),
         });
         put({
             Name: 'Hexen anywhere', Symbol: 'coopHexen',
             HelpDesc: JSON.stringify(RULE_HELP.hexen),
-            ShowHide: JSON.stringify('show = !!(window.Coop && Coop.decides);'),
+            ShowHide: JSON.stringify('show = !!(window.Coop && (Coop.canEditRules ? Coop.canEditRules() : Coop.decides));'),
         });
         // nameok can have landed already. The saved choices become the run's then.
         if (window.Coop && Coop.sendRules) Coop.sendRules();

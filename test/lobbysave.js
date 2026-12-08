@@ -138,11 +138,11 @@ const PORT = 8542;
         check('a key: here again, and waited for', await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && s.disabled && /waiting on Bo/.test(s.textContent); }, 10000, 'Start waiting on Bo again').then(() => true, () => false) && await hudIs(a, /Bo choosing/), await hud(a));
         await b.evaluate(() => { Coop.lobby.awayAfter = 500; });
         await waitFor(b, () => !!(Coop.lobby.rows[Coop.id] || {}).away, 10000, 'Bo away again');
-        await b.evaluate(() => { Coop.lobby.awayAfter = 300000; });
         await b.evaluate(() => {
             const btn = document.querySelector('#coop-lobby.open [data-card-act="pick"][data-char="664"]');
             btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
             btn.click();
+            Coop.lobby.awayAfter = 300000;
         });
         const clickAwayOk = await waitFor(b, () => { const r = Coop.lobby.rows[Coop.id] || {}; return !r.away && !!r.ready; }, 3000, 'click while away clears away and readies').then(() => true, () => false);
         check('clicking a character card while away clears away and readies on the first click', clickAwayOk, JSON.stringify(await b.evaluate(() => Coop.lobby.rows[Coop.id])));

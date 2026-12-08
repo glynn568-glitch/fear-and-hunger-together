@@ -77,6 +77,36 @@ test('tools/paths.js resolves OS/env data paths and migrates non-destructively',
             assert.equal(paths.migrateLegacy(legacyData, freshDst), true);
             assert.equal(fs.readFileSync(path.join(freshDst, 'saves', 'players', 'ann', 'file1.rpgsave'), 'utf8'), 'legacy-save');
             assert.equal(fs.readFileSync(path.join(legacyData, 'saves', 'players', 'ann', 'file1.rpgsave'), 'utf8'), 'legacy-save');
+
+            // Partial saves migration: preserves existing destination saves, copies missing players/runs,
+            // skips parked/ when destination parked/ already exists, and records .migrated-sources.json
+            // so a second run does not resurrect deleted files.
+            const partialSrc = path.join(tmp, 'partial-legacy-data');
+            const partialDst = path.join(tmp, 'partial-target-data');
+            fs.mkdirSync(path.join(partialSrc, 'saves', 'players', 'existing'), { recursive: true });
+            fs.mkdirSync(path.join(partialSrc, 'saves', 'players', 'oldhero'), { recursive: true });
+            fs.mkdirSync(path.join(partialSrc, 'saves', 'runs', 'r1'), { recursive: true });
+            fs.mkdirSync(path.join(partialSrc, 'saves', 'parked'), { recursive: true });
+            fs.writeFileSync(path.join(partialSrc, 'saves', 'players', 'existing', 'file1.rpgsave'), 'old-existing');
+            fs.writeFileSync(path.join(partialSrc, 'saves', 'players', 'oldhero', 'file1.rpgsave'), 'old-hero-save');
+            fs.writeFileSync(path.join(partialSrc, 'saves', 'runs', 'r1', 'world.json'), '{"run":1}');
+            fs.writeFileSync(path.join(partialSrc, 'saves', 'parked', 'oldhero.json'), '{"parked":1}');
+
+            fs.mkdirSync(path.join(partialDst, 'saves', 'players', 'existing'), { recursive: true });
+            fs.mkdirSync(path.join(partialDst, 'saves', 'parked'), { recursive: true });
+            fs.writeFileSync(path.join(partialDst, 'saves', 'players', 'existing', 'file1.rpgsave'), 'newer-existing');
+
+            assert.equal(paths.migrateLegacy(partialSrc, partialDst), true);
+            assert.equal(fs.readFileSync(path.join(partialDst, 'saves', 'players', 'existing', 'file1.rpgsave'), 'utf8'), 'newer-existing');
+            assert.equal(fs.readFileSync(path.join(partialDst, 'saves', 'players', 'oldhero', 'file1.rpgsave'), 'utf8'), 'old-hero-save');
+            assert.equal(fs.readFileSync(path.join(partialDst, 'saves', 'runs', 'r1', 'world.json'), 'utf8'), '{"run":1}');
+            assert.equal(fs.existsSync(path.join(partialDst, 'saves', 'parked', 'oldhero.json')), false);
+            const sources = JSON.parse(fs.readFileSync(path.join(partialDst, '.migrated-sources.json'), 'utf8'));
+            assert.ok(Array.isArray(sources) && sources.length === 1);
+
+            fs.rmSync(path.join(partialDst, 'saves', 'players', 'oldhero', 'file1.rpgsave'));
+            assert.equal(paths.migrateLegacy(partialSrc, partialDst), false);
+            assert.equal(fs.existsSync(path.join(partialDst, 'saves', 'players', 'oldhero', 'file1.rpgsave')), false);
         });
 
         withEnv({ FH_DATA: null, FH_PORTABLE: '1' }, () => {

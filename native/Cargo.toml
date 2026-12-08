@@ -1,14 +1,14 @@
 [package]
 name = "fh-together"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 build = "build.rs"
 
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = true
 codegen-units = 1
-strip = true
+strip = "debuginfo"
 panic = "abort"
 
 [dependencies]

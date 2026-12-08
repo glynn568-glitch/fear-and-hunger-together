@@ -120,6 +120,8 @@
         tellWhoseSaves(20);
     });
 
+    Coop.on('appstate', function () { if (accepted && !toldWhose) tellWhoseSaves(20); });
+
     // Saves go by name: back under a new one, this PC's saves seem gone.
     // Said at the title (the name is often taken before the title is up).
     let toldWhose = false;
@@ -127,6 +129,10 @@
         if (toldWhose) return;
         let savedAs = '';
         try { savedAs = localStorage.getItem('fhcoop.savedAs') || ''; } catch (e) { /* storage blocked */ }
+        if (!savedAs && Coop.lastAppState && Array.isArray(Coop.lastAppState.savedPlayers)) {
+            const names = Coop.lastAppState.savedPlayers.filter((n) => String(n).toLowerCase() !== accepted.toLowerCase());
+            if (names.length) savedAs = names.join(', ');
+        }
         if (!savedAs || savedAs.toLowerCase() === accepted.toLowerCase()) return;
         if (!(SceneManager._scene instanceof Scene_Title) || !Coop.toast) {
             if (triesLeft > 0) setTimeout(function () { tellWhoseSaves(triesLeft - 1); }, 500);
@@ -232,7 +238,7 @@
         const usable = (i) => !info[i] || info[i].coopRun === Coop.world.runId;
         if (usable(wanted)) return wanted;
         for (let i = 1; i <= DataManager.maxSavefiles(); i++) if (usable(i)) return i;
-        return wanted;
+        return 0;
     }
 
     function safeToSave() {
@@ -244,6 +250,14 @@
         quiet = true;
         let ok = false;
         const slot = slotFor(pending.slot);
+        if (!slot) {
+            const by = pending.by;
+            pending = null;
+            quiet = false;
+            Coop.note('save alongside skipped: all save slots belong to other runs');
+            if (Coop.toast) Coop.toast(by + ' saved, but all your save slots belong to other runs. Nothing was overwritten; free a slot or save from the menu.', 9000);
+            return;
+        }
         try {
             $gameSystem.onBeforeSave();
             ok = DataManager.saveGame(slot);

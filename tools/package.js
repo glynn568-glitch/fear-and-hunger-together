@@ -5,6 +5,7 @@
 //   node tools/package.js --linux  -> dist/FearAndHunger-Together-<version>-linux.zip (Linux / Steam Deck, no .exe)
 const { execFileSync } = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
@@ -55,23 +56,95 @@ function missing() {
     return lost;
 }
 
-if (process.argv.includes('--check')) {
+function nativeIssues() {
+    const problems = [];
+    const cargoToml = fs.readFileSync(path.join(ROOT, 'native', 'Cargo.toml'), 'utf8');
+    const pkgSection = (/\[package\]([\s\S]*?)(?:\r?\n\[|$)/.exec(cargoToml) || [])[1] || '';
+    const cargoVersion = (/^\s*version\s*=\s*"([^"]+)"/m.exec(pkgSection) || [])[1] || '';
+    if (cargoVersion !== version) {
+        problems.push(`native/Cargo.toml version (${cargoVersion || 'missing'}) does not match package.json (${version})`);
+    }
+    const assetsRs = fs.readFileSync(path.join(ROOT, 'native', 'src', 'assets.rs'), 'utf8');
+    const macroBlock = (/embedded_assets!\s*\(([\s\S]*?)\);/.exec(assetsRs) || [])[1] || '';
+    const embedded = new Set(Array.from(macroBlock.matchAll(/"([^"]+)"/g), (m) => m[1]));
+    const clientFiles = fs.readdirSync(path.join(ROOT, 'client'), { withFileTypes: true })
+        .filter((d) => d.isFile() && d.name !== 'mapnames.json')
+        .map((d) => d.name)
+        .sort();
+    for (const f of clientFiles) {
+        if (!embedded.has(f)) {
+            problems.push(`client/${f} is missing from embedded_assets! in native/src/assets.rs`);
+        }
+    }
+    return problems;
+}
+
+function checkAll() {
     const lost = missing();
     if (lost.length) { console.error('Not in the package: ' + lost.join(', ')); process.exit(1); }
+    const badNative = nativeIssues();
+    if (badNative.length) { console.error(badNative.join('\n')); process.exit(1); }
+}
+
+if (process.argv.includes('--check')) {
+    checkAll();
     console.log('package file list complete');
     process.exit(0);
 }
 
-const lost = missing();
-if (lost.length) { console.error('Not in the package: ' + lost.join(', ')); process.exit(1); }
+checkAll();
 
 fs.rmSync(top, { recursive: true, force: true });
 fs.rmSync(zip, { force: true });
 
+function nativeEnv() {
+    const pairs = [];
+    const addRemap = (from, to) => {
+        if (!from) return;
+        const resolved = path.resolve(from).replace(/[\\/]+$/, '');
+        for (const v of new Set([resolved, resolved.replace(/\\/g, '/')])) {
+            pairs.push(`--remap-path-prefix=${v}=${to}`);
+        }
+    };
+    addRemap(os.homedir(), '/home');
+    addRemap(process.env.CARGO_HOME || path.join(os.homedir(), '.cargo'), '/cargo');
+    addRemap(process.env.RUSTUP_HOME || path.join(os.homedir(), '.rustup'), '/rustup');
+    addRemap(ROOT, '/fh-coop');
+    const existing = process.env.CARGO_ENCODED_RUSTFLAGS
+        ? process.env.CARGO_ENCODED_RUSTFLAGS.split('\x1f').filter(Boolean)
+        : (process.env.RUSTFLAGS ? process.env.RUSTFLAGS.trim().split(/\s+/).filter(Boolean) : []);
+    const merged = [...existing, ...pairs];
+    const env = { ...process.env, CARGO_ENCODED_RUSTFLAGS: merged.join('\x1f') };
+    delete env.RUSTFLAGS;
+    return env;
+}
+
+function auditExe(exePath) {
+    const buf = fs.readFileSync(exePath);
+    const ascii = buf.toString('latin1').toLowerCase();
+    const u16 = buf.toString('utf16le').toLowerCase();
+    const user = (os.userInfo().username || '').toLowerCase();
+    const checks = ['powershell', 'taskkill'];
+    for (const p of [os.homedir(), ROOT]) {
+        if (!p) continue;
+        const norm = path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
+        checks.push(norm, norm.replace(/\\/g, '/'));
+    }
+    if (user && user.length >= 4 && !/^(user|admin|runner|runneradmin|build|test|root|system|default|public)$/.test(user)) {
+        checks.push(user);
+    }
+    const found = [];
+    for (const needle of new Set(checks.filter(Boolean))) {
+        if (ascii.includes(needle) || u16.includes(needle)) found.push(needle);
+    }
+    if (found.length) throw new Error(`packaged exe failed binary audit (forbidden strings: ${found.join(', ')})`);
+}
+
 if (!linux && !legacyNode) {
     console.log('native release build...');
-    execFileSync('cargo', ['build', '--release', '--manifest-path', path.join(ROOT, 'native', 'Cargo.toml')], { cwd: ROOT, stdio: 'inherit' });
+    execFileSync('cargo', ['build', '--release', '--manifest-path', path.join(ROOT, 'native', 'Cargo.toml')], { cwd: ROOT, stdio: 'inherit', env: nativeEnv() });
     const builtExe = path.join(ROOT, 'native', 'target', 'release', 'fh-together.exe');
+    auditExe(builtExe);
     fs.mkdirSync(top, { recursive: true });
     const destExe = path.join(top, 'Fear & Hunger Together.exe');
     fs.copyFileSync(builtExe, destExe);

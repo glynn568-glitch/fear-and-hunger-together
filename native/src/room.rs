@@ -515,6 +515,7 @@ impl Room {
         let roster = g.roster();
         let relay_only = g.relay_only;
         let rules = g.rules.clone();
+        let may_decide = host && g.host_person_id().is_none();
         g.send_id(
             id,
             &json!({
@@ -524,6 +525,7 @@ impl Room {
                 "relayOnly": relay_only,
                 "rules": rules,
                 "now": now,
+                "mayDecide": may_decide,
             }),
         );
         g.broadcast(
@@ -845,6 +847,13 @@ impl Inner {
         None
     }
 
+    fn can_set_rules(&self, peer_id: u8) -> bool {
+        match self.host_person_id() {
+            Some(host) => host == peer_id,
+            None => self.peers.get(&peer_id).is_some_and(|p| p.host && !self.is_bot(p)),
+        }
+    }
+
     fn tell_decider(&mut self) {
         let now = self.host_person_id();
         let was = self.decider;
@@ -859,6 +868,12 @@ impl Inner {
         }
         if let Some(n) = now {
             self.send_id(n, &json!({ "t": "decides", "on": true }));
+            let unnamed: Vec<u8> = self.peers.values()
+                .filter(|p| p.host && !p.named && p.id != n)
+                .map(|p| p.id).collect();
+            for id in unnamed {
+                self.send_id(id, &json!({ "t": "decides", "on": false }));
+            }
         }
     }
 
@@ -1385,6 +1400,7 @@ impl Inner {
         if !here && !cancel && in_line {
             let p_ro = &self.peers[&peer_id];
             let ch = Self::lobby_char(p_ro);
+            self.hold_gen += 1;
             let gen = self.hold_gen;
             let hold = HeldCall {
                 name: p_ro.name.clone(),
@@ -1427,6 +1443,7 @@ impl Inner {
         let host_id = self.host_person_id();
         let is_host = host_id == Some(peer_id);
         let action = msg.get("do").and_then(|x| x.as_str()).unwrap_or("");
+        let mut called = Vec::new();
         let not_at_title = "Your game is still running. Try again once you are back at the title.";
         let on_the_way = "Someone is already on the way in. Wait until they are in.";
 
@@ -1627,7 +1644,7 @@ impl Inner {
                         let names: Vec<String> = waiting.into_iter().map(|(_, n)| n).collect();
                         send_no(self, &format!("Waiting on {} to choose who they come in as.", names.join(" and ")));
                     } else {
-                        let mut called = vec![peer_id];
+                        called.push(peer_id);
                         for &oid in &others_ids {
                             if self.peers[&oid].lob.ready {
                                 called.push(oid);
@@ -1639,11 +1656,6 @@ impl Inner {
                         }
                         let tw = self.trace_as(peer_id);
                         self.trace("Start", Some(&tw), None);
-                        for cid in called {
-                            let cw = self.trace_as(cid);
-                            self.trace("BeginLoad", Some(&cw), None);
-                            self.send_id(cid, &json!({ "t": "go" }));
-                        }
                     }
                 }
             }
@@ -1667,8 +1679,7 @@ impl Inner {
                             self.lobby_line.insert(peer_name.to_ascii_lowercase());
                             let tw = self.trace_as(peer_id);
                             self.trace("Join", Some(&tw), None);
-                            self.trace("BeginLoad", Some(&tw), None);
-                            self.send_id(peer_id, &json!({ "t": "go" }));
+                            called.push(peer_id);
                         }
                     }
                 }
@@ -1708,8 +1719,7 @@ impl Inner {
                             self.lobby_line.insert(peer_name.to_ascii_lowercase());
                             let tw = self.trace_as(peer_id);
                             self.trace("ClaimJoin", Some(&tw), Some(json!({ "p": want_pick, "h": if want_pick != 0 { 0 } else { want_has } })));
-                            self.trace("BeginLoad", Some(&tw), None);
-                            self.send_id(peer_id, &json!({ "t": "go" }));
+                            called.push(peer_id);
                         }
                     } else if !self.lobby_line.is_empty() {
                         send_no(self, on_the_way);
@@ -1745,6 +1755,13 @@ impl Inner {
             _ => {}
         }
         self.lobby_tell();
+        for id in called {
+            let who = self.trace_as(id);
+            self.trace("BeginLoad", Some(&who), None);
+            let lob = &self.peers[&id].lob;
+            let go = json!({ "t": "go", "pick": lob.pick, "has": if lob.pick == 0 { lob.has } else { 0 } });
+            self.send_id(id, &go);
+        }
     }
 
     fn assign_owner(&mut self, map_id: i64) {
@@ -2003,6 +2020,7 @@ impl Inner {
             };
             if !cancel && in_line {
                 let ch = Self::lobby_char(&peer);
+                self.hold_gen += 1;
                 let gen = self.hold_gen;
                 self.lobby_held.insert(
                     who.clone(),
@@ -2286,13 +2304,15 @@ impl Inner {
                     self.send_id(peer_id, &json!({ "t": "worldwait" }));
                     return;
                 }
-                let host_id = self.host_person_id();
                 if !self.founded {
+                    let host_id = self.host_person_id().or_else(|| self.peers.values()
+                        .find(|p| p.host && !p.dead_wait && !self.is_bot(p)).map(|p| p.id));
                     if let Some(hid) = host_id {
                         let p_ref = &self.peers[&peer_id];
                         if hid != peer_id && (!p_ref.host || is_bot) {
-                            let host_name = self.peers[&hid].name.clone();
-                            let host_in_line = self.in_line(&self.peers[&hid]);
+                            let host = &self.peers[&hid];
+                            let host_name = if host.named { host.name.clone() } else { "the host".into() };
+                            let host_in_line = host.named && self.in_line(host);
                             let now = now_ms();
                             let host_wait = env_ms("FH_HOST_WAIT", 120_000);
                             let pm = self.peers.get_mut(&peer_id).unwrap();
@@ -2430,7 +2450,7 @@ impl Inner {
                 self.lobby_say(peer_id, &msg, inner_arc);
             }
             "rules" => {
-                if self.host_person_id() == Some(peer_id) && self.take_rules(msg.get("rules")) {
+                if self.can_set_rules(peer_id) && self.take_rules(msg.get("rules")) {
                     self.world.rules = Some(self.rules.clone());
                     let r = self.rules.clone();
                     self.broadcast(&json!({ "t": "rules", "rules": r }), 0);
@@ -3220,5 +3240,186 @@ mod tests {
         let w: WorldState = serde_json::from_str(raw).unwrap();
         assert!(w.fs.is_empty());
         assert_eq!(w.rules, Some(Rules { balance: true, loot: true, hexen: false }));
+    }
+
+    #[tokio::test]
+    async fn hello_sets_may_decide_only_for_first_unnamed_local_host() {
+        let dir = env::temp_dir().join(format!("fh-room-may-decide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let room = Room::new(dir.clone(), None, Arc::new(|_| {}));
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let hello1: Value = match rx1.try_recv().unwrap() {
+            OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            _ => panic!("expected text hello"),
+        };
+        assert_eq!(hello1.get("mayDecide"), Some(&json!(true)));
+
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), false).unwrap();
+        let hello2: Value = match rx2.try_recv().unwrap() {
+            OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            _ => panic!("expected text hello"),
+        };
+        assert_eq!(hello2.get("mayDecide"), Some(&json!(false)));
+
+        room.on_text(p1, r#"{"t":"name","name":"Ann","token":"t1"}"#);
+
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let p3 = room.accept(tx3, Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let hello3: Value = match rx3.try_recv().unwrap() {
+            OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            _ => panic!("expected text hello"),
+        };
+        assert_eq!(hello3.get("mayDecide"), Some(&json!(false)));
+
+        room.drop_peer(p1, "done");
+        room.drop_peer(p2, "done");
+        room.drop_peer(p3, "done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_room(tag: &str) -> (Room, PathBuf) {
+        let dir = env::temp_dir().join(format!("fh-room-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        (Room::new(dir.clone(), None, Arc::new(|_| {})), dir)
+    }
+
+    fn join(room: &Room, host: bool) -> (u8, mpsc::UnboundedReceiver<OutMsg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (room.accept(tx, Arc::new(AtomicUsize::new(0)), host).unwrap(), rx)
+    }
+
+    /// Every text message waiting for a peer, oldest first.
+    fn heard(rx: &mut mpsc::UnboundedReceiver<OutMsg>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let OutMsg::Text(t) = m {
+                out.push(serde_json::from_str(&t).unwrap());
+            }
+        }
+        out
+    }
+
+    fn of_type<'a>(msgs: &'a [Value], t: &str) -> Vec<&'a Value> {
+        msgs.iter().filter(|m| m["t"] == t).collect()
+    }
+
+    #[tokio::test]
+    async fn unnamed_local_host_sets_rules_until_another_is_named() {
+        let (room, dir) = test_room("early-rules");
+        let (a, mut ra) = join(&room, true);
+        let (b, mut rb) = join(&room, true);
+        let (c, mut rc) = join(&room, false);
+        room.on_text(c, r#"{"t":"name","name":"Bo","token":"tc"}"#);
+        heard(&mut ra);
+        heard(&mut rb);
+        heard(&mut rc);
+
+        // Before the host has typed a name, their rule toggles still reach an early joiner.
+        room.on_text(a, r#"{"t":"rules","rules":{"hexen":true}}"#);
+        let to_c = heard(&mut rc);
+        let rules = of_type(&to_c, "rules");
+        assert_eq!(rules.len(), 1, "joiner got {to_c:?}");
+        assert_eq!(rules[0]["rules"]["hexen"], json!(true));
+
+        // Once a local host is named, the other unnamed local tab loses its provisional say.
+        room.on_text(a, r#"{"t":"name","name":"Ann","token":"ta"}"#);
+        assert!(of_type(&heard(&mut ra), "decides").iter().any(|m| m["on"] == json!(true)));
+        let to_b = heard(&mut rb);
+        assert!(of_type(&to_b, "decides").iter().any(|m| m["on"] == json!(false)), "second tab got {to_b:?}");
+        heard(&mut rc);
+
+        room.on_text(b, r#"{"t":"rules","rules":{"hexen":false}}"#);
+        assert!(room.inner.lock().unwrap().rules.hexen, "the second tab's word is dropped");
+        assert!(of_type(&heard(&mut rc), "rules").is_empty());
+
+        for p in [a, b, c] {
+            room.drop_peer(p, "done");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn friend_waits_while_the_host_is_unnamed() {
+        let (room, dir) = test_room("unnamed-host-wait");
+        let (a, _ra) = join(&room, true);
+        let (b, mut rb) = join(&room, false);
+        room.on_text(b, r#"{"t":"name","name":"Bo","token":"tb"}"#);
+        heard(&mut rb);
+
+        room.on_text(b, r#"{"t":"world?","how":"new","ini":[662]}"#);
+        let to_b = heard(&mut rb);
+        let wait = of_type(&to_b, "worldhost");
+        assert_eq!(wait.len(), 1, "friend got {to_b:?}");
+        assert_eq!(wait[0]["by"], json!("the host"));
+        assert!(!room.inner.lock().unwrap().founded, "the friend did not found the run");
+
+        room.drop_peer(a, "done");
+        room.drop_peer(b, "done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn late_claim_hears_the_lobby_before_go() {
+        let (room, dir) = test_room("claim-order");
+        let (a, mut ra) = join(&room, false);
+        let (b, mut rb) = join(&room, false);
+        room.on_text(a, r#"{"t":"name","name":"Ann","token":"ta"}"#);
+        room.on_text(b, r#"{"t":"name","name":"Bo","token":"tb"}"#);
+        {
+            let mut g = room.inner.lock().unwrap();
+            g.founded = true;
+            g.run_id = "0123456789ab".to_string();
+        }
+        heard(&mut ra);
+        heard(&mut rb);
+
+        room.on_text(b, r#"{"t":"lobby","do":"claim","pick":662}"#);
+        let to_b: Vec<Value> = heard(&mut rb)
+            .into_iter()
+            .filter(|m| m["t"] == "lobby" || m["t"] == "go")
+            .collect();
+        assert_eq!(to_b.len(), 2, "claimer got {to_b:?}");
+        assert_eq!(to_b[0]["t"], json!("lobby"));
+        assert_eq!(to_b[0]["rows"][b.to_string()]["pick"], json!(662));
+        assert_eq!(to_b[1], json!({ "t": "go", "pick": 662, "has": 0 }));
+
+        room.drop_peer(a, "done");
+        room.drop_peer(b, "done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_second_hold_is_never_ended_by_the_first_ones_timer() {
+        let (room, dir) = test_room("hold-gen");
+        let (a, _ra) = join(&room, false);
+        room.on_text(a, r#"{"t":"name","name":"Bo","token":"tb"}"#);
+        let first = {
+            let mut g = room.inner.lock().unwrap();
+            g.lobby_line.insert("bo".to_string());
+            g.lobby_gone(a, false, None);
+            g.lobby_held["bo"].gen
+        };
+
+        // The page is back and reclaims its place, then its line drops again.
+        let second = {
+            let mut g = room.inner.lock().unwrap();
+            g.lobby_held.remove("bo");
+            g.lobby_gone(a, false, None);
+            g.lobby_held["bo"].gen
+        };
+        assert!(second > first, "hold generations {first} then {second}");
+        room.drop_peer(a, "done");
+
+        // A drop (rather than a give-up) makes its hold through drop_inner: a newer one again.
+        let (b, _rb) = join(&room, false);
+        room.on_text(b, r#"{"t":"name","name":"Bo","token":"tb","called":true}"#);
+        room.inner.lock().unwrap().lobby_line.insert("bo".to_string());
+        room.drop_peer(b, "dropped");
+        let third = room.inner.lock().unwrap().lobby_held["bo"].gen;
+        assert!(third > second, "hold generations {second} then {third}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

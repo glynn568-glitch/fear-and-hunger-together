@@ -4,7 +4,7 @@
 **Project URL:** fear-and-hunger-together
 **Short description (tagline):** Co-op for Fear & Hunger: up to four friends in one dungeon, with an optional AI partner. Free fan mod.
 **Classification:** Game mod. **Kind:** Downloadable. **Release status:** In development (v2).
-**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.0.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.0-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
+**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.1.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.1-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
 **Genre:** Role Playing. **Tags:** co-op, multiplayer, horror, dark-fantasy, mod, rpg-maker, fear-and-hunger, ai.
 **AI generation disclosure:** Yes. Code, Text and Graphics: AI coding tools helped build the mod and generate its simple code-drawn icon (no image generator was used), and the optional AI partner writes its own dialogue while you play. All game art belongs to Miro Haverinen.
 **Cover image:** `dist/press/cover-itch.png` (1260x1000; shown at 630x500).
@@ -23,11 +23,12 @@ An optional AI partner is built in for solo runs or open slots. It plays an uncl
 
 ### How to start
 
-1. Download and unzip the build for your OS, or launch through the itch app.
-2. **Windows:** Run **Fear & Hunger Together.exe** (a single ~4.7 MB app; your browser opens automatically).
+1. **Windows:** Install through the [itch.io desktop app](https://itch.io/app). It keeps the mod updated, and your browser's warning about unsigned downloads never comes up. Downloading the zip works too: if Chrome flags it, press **Ctrl+J** (or open `chrome://downloads`) and choose **Keep**.
+   **Linux / Steam Deck:** Download and unzip the Linux build.
+2. **Windows:** Run **Fear & Hunger Together.exe** (a single ~6.3 MB app; your browser opens automatically).
    **Linux / Steam Deck:** Run `play.sh` (add `play.sh` as a Non-Steam Game to launch from Steam Game Mode).
 3. On the title screen, open **Together**:
-   - **Host online** for a 6-character **room code** and shareable invite link (`Hide my IP address` is on by default).
+   - **Host online** for a shareable invite link (`Hide my IP address` is on by default). With your own relay server set in `settings.json`, you also get a short 6-character **room code**.
    - **Join a friend** with their room code or invite link.
 4. Pick a character (or load a save in the lobby) and start together.
 

@@ -3,13 +3,14 @@
 // finish the lines it can open. One page, port 8572 (8672 is this job's other port and is
 // not started: nothing here needs a second server).
 const http = require('http');
+const WebSocket = require('ws');
 const { startServer, launch, openPlayer, waitFor, sleep } = require('./lib');
 const { checker } = require('./common');
 
 const PORT = 8572;
 const TRYING = 'Cannot reach the host. Trying again...';
 const HOST_LINK = "The host's link may have changed. Ask them for it again: Together, Leave, then Join with the new link.";
-const UNREAD = 'The server log could not be read. Send app\\data\\server-*.log and launcher.log.';
+const UNREAD = 'The server log could not be read. Send server-*.log and launcher.log from your FearAndHungerTogether data folder.';
 const COPIED = 'Bug report copied. Paste it into your message about the bug.';
 const PARK_EMPTY = 'Nothing was kept from that drop. The last bed save is the safe point.';
 const PARK_NO = 'Your place could not be kept. The last bed save is the safe point.';
@@ -26,6 +27,43 @@ function post(port, pathname, body, headers) {
         });
         req.on('error', () => resolve({ status: 0 }));
         req.end(data);
+    });
+}
+
+function getJson(port, pathname) {
+    return new Promise((resolve, reject) => {
+        http.get({ hostname: '127.0.0.1', port, path: pathname }, (res) => {
+            let body = '';
+            res.on('data', (d) => { body += d; });
+            res.on('end', () => {
+                try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+            });
+        }).on('error', reject);
+    });
+}
+
+function openRawWs(port, query, headers) {
+    return new Promise((resolve, reject) => {
+        const ws = new WebSocket('ws://127.0.0.1:' + port + '/coop/ws?' + query, { headers: headers || {} });
+        const inbox = [];
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) { settled = true; try { ws.terminate(); } catch (e) {} reject(new Error('timeout waiting for hello')); }
+        }, 5000);
+        ws.on('message', (raw, binary) => {
+            if (binary) return;
+            let msg;
+            try { msg = JSON.parse(raw); } catch (e) { return; }
+            inbox.push(msg);
+            if (msg.t === 'hello' && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve({ ws, inbox, hello: msg });
+            }
+        });
+        ws.on('error', (err) => {
+            if (!settled) { settled = true; clearTimeout(timer); reject(err); }
+        });
     });
 }
 
@@ -67,6 +105,45 @@ async function click(page, sel) {
         });
         await page.evaluate(plugIn);
 
+        // Before entering a name, the local host can already see and toggle all run options.
+        await page.evaluate(() => Coop.together.open());
+        await until(page, () => Coop.together.isOpen() && document.querySelector('#coop-together .status').textContent !== '', 5000, 'Together open before name');
+        const preRules = await page.evaluate(() => ({
+            name: Coop.name,
+            decides: Coop.decides,
+            mayDecide: Coop.mayDecide,
+            rulesby: document.querySelector('#coop-together [data-field=rulesby]').textContent,
+            rules: Array.from(document.querySelectorAll('#coop-together [data-rule]')).map((i) => ({
+                rule: i.getAttribute('data-rule'),
+                checked: i.checked,
+                disabled: i.disabled,
+                pointer: getComputedStyle(i.parentNode).pointerEvents,
+            })),
+        }));
+        check('an unnamed host on their own PC can edit all three run options',
+            preRules.name === '' && preRules.decides === null && preRules.mayDecide === true
+            && preRules.rulesby === '' && preRules.rules.length === 3
+            && preRules.rules.every((r) => !r.disabled && r.pointer !== 'none'),
+            JSON.stringify(preRules));
+        const preHexErr = await click(page, '#coop-together [data-rule=hexen]');
+        const preHex = await page.evaluate(() => ({
+            checked: document.querySelector('#coop-together [data-rule=hexen]').checked,
+            cfg: ConfigManager.coopHexen,
+        }));
+        check('clicking Hexen anywhere before setting a name toggles it',
+            !preHexErr && preHex.checked === true && preHex.cfg === true,
+            preHexErr || JSON.stringify(preHex));
+        await until(page, () => Coop.rules && Coop.rules.hexen === true, 3000, 'unnamed host hexen rule echoed');
+        const helloInfo = await getJson(PORT, '/coop/hello');
+        const rawQ = 'fp=' + encodeURIComponent(helloInfo.fp || '') + '&build=' + encodeURIComponent(helloInfo.build || '')
+            + '&mod=' + encodeURIComponent(helloInfo.mod || '') + '&v=' + encodeURIComponent(helloInfo.version || '');
+        const joinWs = await openRawWs(PORT, rawQ, { 'x-fh-join': '1' });
+        const localWs = await openRawWs(PORT, rawQ, {});
+        check('unnamed host rule change reaches a joining friend immediately',
+            !!(joinWs.hello.rules && joinWs.hello.rules.hexen === true && joinWs.hello.mayDecide === false && localWs.hello.mayDecide === true),
+            JSON.stringify({ joinHello: joinWs.hello, localHello: localWs.hello }));
+        await click(page, '#coop-together [data-do=close]');
+
         // The name box: A submits, B leaves, and the held button is not also the game's.
         await page.evaluate(() => {
             const input = document.querySelector('#coop-name input');
@@ -84,6 +161,16 @@ async function click(page, sel) {
         await sleep(300);
         check('A on the name box submits the name', named.name === 'Zed' && named.left, JSON.stringify(named));
         check('the A held on the name box is not OK in the game', named.ok === false, JSON.stringify(named));
+        const syncedPreHex = await until(page, () => Coop.decides === true && Coop.rules.hexen === true, 5000, 'pre-name hexen rule synced');
+        check('run options toggled before naming apply to the room once named', syncedPreHex === true, syncedPreHex === true ? '' : syncedPreHex);
+        const deadDecideAt = Date.now() + 3000;
+        while (!localWs.inbox.some((m) => m.t === 'decides' && m.on === false) && Date.now() < deadDecideAt) await sleep(50);
+        check('naming the host revokes provisional mayDecide on another unnamed local tab',
+            localWs.inbox.some((m) => m.t === 'decides' && m.on === false),
+            JSON.stringify(localWs.inbox));
+        try { joinWs.ws.close(); } catch (e) {}
+        try { localWs.ws.close(); } catch (e) {}
+        await page.evaluate(() => { ConfigManager.coopHexen = false; ConfigManager.save(); });
 
         await page.evaluate(() => {
             const input = document.querySelector('#coop-name input');
@@ -189,6 +276,51 @@ async function click(page, sel) {
         const closeErr = await click(page, '#coop-together [data-do=close]');
         const shut = await page.evaluate(() => !Coop.together.isOpen());
         check('Close leaves Together', !closeErr && shut, closeErr);
+
+        await page.evaluate(() => {
+            window.__savedScene = SceneManager._scene;
+            window.__savedUpdateScene = SceneManager.updateScene;
+            window.__savedRenderScene = SceneManager.renderScene;
+            SceneManager.updateScene = function () {};
+            SceneManager.renderScene = function () {};
+            SceneManager._scene = Object.create(Scene_Boot.prototype);
+            document.getElementById('coop-toast').textContent = '';
+        });
+        let duringBoot, duringOpts;
+        try {
+            await post(PORT, '/coop/app/offer', { link: 'http://127.0.0.1:9/?k=boot1' }, { 'x-fh-app': '1' });
+            await until(page, () => Coop.lastAppState && Coop.lastAppState.offer === 'http://127.0.0.1:9/?k=boot1', 5000, 'offer pushed during boot');
+            await sleep(150);
+            duringBoot = await page.evaluate(() => ({
+                open: Coop.together.isOpen(),
+                toast: document.getElementById('coop-toast').textContent,
+            }));
+            duringOpts = await page.evaluate(() => {
+                SceneManager._scene = Object.create(Scene_Options.prototype);
+                Coop.emit('appstate', { state: Coop.lastAppState });
+                return {
+                    open: Coop.together.isOpen(),
+                    toast: document.getElementById('coop-toast').textContent,
+                };
+            });
+        } finally {
+            await page.evaluate(() => {
+                if (window.__savedScene) SceneManager._scene = window.__savedScene;
+                if (window.__savedUpdateScene) SceneManager.updateScene = window.__savedUpdateScene;
+                if (window.__savedRenderScene) SceneManager.renderScene = window.__savedRenderScene;
+                delete window.__savedScene;
+                delete window.__savedUpdateScene;
+                delete window.__savedRenderScene;
+                Coop.emit('appstate', { state: Coop.lastAppState });
+            });
+        }
+        const onReturnTitle = await until(page, () => Coop.together.isOpen() && document.querySelector('#coop-together [data-field=join]').value === 'http://127.0.0.1:9/?k=boot1', 5000, 'preserved offer opens on return to title');
+        check('an offer arriving during boot or off-title is preserved until returning to title',
+            !duringBoot.open && duringBoot.toast === ''
+            && !duringOpts.open && duringOpts.toast.indexOf('Go back to the title screen to join') >= 0
+            && onReturnTitle === true,
+            JSON.stringify({ duringBoot, duringOpts, onReturnTitle }));
+        await click(page, '#coop-together [data-do=close]');
 
         const chat = await page.evaluate(() => {
             const open = (pad) => {
@@ -371,6 +503,41 @@ async function click(page, sel) {
             return { toast, refused, opened: !!(opened && opened !== old), said };
         }, REPLACED);
         check('a second tab stops this one reconnecting', replaced.toast === REPLACED && replaced.refused === REPLACED && replaced.opened === false, JSON.stringify({ toast: replaced.toast, refused: replaced.refused, opened: replaced.opened }));
+
+        await page.evaluate(() => {
+            Coop.refused = 'test refused';
+            if (Coop._ws) Coop._ws.close();
+        });
+        const droppedWhileRefused = await until(page, () => !Coop.connected && (!Coop._ws || Coop._ws.readyState >= 2), 5000, 'socket dropped while refused');
+        await page.evaluate(() => { Coop.together.act('leave'); });
+        const recAfterLeave = await until(page, () => Coop.connected && Coop.refused === null, 6000, 'Leave reconnects after refusal');
+        check('Leave clears refusal and reconnects a closed socket',
+            droppedWhileRefused === true && recAfterLeave === true,
+            JSON.stringify({ droppedWhileRefused, recAfterLeave }));
+
+        await page.evaluate(() => {
+            window.__oldWs = Coop._ws;
+            Coop._ws = null;
+            Coop.connect();
+        });
+        const newWsUp = await until(page, () => Coop._ws && Coop._ws !== window.__oldWs && Coop.connected, 5000, 'new socket connected');
+        await page.evaluate(() => {
+            if (window.__oldWs && window.__oldWs.readyState < 2) window.__oldWs.close();
+        });
+        const oldWsClosed = await until(page, () => !window.__oldWs || window.__oldWs.readyState === 3, 5000, 'old socket closed');
+        await sleep(250);
+        const wsRace = await page.evaluate(() => {
+            const res = {
+                connected: Coop.connected,
+                refused: Coop.refused,
+                state: Coop._ws ? Coop._ws.readyState : -1,
+            };
+            delete window.__oldWs;
+            return res;
+        });
+        check('a closing older socket cannot clear Coop.connected on a newer live socket',
+            newWsUp === true && oldWsClosed === true && wsRace.connected === true && wsRace.refused === null && wsRace.state === 1,
+            JSON.stringify({ newWsUp, oldWsClosed, wsRace }));
 
         const boom = await page.evaluate(() => {
             const orig = console.error;

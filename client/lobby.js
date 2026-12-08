@@ -172,11 +172,11 @@
         setWhy(msg.why || '');
         if (Coop.toast) Coop.toast(String(msg.why || ''), 7000);
     });
-    Coop.on('offline', function () { L.on = false; L.rows = {}; L.line = []; L.held = []; runKey = ''; render(); });
-    Coop.on('entered', function () { L.going = false; close(); });
+    Coop.on('offline', function () { L.on = false; L.rows = {}; L.line = []; L.held = []; L.goPick = 0; runKey = ''; render(); });
+    Coop.on('entered', function () { L.going = false; L.goPick = 0; close(); });
     for (const t of ['worldbusy', 'worldclash', 'worldstale', 'worldwhen']) Coop.on(t, function () { L.going = false; render(); });
-    Coop.on('go', function () { L.going = true; L.goNow = true; render(); });
-    for (const t of ['rules', 'nameok', 'appstate', 'peers', 'peerjoin', 'peerleft']) Coop.on(t, render);
+    Coop.on('go', function (msg) { L.going = true; L.goNow = true; L.goPick = msg && msg.pick ? Number(msg.pick) : 0; render(); });
+    for (const t of ['rules', 'nameok', 'decides', 'online', 'appstate', 'peers', 'peerjoin', 'peerleft']) Coop.on(t, render);
 
     //--- starting the game the lobby settled on --------------------------------
     function begin(scene) {
@@ -184,8 +184,10 @@
         if (Coop.together && Coop.together.isOpen()) Coop.together.close();
         close();
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
-        if (row.pick) {
-            L.locked = row.pick;
+        const pick = L.goPick || row.pick;
+        L.goPick = 0;
+        if (pick) {
+            L.locked = pick;
             scene.commandNewGame();
             return;
         }
@@ -313,7 +315,7 @@
     function renderRun() {
         const el = $('[data-part=run]');
         if (!el) return;
-        const mine = !!Coop.decides;
+        const mine = Coop.canEditRules ? Coop.canEditRules() : !!Coop.decides;
         const lootOn = mine ? !!ConfigManager.coopLoot : !!(Coop.rules && Coop.rules.loot);
         const balOn = mine ? !!ConfigManager.coopBalance : !!(Coop.rules && Coop.rules.balance);
         const hexOn = mine ? !!ConfigManager.coopHexen : !!(Coop.rules && Coop.rules.hexen);
@@ -525,7 +527,7 @@
     box.addEventListener('change', function (e) {
         const rule = e.target.getAttribute && e.target.getAttribute('data-rule');
         if (!rule) return;
-        if (!Coop.decides) return;
+        if (!(Coop.canEditRules ? Coop.canEditRules() : Coop.decides)) return;
         if (rule === 'loot') ConfigManager.coopLoot = e.target.checked;
         if (rule === 'balance') ConfigManager.coopBalance = e.target.checked;
         if (rule === 'hexen') ConfigManager.coopHexen = e.target.checked;
