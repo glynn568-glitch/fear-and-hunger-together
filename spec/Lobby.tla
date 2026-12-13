@@ -58,7 +58,7 @@ vars == <<conn, at, ready, away, pick, has, run, line, founded, body, entered>>
 Here == {x \in People : conn[x]}
 In == {x \in Actors : at[x] = "in"}
 \* The run someone at the title would come into (room.js lobbyRun): whoever has been in the
-\* run under way cannot load their save into it, and comes in as someone new.
+\* run under way cannot roll back to an old save. Resume uses the current body instead.
 KindFor(x) == IF founded /\ x \in entered THEN "new" ELSE run
 \* What someone would come in as (room.js lobbyChar): their pick, else the save they would load
 \* (their own of the run, or one of another run: his ruling 11/21).
@@ -292,6 +292,19 @@ SoloStart(x, c) ==
     /\ body' = [body EXCEPT ![x] = c]
     /\ UNCHANGED <<conn, ready, away, pick, has, run, line, founded, entered>>
 
+\* A live checkpoint, after a dropped connection or a trip to the title while
+\* friends play on. Its character is abstract here. As for a solo start, Arrive
+\* checks again for a collision, even if somebody claimed it during loading.
+Resume(x, c) ==
+    /\ x \in Here \cap entered
+    /\ founded
+    /\ at[x] = "title"
+    /\ x \notin line
+    /\ c \in Chars \ Busy
+    /\ at' = [at EXCEPT ![x] = "loading"]
+    /\ body' = [body EXCEPT ![x] = c]
+    /\ UNCHANGED <<conn, ready, away, pick, has, run, line, founded, entered>>
+
 \* Back to the title from a game that is not in the run, of their own accord.
 Quit(x) ==
     /\ x \in People
@@ -446,6 +459,7 @@ Next ==
     \/ \E x \in People : BeginLoad(x)
     \/ \E x \in People : GiveUp(x)
     \/ \E x \in People, c \in Chars : SoloStart(x, c)
+    \/ \E x \in People, c \in Chars : Resume(x, c)
     \/ \E x \in People : Quit(x)
     \/ \E x \in People : Bounce(x)
     \/ \E c \in Chars : PartnerLoad(c)
@@ -509,9 +523,9 @@ HostFounds ==
           \E x \in People : /\ at[x] # "in"
                             /\ at'[x] = "in"
                             /\ (x = Host \/ (x \notin line /\ Host \notin line))]_vars
-\* With the lobby on screen nobody's game starts uncalled.
+\* Only someone returning to an active run with a free character can bypass the call.
 LobbyGates ==
-    [][\A x \in People : (conn[x] /\ at[x] = "title" /\ at'[x] = "loading") => (x \in line \/ ~LobbyOn)]_vars
+    [][\A x \in People : (conn[x] /\ at[x] = "title" /\ at'[x] = "loading") => (x \in line \/ ~LobbyOn \/ (founded /\ x \in entered /\ body'[x] \notin Busy))]_vars
 \* The partner comes in only once no person is still on the way in.
 PartnerAfterPeople == [][(at[Partner] # "in" /\ at'[Partner] = "in") => line = {}]_vars
 \* Ready given for one night never counts for another, nor a character picked for it: a pick
@@ -559,6 +573,7 @@ Witness_RunEnded == ~founded /\ entered # {} /\ \A x \in Actors : at[x] = "title
 Witness_CalledOff == \E x \in People : at[x] = "off"
 Witness_HostGoneRunOn == founded /\ ~conn[Host] /\ \E y \in Joiners : at[y] = "in"
 Witness_NewRunPicks == run = "new" /\ at[Host] = "in" /\ \E x \in Joiners : at[x] = "in" /\ pick[x] # NoChar
+Witness_Return == founded /\ \E x \in entered : at[x] = "loading" /\ x \notin line /\ body[x] \notin Busy
 Witness_SaveRun == run = "save" /\ at[Host] = "in" /\ \E x \in Joiners : at[x] = "in" /\ pick[x] = NoChar
 \* A joiner founded the run with the host here and not called (two minutes without a start).
 Witness_JoinerFounds == \E x \in Joiners : founded /\ entered = {x} /\ conn[Host] /\ at[Host] = "title"

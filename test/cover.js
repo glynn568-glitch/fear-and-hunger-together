@@ -8,7 +8,7 @@ const puppeteer = require('puppeteer-core');
 const ROOT = path.join(__dirname, '..');
 const PRESS = path.join(ROOT, 'dist', 'press');
 const b64 = (file) => fs.readFileSync(file).toString('base64');
-const icon = 'data:image/svg+xml;base64,' + b64(path.join(ROOT, 'tools', 'launcher', 'icon.svg'));
+const icon = 'data:image/png;base64,' + b64(path.join(ROOT, 'client', 'icon.png'));
 const fight = 'data:image/png;base64,' + b64(path.join(PRESS, 'clean-fight.png'));
 
 const page = (w, h) => `<html><body style="margin:0;width:${w}px;height:${h}px;background:#0c0908;overflow:hidden;position:relative;font-family:Georgia,'Times New Roman',serif">
@@ -26,13 +26,14 @@ const page = (w, h) => `<html><body style="margin:0;width:${w}px;height:${h}px;b
 (async () => {
     const exe = ['C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'].find((p) => fs.existsSync(p));
     const browser = await puppeteer.launch({ executablePath: exe, headless: 'new' });
-    for (const [name, w, h] of [['cover-itch', 630, 500], ['cover-github', 1280, 640]]) {
+    for (const [name, w, h, scale] of [['cover-itch', 630, 500, 2], ['cover-github', 1280, 640, 1], ['cover', 1280, 640, 900 / 1280]]) {
         const p = await browser.newPage();
-        await p.setViewport({ width: w, height: h, deviceScaleFactor: name === 'cover-itch' ? 2 : 1 });
+        await p.setViewport({ width: w, height: h, deviceScaleFactor: scale });
         await p.setContent(page(w, h));
         await new Promise((r) => setTimeout(r, 400));
         // A file held open by an image viewer is left as it is.
-        try { await p.screenshot({ path: path.join(PRESS, name + '.png') }); } catch (e) { console.log(name + ' skipped: ' + e.code); }
+        const dir = name === 'cover' ? path.join(ROOT, 'docs', 'screens') : PRESS;
+        try { await p.screenshot({ path: path.join(dir, name + '.png') }); } catch (e) { console.log(name + ' skipped: ' + e.code); }
         await p.close();
         console.log(name);
     }

@@ -1,14 +1,28 @@
 // A partner off the screen on the same map: an arrow at the screen's edge
 // points their way, with their name. On screen, or on another map: none.
-const { twoPlayers, checker, sleep, waitFor } = require('./common');
+const { twoPlayers, checker, waitFor } = require('./common');
 const { shot } = require('./lib');
 
-const pointer = (page) => page.evaluate(() => {
+// Wait for the location on the receiving machine, independently of the arrow.
+// A fixed pause could sample the previous tile or pass "no arrow" before Bo arrived.
+async function pointer(page, id, map, x, y) {
+    await waitFor(page, (id, map, x, y) => {
+        const peer = Coop.peers.get(id);
+        if (!T.onMap() || SceneManager.isSceneChanging() || !peer || peer.m !== map) return false;
+        if (map !== $gameMap.mapId()) return true;
+        const avatar = Coop.avatars.get(id);
+        return !peer.tr && peer.x === x && peer.y === y && avatar && avatar.x === x && avatar.y === y;
+    }, 8000, 'partner visible to the map renderer at ' + [map, x, y].join('/'), id, map, x, y);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+    return page.evaluate(readPointer);
+}
+
+function readPointer() {
     const el = [...document.querySelectorAll('.coop-pointer')].find((e) => e.style.display === 'block');
     if (!el) return null;
     const r = el.getBoundingClientRect(), c = Graphics._canvas.getBoundingClientRect();
     return { name: el.textContent, angle: Number(el.dataset.angle), x: r.left, y: r.top, inside: r.left >= c.left - 1 && r.left <= c.right + 1 && r.top >= c.top - 1 && r.top <= c.bottom + 1 };
-});
+}
 
 (async () => {
     const check = checker();
@@ -16,18 +30,15 @@ const pointer = (page) => page.evaluate(() => {
     try {
         s = await twoPlayers(8471);
         const { a, b } = s;
-        await sleep(800);
-        check('a partner standing beside you gets no arrow', (await pointer(a)) === null);
+        check('a partner standing beside you gets no arrow', (await pointer(a, s.idB, 1, 28, 67)) === null);
         // B goes far up the same map, out of A's view.
         await b.evaluate(() => { $gamePlayer.setThrough(true); $gamePlayer.locate(27, 40); $gamePlayer.setThrough(false); });
-        await sleep(1200);
-        const up = await pointer(a);
+        const up = await pointer(a, s.idB, 1, 27, 40);
         check('a partner off the screen above gets an arrow at the edge pointing up, named', up && up.name === 'Bo' && up.angle < -60 && up.angle > -120 && up.inside, JSON.stringify(up));
         console.log('screenshot', await shot(a, 'pointer'));
         // And to the side.
-        await b.evaluate(() => { $gamePlayer.setThrough(true); $gamePlayer.locate($gameMap.width() - 3, 67); $gamePlayer.setThrough(false); });
-        await sleep(1200);
-        const right = await pointer(a);
+        const edge = await b.evaluate(() => { $gamePlayer.setThrough(true); $gamePlayer.locate($gameMap.width() - 3, 67); $gamePlayer.setThrough(false); return $gamePlayer.x; });
+        const right = await pointer(a, s.idB, 1, edge, 67);
         check('off to the right, it points right', right && Math.abs(right.angle) < 30 && right.inside, JSON.stringify(right));
         // Partner Arrows in the game's Options, turned off there the way a player would.
         await a.evaluate(() => SceneManager.push(Scene_Options));
@@ -47,17 +58,14 @@ const pointer = (page) => page.evaluate(() => {
         console.log('screenshot', await shot(a, 'pointer-options'));
         await a.evaluate(() => SceneManager.pop());
         await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !SceneManager.isSceneChanging(), 10000, 'back on the map');
-        await sleep(1200);
-        check('with it off, a partner off the screen gets no arrow', (await pointer(a)) === null);
+        check('with it off, a partner off the screen gets no arrow', (await pointer(a, s.idB, 1, edge, 67)) === null);
         const kept = await a.evaluate(() => ({ saved: ConfigManager.makeData().coopPointer, fresh: (ConfigManager.applyData({}), ConfigManager.coopPointer) }));
         check('the choice is saved with the options, and a PC that never chose has it on', kept.saved === false && kept.fresh === true, JSON.stringify(kept));
-        await sleep(1200);
-        check('turned back on, the arrow returns', !!(await pointer(a)));
+        check('turned back on, the arrow returns', !!(await pointer(a, s.idB, 1, edge, 67)));
         // Another map: the corner list says where; no arrow.
         await b.evaluate(() => { $gamePlayer.reserveTransfer(74, 15, 22, 8, 0); });
         await waitFor(b, () => $gameMap.mapId() === 74 && T.onMap(), 30000, 'B on another map');
-        await sleep(1200);
-        check('a partner on another map gets no arrow', (await pointer(a)) === null);
+        check('a partner on another map gets no arrow', (await pointer(a, s.idB, 74)) === null);
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(s ? [s.a, s.b] : []);
     if (s) await s.close();

@@ -208,15 +208,33 @@ function balanceSwing() {
         const aSelfBefore = await a.evaluate(() => Object.keys($gameSelfSwitches._data).sort());
         await a.evaluate(() => { ConfigManager.coopHexen = true; ConfigManager.save(); });
         await waitFor(b, () => Coop.rules.hexen === true, 5000, 'joiner hears Hexen anywhere on');
+        // Most maps are tinted; closing the table puts that tint back (this map's own
+        // events tint it again a moment later, so the tints asked for are what is read).
+        await b.evaluate(() => {
+            $gameScreen.startTint([-68, -68, -34, 0], 0);
+            const tint = Game_Screen.prototype.startTint;
+            window.__tints = [];
+            window.__tint = tint;
+            Game_Screen.prototype.startTint = function (tone, duration) { window.__tints.push(tone.join()); return tint.call(this, tone, duration); };
+        });
         await b.keyboard.press('h');
         const hexPrompt = await waitFor(b, () => window.$gameMessage && $gameMessage.isChoice() && SceneManager._scene && SceneManager._scene._messageWindow && SceneManager._scene._messageWindow._choiceWindow && SceneManager._scene._messageWindow._choiceWindow.active, 5000, 'Hexen choice prompt open').then(() => true, () => false);
-        let hexOpened = false, hexClosed = false, hexMouse = null, rightClosed = false;
+        let hexOpened = false, hexClosed = false, hexMouse = null, rightClosed = false, promptHover = null;
         if (hexPrompt) {
-            await b.evaluate(() => {
-                const w = SceneManager._scene._messageWindow._choiceWindow;
-                w.select(0);
-                w.processOk();
-            });
+            // The table's question is answered with the mouse: point at "Leave", then click "Use the Hexen".
+            const item = (i) => b.evaluate((i) => {
+                const w = SceneManager._scene._messageWindow._choiceWindow, rc = w.itemRect(i), r = Graphics._canvas.getBoundingClientRect();
+                const cx = w.x + w.padding + rc.x + rc.width / 2 - w._scrollX, cy = w.y + w.padding + rc.y + rc.height / 2 - w._scrollY;
+                return { x: r.left + cx * (r.width / Graphics.width), y: r.top + cy * (r.height / Graphics.height) };
+            }, i);
+            await waitFor(b, () => SceneManager._scene._messageWindow._choiceWindow.isOpen(), 3000, 'question box open');
+            const leave = await item(2), use = await item(0);
+            await b.mouse.move(leave.x, leave.y);
+            await sleep(200);
+            promptHover = await b.evaluate(() => SceneManager._scene._messageWindow._choiceWindow.index());
+            await b.mouse.move(use.x, use.y);
+            await sleep(200);
+            await b.mouse.click(use.x, use.y);
             hexOpened = await waitFor(b, () => window.$gameSwitches && $gameSwitches.value(1210) && $gameSwitches.value(1212) && $gameSwitches.value(1213), 12000, 'Hexen table open').then(() => true, () => false);
             if (hexOpened) {
                 const pt = await b.evaluate(() => {
@@ -246,6 +264,21 @@ function balanceSwing() {
                 hexClosed = true;
             }
         }
+        const ours = () => b.errors.filter((e) => !/physical_attack_animation/.test(e));
+        const hexTint = await waitFor(b, () => window.__tints.includes('-68,-68,-34,0'), 3000, 'map tint back after Hexen').then(() => true, () => false);
+        const tints = await b.evaluate(() => { Game_Screen.prototype.startTint = window.__tint; return window.__tints; });
+        check('closing Hexen anywhere on a tinted map puts the tint back',
+            hexClosed && hexTint && ours().length === 0,
+            JSON.stringify({ hexClosed, tints, errors: ours().slice(0, 2) }));
+        await b.evaluate(() => $gameScreen.startTint([-255, -255, -255, 0], 0));
+        await b.keyboard.down('Control');
+        await b.keyboard.down('Shift');
+        await b.keyboard.press('KeyU');
+        await b.keyboard.up('Shift');
+        await b.keyboard.up('Control');
+        const unstuckLit = await waitFor(b, () => $gameScreen.tone().join() === '0,0,0,0', 3000, 'unstuck lifts a black tint').then(() => true, () => false);
+        check('unstuck lifts a black screen tint', unstuckLit && ours().length === 0,
+            JSON.stringify({ tone: await b.evaluate(() => $gameScreen.tone().join()), errors: ours().slice(0, 2) }));
         await b.evaluate(() => { SceneManager.push(Scene_Menu); });
         await waitFor(b, () => SceneManager._scene instanceof Scene_Menu && SceneManager._scene._commandWindow && SceneManager._scene._commandWindow.active, 8000, 'menu opens while Hexen on');
         const menuOn = await b.evaluate(() => {
@@ -280,6 +313,8 @@ function balanceSwing() {
         check('Hexen Table supports mouse hover selection and right-click exit',
             !!(hexMouse && hexMouse.v166 === 3 && hexMouse.cur === 'pointer' && hexMouse.offCur === '' && rightClosed),
             JSON.stringify({ hexMouse, rightClosed, hexClosed }));
+        check('the table\'s question takes the mouse: pointing picks a line, a click opens the table',
+            promptHover === 2 && hexOpened, JSON.stringify({ promptHover, hexOpened }));
         await s.close();
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(pages);

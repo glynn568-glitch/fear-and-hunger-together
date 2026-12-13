@@ -17,16 +17,14 @@ On first online host without a custom relay, the mod downloads `cloudflared` fro
 
 ### Windows
 
-1. Install through the [itch.io desktop app](https://itch.io/app) and launch from there. It also installs updates for you, and your browser's warning about unsigned downloads never comes up. Or download the Windows zip and unzip it anywhere.
+1. Install through the [itch.io desktop app](https://itch.io/app) for automatic updates, or extract the Windows ZIP from the [project page](https://phosphopho.itch.io/fear-and-hunger-together).
 2. Double-click **Fear & Hunger Together.exe** (a single ~6.3 MB standalone app; your browser opens automatically, and closing the window quits).
 3. Enter your name (bottom left), then open **Together** or choose New Game / Continue:
    - **Host online:** gives you a shareable invite link, copied automatically. With a relay server URL set in `settings.json`, you get a short 6-character **room code** (such as `K7M-2P9`) as well.
    - **Join a friend:** enter their room code or invite link (or click an invite link directly to launch and join).
    - **Lobby & Host Run Options:** pick a new run or a saved run, choose a character card (or load a save directly), toggle **Instanced loot**, **Balance changes**, or **Hexen anywhere**, and start when everyone is ready.
 
-If Chrome flags the downloaded zip, press **Ctrl+J** (or open `chrome://downloads`) and choose **Keep**.
-
-While the executable is unsigned, Windows SmartScreen may show **"Windows protected your PC"** on first run. Click **More info**, then **Run anyway**. See [docs/code-signing.md](docs/code-signing.md) for build details.
+The executable is unsigned. Windows may show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). Check the download source and [build details](docs/code-signing.md) before running it. If your antivirus detects a threat, stop and report the filename, version and detection name.
 
 ### Steam Deck and Linux
 
@@ -34,6 +32,12 @@ While the executable is unsigned, Windows SmartScreen may show **"Windows protec
 2. Install **Google Chrome**, **Chromium**, **Microsoft Edge**, or **Brave** (on Steam Deck: Desktop Mode -> **Discover**).
 3. Unzip the Linux download anywhere (for example `~/Downloads`).
 4. Run `play.sh`. To launch from Steam Game Mode, add `play.sh` as a Non-Steam Game (**Games > Add a Non-Steam Game**, or add any program and point **Target** to `play.sh`) and select the **Gamepad** controller template if inputs aren't active.
+
+## Getting back into a run
+
+Use the same player name as before. If a friend keeps playing while you **Quit to Title**, choose **Resume** in that same window (**R** or **RT**). Closing the window from the title loses that temporary return. After a dropped connection, reconnect promptly and look for **Resume last position**. The host keeps a recent checkpoint for up to 20 minutes.
+
+To go back to a bed save together, everyone returns to the title first. The host picks the save, then each friend chooses **My save** on their character card. **Join as New** starts a fresh character.
 
 ## Controls & co-op rules
 
@@ -47,7 +51,8 @@ While the executable is unsigned, Windows SmartScreen may show **"Windows protec
 | **Tab** (hold) | LT (hold) | View every player's health, hunger, equipment, and inventory. |
 | **F1** | View | Quick controls and co-op rules help. |
 | **F9** | | Network / frame lag meter. |
-| **R** at title | RT | Rejoin your active session after a crash or dropped connection. |
+| **R** at title | RT | Resume after a crash or drop. If you quit to title while friends keep playing, you can also resume in the same window. |
+| **Esc** at battle commands | B | The player choosing now can go back one choice before the round starts. |
 | **Ctrl+Shift+U** | View + Start (hold) | Unstuck helper if an in-game script or screen fade traps you. |
 | **Ctrl+Shift+B** | | Copy a scrubbed bug report (also in **Together**). |
 

@@ -243,7 +243,8 @@
 
     function safeToSave() {
         return Coop.world.live && !Coop.dead && !Coop.battle && SceneManager._scene instanceof Scene_Map
-            && !SceneManager.isSceneChanging() && !$gameMap.isEventRunning() && !$gamePlayer.isTransferring() && !$gameMessage.isBusy();
+            && !Coop.tableBusy() && !SceneManager.isSceneChanging()
+            && !$gameMap.isEventRunning() && !$gamePlayer.isTransferring() && !$gameMessage.isBusy();
     }
 
     function saveAlongside() {

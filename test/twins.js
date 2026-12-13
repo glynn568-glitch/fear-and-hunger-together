@@ -16,6 +16,108 @@ const OUT = path.join(__dirname, 'out', 'twins');
 
 // file: relative to the repo. find must occur exactly once in it.
 const TWINS = {
+    'pointer-hidden': {
+        why: 'The off-screen partner test must catch a missing arrow after the remote position actually arrives.',
+        suite: 'pointer', file: 'client/pointer.js',
+        find: "                p.el.style.display = 'block';",
+        put: "                p.el.style.display = 'none';",
+    },
+    'hidden-save-scan': {
+        why: 'A lobby update read the save index and built cards even for someone still on the map.',
+        suite: 'playback', file: 'client/lobby.js',
+        find: "        if (!box.classList.contains('open')) { lastModalNote = ''; return; }",
+        put: "",
+    },
+    // Returning to a live run, local map interactions and turn controls (12/11).
+    'saw-helper': {
+        why: 'A co-op teammate within reach was invisible to the local helper check.',
+        suite: 'playback', file: 'client/party.js',
+        find: "            if (peer) $gameSwitches.setValue(assistFlags[peer.ai], true);",
+        put: "            void peer;",
+    },
+    'lobby-reconnect-host': {
+        why: 'After a disconnect the joining page saw its call before the host saw the new ID.',
+        suite: 'lobby', file: 'test/lobby.js',
+        find: "        await waitFor(a, (id) => Coop.lobby.line.includes(id), 15000, 'Ann sees the new call', idNow);",
+        put: '',
+    },
+    'helper-dialogue': {
+        why: 'The parallel equipment event could leave the host waiting for confirmation before Quit to Title on a slow link.',
+        suite: 'playback', file: 'test/playback.js',
+        find: "        await a.keyboard.down('Enter');",
+        put: '',
+    },
+    'wheel-park': {
+        why: 'A parallel wheel left no main event running, so the next checkpoint captured a temporary UI.',
+        suite: 'playback', file: 'client/recover.js',
+        find: "if (!Coop.connected || !Coop.world.live || Coop.tableBusy()) return 0;",
+        put: "if (!Coop.connected || !Coop.world.live) return 0;",
+    },
+    'wheel-bed': {
+        why: 'Saving alongside a friend could persist the Hexen wheel without its controlling events.',
+        suite: 'playback', file: 'client/save.js',
+        find: "&& !Coop.tableBusy() && !SceneManager.isSceneChanging()",
+        put: "&& !SceneManager.isSceneChanging()",
+    },
+    'host-return-card': {
+        why: 'The retained New run pick replayed the opening instead of restoring unsaved items.',
+        suite: 'hostresume', file: 'client/lobby.js', rests: ['test/lobbylib.js', 'client/recover.js'],
+        find: "        if (cardAct === 'resume' || act === 'resume') {\n            Coop.resumeRun();",
+        put: "        if (cardAct === 'resume' || act === 'resume') {\n            if (cardAct) say('join'); else Coop.resumeRun();",
+    },
+    'host-return-footer': {
+        why: 'The host had a second misleading Rejoin button beside Resume.',
+        suite: 'hostresume', file: 'client/lobby.js', rests: ['test/lobbylib.js', 'client/recover.js'],
+        find: 'if (myChar && !resume) html +=', put: 'if (myChar) html +=',
+    },
+    'quit-resume': {
+        why: 'Quitting to title while the partner played on discarded the current character.',
+        suite: 'playback', file: 'client/recover.js',
+        find: "if (Coop.world.live && Coop.connected && !Coop.dead && !Coop.battle && !Coop.tableBusy()",
+        put: "if (false",
+    },
+    'presence-cost': {
+        why: 'Presence serialized every update even when it was too soon to send.',
+        suite: 'playback', file: 'client/presence.js',
+        find: "        if (!force && now - lastTime < 40) return;\n        const snap = snapshot();\n        const text = JSON.stringify(snap);",
+        put: "        const snap = snapshot();\n        const text = JSON.stringify(snap);\n        if (!force && now - lastTime < 40) return;",
+    },
+    'turn-name': {
+        why: 'Without the player name in the battle row a shared command list can look unresponsive to the person waiting.',
+        suite: 'battle', file: 'client/battle.js',
+        find: '        this.drawText(label, x + offset, y, space - offset);',
+        put: '',
+    },
+    'card-save': {
+        why: 'The character card silently preferred a new character over the matching save.',
+        suite: 'lobbysave', file: 'client/lobby.js',
+        find: " + matching + acts + ",
+        put: " + acts + matching + ",
+    },
+    'pad-card-focus': {
+        why: 'Redrawing a confirmation lost the focused controller button and sent navigation back to the first card.',
+        suite: 'pad', file: 'client/lobby.js',
+        find: 'if (same) same.focus();',
+        put: '',
+    },
+    'pad-confirm-stale': {
+        why: 'Resuming instead of confirming a fresh start left the next visit one click away from losing progress.',
+        suite: 'pad', file: 'client/lobby.js',
+        find: "if (L.confirm) { L.confirm = null; setWhy(''); }",
+        put: '',
+    },
+    'resume-fresh': {
+        why: 'After a dropped connection one mistaken click started a new character instead of keeping the checkpoint.',
+        suite: 'gaps', file: 'client/lobby.js',
+        find: "if (Coop.resumeLabel && Coop.resumeLabel() && (!L.confirm || L.confirm.fresh !== charId)) {",
+        put: "if (false) {",
+    },
+    'resume-pad': {
+        why: 'The lobby swallowed RT instead of resuming from the title on a gamepad.',
+        suite: 'pad', file: 'client/pad.js',
+        find: "if (box.id === 'coop-lobby' && down(RT) && box.querySelector('[data-do=resume]')) {",
+        put: "if (false) {",
+    },
     // g19 (11/22 review): someone playing alone held the hounds and the call; a bed with no world was saved alongside
     'alone-says': {
         why: '11/22: a page refused into its own game said only up, so every page took it for someone on the way in',
@@ -319,6 +421,12 @@ const TWINS = {
         suite: 'houndhold', file: 'server.js',
         find: '        if (!online) {\n',
         put: '        if (true) {\n',
+    },
+    'deck-title': {
+        why: 'A second launch selected an unrelated window by a word in its title.',
+        suite: 'deck', file: 'play.sh',
+        find: '        echo "Fear & Hunger Together is already running. Switch to its window."',
+        put: '        wmctrl -a "Fear & Hunger" || true\n        echo "Fear & Hunger Together is already running. Switch to its window."',
     },
     'second-window': {
         why: '11/22: a second start while the server was up started another server instead of saying already running',
@@ -762,6 +870,84 @@ const TWINS = {
         find: '                if (id && $gameVariables.value(166) !== id) {\n',
         put: '                if (false && id && $gameVariables.value(166) !== id) {\n',
     },
+    'hexen-ask-mouse': {
+        why: 'live playthrough 12/11: the Hexen table\'s question ("Use the Hexen", "Curse equipment", "Leave") ignored the mouse; only the table after it took it',
+        suite: 'hostrun', file: 'client/fixes.js',
+        find: '    const hexenMouse = () => hexenOpen() || hexenAsks();',
+        put: '    const hexenMouse = () => hexenOpen();',
+    },
+    'hexen-scene-ready': {
+        why: 'The menu test probed a Scene_Map before RPG Maker had constructed its choice window.',
+        suite: 'hexen', file: 'test/hexen.js',
+        find: 'SceneManager._scene._messageWindow?._choiceWindow?.isOpenAndActive() && new RegExp(pattern)',
+        put: 'SceneManager._scene._messageWindow._choiceWindow.isOpenAndActive() && new RegExp(pattern)',
+    },
+    'hexen-menu-click': {
+        why: 'Selecting the command from a script missed that the actual pause menu icon ignored the mouse.',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: "if (i >= 0 && w.commandSymbol(i) === 'coopHexen')",
+        put: 'if (false)',
+    },
+    'hexen-pause-click': {
+        why: 'A fast click on the engraved message disappeared during the pause at the end of the text.',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: '            if (message && message.pause && !message.isAnySubWindowActive()) message._waitCount = 0;',
+        put: '',
+    },
+    'hexen-delayed-click': {
+        why: 'A timed key press can expire before the table polls it, or select a different skill after the mouse moves.',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: "                hexenClick = { key: node ? 'ok' : 'cancel', node, steps: 90 };",
+        put: "                hexenClick = { key: node ? 'ok' : 'cancel', node, steps: 90 }; setTimeout(() => { hexenClick = null; }, 120);",
+    },
+    'hexen-switch-input': {
+        why: 'Closing with B while pointing at a skill left a hand cursor on the map.',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: '        if (hexenPointer && (!this.isActive() || !hexenReady())) {',
+        put: '        if (false) {',
+    },
+    'hexen-walk': {
+        why: 'live playthrough 12/11: with Hexen anywhere open the arrow keys walked him through the prison\'s west door, and the table came along without its events',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: '        return !hexenOpen() && _hexenCanMove.call(this);',
+        put: '        return _hexenCanMove.call(this);',
+    },
+    'hexen-lost-table': {
+        why: 'live playthrough 12/11: a Hexen table carried to a map with no table events held the player, keys and Esc read by nothing',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: '        if (hexenOpen() && this.isActive() && !$gameMap.isEventRunning() && !tableHere()) closeLostTable();\n',
+        put: '',
+    },
+    'hexen-fight': {
+        why: 'a fight with Hexen anywhere open: back on the map the file loaded again without its events, and the next refresh threw',
+        suite: 'hexen', file: 'client/fixes.js',
+        find: '            for (const id in pocketHexen.clones) object.events[id] = pocketHexen.clones[id];\n',
+        put: '',
+    },
+    'hexen-tint': {
+        why: 'live playthrough 12/11: closing Hexen anywhere on a tinted map crashed with "$gameScreen.startTone is not a function" (the engine calls it startTint)',
+        suite: 'hostrun', file: 'client/fixes.js',
+        find: '            $gameScreen.startTint(cur.tone, 15);',
+        put: '            $gameScreen.startTone(cur.tone, 15);',
+    },
+    'spare-vars-drift': {
+        why: 'live playthrough 12/11: every load of a prison map (the menu, a fight) numbered the bear-trap spares on from the last, and a save kept its running pages with the old numbers',
+        suite: 'traps', file: 'client/fixes.js',
+        find: '        let spare = gameVars;',
+        put: '        let spare = $dataSystem.variables.length;',
+    },
+    'spare-vars-unnamed': {
+        why: 'live playthrough 12/11: loading a save in the prisons stopped the game, Olivia_MetaControls reading the name of a spare this load never numbered',
+        suite: 'traps', file: 'client/fixes.js',
+        find: '        nameVars(id);\n        return _vaValue.call(this, id);',
+        put: '        return _vaValue.call(this, id);',
+    },
+    'unstuck-tint': {
+        why: 'the same misnamed call in Ctrl+Shift+U: unstuck on a black-tinted screen crashed instead of lifting the tint',
+        suite: 'hostrun', file: 'client/fixes.js',
+        find: '$gameScreen.startTint([0, 0, 0, 0], 30);',
+        put: '$gameScreen.startTone([0, 0, 0, 0], 30);',
+    },
     'witch-other-floor': {
         why: 'Grok 11/14, the known issue in the 0.1.20 and 0.1.21 notes: a wake on one of her floors woke the other floor\'s copy of the black witch for a partner standing there',
         suite: 'hounds', file: 'client/state.js',
@@ -958,6 +1144,18 @@ const TWINS = {
         why: 'his 10/21: a partner walking over a shaky line stopped between tiles whenever a step came late',
         suite: 'walk', file: 'client/presence.js',
         find: 'const WALK_DELAY = 200; // ms', put: 'const WALK_DELAY = 0; // ms',
+    },
+    'walk-tail': {
+        why: 'An ordered but late step could stop a partner mid-walk even when random jitter passed.',
+        suite: 'walk', file: 'client/presence.js',
+        find: '            if (left < WALK_TAIL * d) return Math.max(d * 0.375, left / WALK_TAIL);',
+        put: '',
+    },
+    'walk-restart': {
+        why: 'After a short gap we added the entire starting delay to the next step.',
+        suite: 'walk', file: 'client/presence.js',
+        find: '            } else if (!q.length && this._stopCount >= WALK_TAIL) this._walking = false;',
+        put: '            } else if (!q.length) this._walking = false;',
     },
     'snake-slip': {
         why: 'his 10/20: the Salmonsnake on map 184 moved him to map 11, away from his partner, into a fight they could not join',

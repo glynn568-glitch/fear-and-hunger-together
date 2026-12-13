@@ -77,6 +77,29 @@ const MAP = 6, ELITE = 223, ELITE_ON = 2930, CROSSBOW = 77;
             return { x: e.x, y: e.y, vx: $gameVariables.value(451), vy: $gameVariables.value(452) };
         }, CROSSBOW);
         check('the crossbow still tracks its own tile (in its own pair now)', bow.vx === bow.x && bow.vy === bow.y - 1, JSON.stringify(bow));
+        // Back from the menu the game loads the map again; a save keeps its running pages with the
+        // spares they had, so every load numbers them the same.
+        const spares = (p) => p.evaluate((c) => $dataMap.events.filter(Boolean).flatMap((ev) => ev.pages).flatMap((pg) => pg.list)
+            .filter((x) => x.code === 122 && x.parameters[3] === 3 && x.parameters[4] === 5 && x.parameters[5] === c).map((x) => x.parameters[0]).join(), CROSSBOW);
+        const before = await spares(a);
+        for (let i = 0; i < 2; i++) {
+            await a.evaluate(() => { SceneManager.push(Scene_Menu); });
+            await waitFor(a, () => SceneManager._scene instanceof Scene_Menu && SceneManager._scene._commandWindow && SceneManager._scene._commandWindow.active, 8000, 'menu open');
+            await a.evaluate(() => { SceneManager.pop(); });
+            await waitFor(a, () => SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive(), 8000, 'back on the map');
+        }
+        const after = await spares(a);
+        check('every load of the map gives its spares the same numbers', before === after && /45[12]/.test(after), JSON.stringify({ before, after }));
+        // A save from before that kept the copier running with spares past this load's (his, 12/11):
+        // the trap's own question, one of them against the elite guard's tile.
+        const old = await a.evaluate(() => {
+            const far = $dataSystem.variables.length + 8;
+            const run = new Game_Interpreter();
+            run.setup([{ code: 111, indent: 0, parameters: [1, 72, 1, far, 0] }, { code: 0, indent: 1, parameters: [] },
+                { code: 412, indent: 0, parameters: [] }, { code: 0, indent: 0, parameters: [] }]);
+            try { run.update(); return { far, ok: true }; } catch (e) { return { far, ok: false, e: String(e) }; }
+        });
+        check('a running page from an older save reads a spare this load never numbered', old.ok, JSON.stringify(old));
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(s ? [s.a, s.b] : []);
     if (s) await s.close();

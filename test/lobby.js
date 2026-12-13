@@ -226,10 +226,31 @@ async function tunnelRun(check) {
         await clickCard(b, 'join', 664);
         // The line drops while the opening plays (Grok g14): the page comes back to its call.
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map && Coop.lobby.going, 30000, 'Bo in the opening');
+        // The two clients receive the call separately. Hold the host's
+        // lobby updates in order so the guest sees its new ID first.
+        await a.evaluate((oldId) => {
+            const emit = Coop.emit, held = [];
+            Coop.emit = function (type, msg) {
+                if (type === 'lobby' && (held.length || msg.line?.some((id) => id !== oldId && id !== Coop.id))) {
+                    held.push(msg);
+                    if (held.length === 1) setTimeout(() => {
+                        Coop.emit = emit;
+                        for (const update of held) Coop.emit('lobby', update);
+                    }, 600);
+                    return;
+                }
+                return emit.apply(this, arguments);
+            };
+        }, await b.evaluate(() => Coop.id));
         const idWas = await b.evaluate(() => { const id = Coop.id; Coop._ws.close(); return id; });
-        await waitFor(b, (was) => Coop.connected && Coop.id !== was && Coop.lobby.line.indexOf(Coop.id) >= 0, 15000, 'Bo back on the line, still called', idWas).catch(() => {});
+        await waitFor(b, (was) => Coop.connected && Coop.id !== was && Coop.lobby.line.includes(Coop.id),
+            15000, 'Bo back on the line, still called', idWas);
         const idNow = await b.evaluate(() => Coop.id);
-        check('a line that drops in the opening comes back to its call', idNow !== idWas && await a.evaluate((id) => Coop.lobby.line.indexOf(id) >= 0, idNow) && await b.evaluate(() => Coop.lobby.going && !Coop.world.live), JSON.stringify({ idWas, idNow, line: await a.evaluate(() => Coop.lobby.line) }));
+        await waitFor(a, (id) => Coop.lobby.line.includes(id), 15000, 'Ann sees the new call', idNow);
+        const line = await a.evaluate(() => Coop.lobby.line.slice());
+        const opening = await b.evaluate(() => Coop.lobby.going && !Coop.world.live && Coop.lobby.line.includes(Coop.id));
+        check('a line that drops in the opening comes back to its call', idNow !== idWas && line.includes(idNow)
+            && !line.includes(idWas) && opening, JSON.stringify({ idWas, idNow, line, opening }));
         // 11/21 item 4: the opening's picker, held to the pick, on a controller (his friend plays on a Deck).
         // From here on Bo's page presses only that pad. playIn plugs it, D-pad included: the name grid is
         // walked to OK, and pressing nothing on the held picker is still the check (11/22).

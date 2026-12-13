@@ -162,18 +162,40 @@ async function grabFight(a, o, drop) {
         });
         check('unequipping a guest\'s gear mid-fight does not drop it into the owner\'s bag', unequip.owner === 0 && !unequip.equipped, JSON.stringify(unequip));
         // A: Attack -> first target.
+        await a.evaluate(() => {
+            // Record what the ordinary battle status window actually draws.
+            const w = SceneManager._scene._statusWindow, draw = w.drawText;
+            window.turnNames = [];
+            w.drawText = function (text) {
+                window.turnNames.push(String(text));
+                return draw.apply(this, arguments);
+            };
+        });
         await press(a, 'KeyZ'); await press(a, 'KeyZ'); await press(a, 'KeyZ');
         await waitFor(a, () => BattleManager.actor() && BattleManager.actor().actorId() === 3, 8000, 'input moves to the knight B owns');
         check('command input passes to the character B owns', true);
         await sleep(400);
-        const banners = { b: await b.evaluate(() => document.getElementById('coop-turn').textContent + '|' + document.getElementById('coop-turn').style.display), a: await a.evaluate(() => document.getElementById('coop-turn').textContent) };
-        check('each player is told plainly whose turn it is', /^Your turn: choose for Knight\|$/.test(banners.b) && /Waiting for Bo to choose for Knight/.test(banners.a), JSON.stringify(banners));
+        const announcement = (p) => p.evaluate(() => {
+            const el = document.getElementById('coop-turn');
+            return { text: el.textContent, width: el.getBoundingClientRect().width, role: el.getAttribute('role') };
+        });
+        const owner = await announcement(a), guest = await announcement(b);
+        check('the current controller is named in the shared status row', await a.evaluate(() =>
+            window.turnNames.includes('Knight') && window.turnNames.includes('Bo')), await a.evaluate(() => window.turnNames.slice(-12).join(' ')));
+        check('both screens announce control without a visible strip or back prompt',
+            guest.text === 'Your turn: choose for Knight' && owner.text === 'Waiting for Bo to choose for Knight'
+            && [owner, guest].every((s) => s.width <= 1 && s.role === 'status'), JSON.stringify({ owner, guest }));
         check('A is holding the bag B brought', await a.evaluate(() => $gameParty.numItems($dataItems[1]) === 3));
         // A's keys must do nothing now.
         await press(a, 'KeyZ'); await press(a, 'KeyZ');
         await sleep(300);
         st = await battle(a);
         check('A cannot act for the character B owns', st.actor === 3 && st.phase === 'input', JSON.stringify(st));
+        await press(b, 'Escape');
+        await waitFor(a, () => BattleManager.actor()?.actorId() === 1 && SceneManager._scene._actorCommandWindow.active, 8000, 'Esc returns to the owner');
+        check('the current player can still go back with Esc', (await battle(a)).actor === 1);
+        await press(a, 'KeyZ'); await press(a, 'KeyZ'); await press(a, 'KeyZ');
+        await waitFor(a, () => BattleManager.actor()?.actorId() === 3 && SceneManager._scene._actorCommandWindow.active, 8000, 'guest chooses again');
         // B: Attack -> target, through the stream.
         await press(b, 'KeyZ'); await press(b, 'KeyZ'); await press(b, 'KeyZ');
         await waitFor(a, () => BattleManager._phase !== 'input', 8000, 'keys from B finish the input phase');

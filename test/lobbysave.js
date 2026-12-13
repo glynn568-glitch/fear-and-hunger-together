@@ -74,8 +74,13 @@ const PORT = 8542;
         check('the friend sees Continue and their own save on D\'arce', !!(await lobbyState(b)).cards.find((c) => c.char === 662 && c.acts.some((x) => x.act === 'own')) && (await lobbyState(b)).cards.find((c) => c.char === 663).taken, JSON.stringify(await lobbyState(b)));
         await sleep(400);
         check('the corner list says which run, on the host\'s row', /^Ann continuing.*, Enki \| Bo choosing/.test(await hud(b)), await hud(b));
-        await clickCard(b, 'own', 662);
+        check('the matching save comes before Pick New in D-pad and Tab order',
+            await b.evaluate(() => document.querySelector('#coop-lobby .coop-card[data-char="662"] button')?.dataset.cardAct === 'own'));
+        await b.click('#coop-lobby .coop-card[data-char="662"] .card-name');
         await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled');
+        check('the card itself defaults to the matching save instead of starting over',
+            await b.evaluate(() => !Coop.lobby.rows[Coop.id].pick && Coop.lobby.mine.slot === 1));
+        if (await b.evaluate(() => !!Coop.lobby.rows[Coop.id].pick)) await clickCard(b, 'own', 662);
         check('chosen', !(await lobbyState(a)).startDisabled && await hudIs(a, /Bo D'arce/), await hud(a));
         await clickLobby(a, '[data-do=start]');
         const live = () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring() && SceneManager._scene.isActive();

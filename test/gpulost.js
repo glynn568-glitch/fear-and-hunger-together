@@ -2,7 +2,6 @@
 // now and then): every page of that browser loses its WebGL context at once and can never draw again.
 // Each page parks its place, reloads, and carries on from it without a key pressed. A third loss in
 // ten minutes stops with a message instead of reloading for ever.
-const { execSync } = require('child_process');
 const puppeteer = require('puppeteer-core');
 const { twoPlayers, checker, sleep, waitFor } = require('./common');
 const { shot, openPlayer } = require('./lib');
@@ -10,11 +9,43 @@ const CHROME = process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Applica
 const install = require('./helpers');
 
 // Ends this browser's GPU process the way the 11/24 gates saw it end (Chrome starts a new one).
-function killGpu(browser) {
-    const out = execSync(`powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter 'ParentProcessId=${browser.process().pid}' | Where-Object { $_.CommandLine -match 'type=gpu-process' } | ForEach-Object { $_.ProcessId }"`).toString();
-    const pids = out.split(/\s+/).filter(Boolean);
-    for (const pid of pids) execSync('taskkill /F /PID ' + pid, { stdio: 'ignore' });
-    return pids.length;
+async function killGpu(browser) {
+    // Only this isolated test browser's child. On Windows the graphics process
+    // can take 30 s to exit. Time the game's recovery from Chrome seeing the loss.
+    const session = await browser.target().createCDPSession();
+    try {
+        const { processInfo } = await session.send('SystemInfo.getProcessInfo');
+        const gpu = processInfo.find((p) => p.type.toLowerCase() === 'gpu');
+        if (!gpu || !Number.isInteger(gpu.id) || gpu.id <= 0 || gpu.id === browser.process().pid) throw new Error('no dedicated test GPU process');
+        const stderr = browser.process().stderr;
+        await new Promise((resolve, reject) => {
+            function onLog(chunk) {
+                if (/GPU process exited unexpectedly/.test(String(chunk))) finish();
+            }
+            function finish(error) {
+                clearTimeout(timer);
+                stderr.off('data', onLog);
+                if (error) reject(error); else resolve();
+            }
+            const timer = setTimeout(() => finish(new Error('Chrome never reported the test GPU exit')), 60000);
+            stderr.on('data', onLog);
+            try { process.kill(gpu.id); } catch (e) { finish(e); }
+        });
+    } finally { await session.detach(); }
+}
+async function crashAndWatch(browser, pages) {
+    // Install observers before the fault so an immediate reload is counted too.
+    const stop = new AbortController();
+    const nav = pages.map((p) => p.waitForNavigation({ timeout: 0, signal: stop.signal }).then(() => true, () => false));
+    let timer;
+    try {
+        await killGpu(browser);
+        timer = setTimeout(() => stop.abort(), 20000);
+        return await Promise.all(nav);
+    } finally {
+        clearTimeout(timer);
+        stop.abort();
+    }
 }
 const where = (p) => p.evaluate(() => ({ map: $gameMap.mapId(), x: $gamePlayer.x, y: $gamePlayer.y }));
 // Back in the shared world after the page reloaded itself (the reload drops the test helpers).
@@ -52,9 +83,7 @@ const printed = (p) => p.evaluate(() => { const e = document.getElementById('Err
         await a.keyboard.down('ArrowUp'); await sleep(900); await a.keyboard.up('ArrowUp'); await sleep(800);
         const wa = await where(a), wb = await where(b);
         check('A walked away from the start first', wa.y !== 67, JSON.stringify(wa));
-        const nav = [a, b].map((p) => p.waitForNavigation({ timeout: 20000 }).then(() => true, () => false));
-        check('the GPU process is found and ended', killGpu(browser) > 0);
-        const [navA, navB] = await Promise.all(nav);
+        const [navA, navB] = await crashAndWatch(browser, [a, b]);
         await back(a, 'A back in the world'); await back(b, 'B back in the world');
         check('A reloaded (the dead context is not drawn on again)', navA && (await reloads(a)) === 'reload');
         check('B reloaded too', navB && (await reloads(b)) === 'reload');
@@ -72,9 +101,8 @@ const printed = (p) => p.evaluate(() => { const e = document.getElementById('Err
         await b.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
         await waitFor(b, () => SceneManager._scene instanceof Scene_Battle && Coop.battle, 15000, 'B in a fight');
         await sleep(1500);
-        const nav2 = [a, b].map((p) => p.waitForNavigation({ timeout: 20000 }).then(() => true, () => false));
-        killGpu(browser);
-        check('both pages reload again', (await Promise.all(nav2)).every(Boolean));
+        const nav2 = await crashAndWatch(browser, [a, b]);
+        check('both pages reload again', nav2.every(Boolean) && (await reloads(a)) === 'reload' && (await reloads(b)) === 'reload');
         await back(b, 'B back on the map after losing the picture mid-fight');
         await back(a, 'A back again');
         check('B is out of the fight and on the map', await b.evaluate(() => !Coop.battle && SceneManager._scene instanceof Scene_Map));
@@ -86,7 +114,7 @@ const printed = (p) => p.evaluate(() => { const e = document.getElementById('Err
 
         // 4. A third loss inside ten minutes: no more reloading, the page says so.
         await sleep(1500);
-        killGpu(browser);
+        await killGpu(browser);
         await waitFor(a, () => !!document.getElementById('ErrorPrinter') && /keeps resetting/.test(document.getElementById('ErrorPrinter').innerText), 15000, 'A says the driver keeps resetting');
         check('third loss: A stops and says the graphics keep resetting', /keeps resetting/.test(await printed(a)));
     } catch (e) {

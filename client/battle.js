@@ -78,21 +78,52 @@
         return null;
     }
 
-    // Whose turn it is, kept on screen for as long as it is true. A fight
-    // waiting on a player who has not noticed looks exactly like a freeze.
+    // Both players see the same battle window. Keep the chooser in the
+    // existing name column, and leave single-player battles alone.
+    const _drawBattleName = Window_BattleStatus.prototype.drawActorName;
+    Window_BattleStatus.prototype.drawActorName = function (actor, x, y, width) {
+        const b = Coop.battle;
+        if (!b || b.role !== 'owner' || !b.guests.size || this !== SceneManager._scene._statusWindow
+            || !BattleManager.isInputting() || BattleManager.actor() !== actor) {
+            return _drawBattleName.apply(this, arguments);
+        }
+        const who = controller(b);
+        const name = who === Coop.id ? Coop.name : who ? peerName(who) : 'Anyone';
+        if (!name || name === actor.name()) return _drawBattleName.apply(this, arguments);
+        const size = this.contents.fontSize;
+        const space = actor.allIcons().length ? (width || 150) : this.basicAreaRect(0).width;
+        const actorWidth = this.textWidth(actor.name());
+        this.contents.fontSize = Math.round(size * 0.72);
+        const available = Math.floor(space * 0.43);
+        const letters = Array.from(name);
+        let label = name;
+        while (letters.length && this.textWidth(label) > available) {
+            letters.pop();
+            label = letters.join('') + '…';
+        }
+        const offset = Math.min(actorWidth + 10, space - this.textWidth(label) - 2);
+        this.contents.fontSize = size;
+        _drawBattleName.call(this, actor, x, y, offset - 8);
+        const color = this.contents.textColor;
+        this.contents.fontSize = Math.round(size * 0.72);
+        this.changeTextColor(this.normalColor());
+        const opacity = this.contents.paintOpacity;
+        this.contents.paintOpacity = 192;
+        this.drawText(label, x + offset, y, space - offset);
+        this.contents.paintOpacity = opacity;
+        this.changeTextColor(color);
+        this.contents.fontSize = size;
+    };
+
+    // Announce control to assistive technology without covering the game.
     const turnBox = document.createElement('div');
     turnBox.id = 'coop-turn';
-    turnBox.style.cssText = 'position:fixed;left:50%;top:1.5%;transform:translateX(-50%);z-index:57;pointer-events:none;display:none;'
-        + 'font:17px Georgia,"Times New Roman",serif;padding:5px 16px;border:1px solid #6b5a45;background:rgba(14,9,8,0.82);color:#e8dcc0;white-space:nowrap;';
+    turnBox.setAttribute('role', 'status');
+    turnBox.style.cssText = 'position:absolute;z-index:57;pointer-events:none;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;display:none;';
     (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(turnBox));
-    function showTurn(text, mine) {
-        if (!text) { turnBox.style.display = 'none'; return; }
-        const scale = Math.max(1, Math.min(2.4, (Graphics._realScale || 1) * 0.75));
-        turnBox.style.fontSize = Math.round(17 * scale) + 'px';
-        turnBox.style.color = mine ? '#f2d28a' : '#b9ad98';
-        turnBox.style.borderColor = mine ? '#b08a3c' : '#4a3c30';
+    function showTurn(text) {
+        turnBox.style.display = text ? '' : 'none';
         turnBox.textContent = text;
-        turnBox.style.display = '';
     }
 
     //=========================================================================
@@ -115,6 +146,7 @@
         const scene = SceneManager._scene;
         if (!(scene instanceof Scene_Map) || SceneManager.isSceneChanging() || !scene.isActive()) return 'not on the map';
         if (scene._fadeDuration > 0) return 'map still fading in';
+        if ($gameSwitches.value(1210)) return 'using the Hexen';
         if ($gamePlayer.isTransferring()) return 'changing maps';
         if ($gameMessage.isBusy() || ($gameMap.isEventRunning() && $gameMap._interpreter._waitMode !== 'coopFight')) return 'busy with an event';
         const leader = $gameParty.leader();
@@ -197,10 +229,10 @@
     Coop.on('to:bctl', function (msg) {
         const b = Coop.battle;
         if (!b || b.role !== 'guest' || b.owner !== msg.from) return;
-        if (msg.who === Coop.id) showTurn('Your turn: choose for ' + msg.actor, true);
-        else if (msg.who === -1) showTurn('Anyone may choose for ' + msg.actor, true);
-        else if (msg.who) showTurn(peerName(msg.who) + ' is choosing for ' + msg.actor, false);
-        else showTurn('', false);
+        if (msg.who === Coop.id) showTurn('Your turn: choose for ' + msg.actor);
+        else if (msg.who === -1) showTurn('Anyone may choose for ' + msg.actor);
+        else if (msg.who) showTurn(peerName(msg.who) + ' is choosing for ' + msg.actor);
+        else showTurn('');
     });
 
     function restoreParty(snap) {
@@ -212,7 +244,7 @@
     }
 
     function leaveSpectate() {
-        showTurn('', false);
+        showTurn('');
         Coop.battle = null;
         Coop.reportPresence(true);
     }
@@ -1163,7 +1195,7 @@
             // however long the one before it took.
             if (newTurn) b.ctlAt = Date.now();
             const who = controller(b);
-            const key = who + ':' + (BattleManager.actor() ? BattleManager.actor().actorId() : 0);
+            const key = who + ':' + turnKey;
             if (newTurn) {
                 b.turnKey = turnKey;
                 b.turnSeq = (b.turnSeq || 0) + 1;
@@ -1175,12 +1207,17 @@
                 b.ctl = key;
                 const actor = BattleManager.actor() ? BattleManager.actor().name() : '';
                 const inputting = BattleManager.isInputting() && !!BattleManager.actor();
+                this._statusWindow.refresh();
                 for (const id of b.guests.keys()) Coop.sendTo(id, 'bctl', { who: inputting ? who || -1 : 0, actor });
-                if (!inputting) showTurn('', false);
-                else if (who === Coop.id) showTurn('Your turn: choose for ' + actor, true);
-                else if (who) showTurn('Waiting for ' + peerName(who) + ' to choose for ' + actor, false);
-                else showTurn('Anyone may choose for ' + actor, true);
+                if (!inputting) showTurn('');
+                else if (who === Coop.id) showTurn('Your turn: choose for ' + actor);
+                else if (who) showTurn('Waiting for ' + peerName(who) + ' to choose for ' + actor);
+                else showTurn('Anyone may choose for ' + actor);
             }
+        } else if (b && b.role === 'owner' && b.ctl) {
+            b.ctl = '';
+            this._statusWindow.refresh();
+            showTurn('');
         }
         _sceneBattleUpdate.call(this);
     };
@@ -1226,7 +1263,7 @@
             Coop.events.sendHold(b.eventId, ev && ev._locked ? 'talk' : null, !!b.won);
         }
         Coop.battle = null;
-        showTurn('', false);
+        showTurn('');
         Coop.reportPresence(true);
     };
 

@@ -269,10 +269,37 @@
         return best;
     }
 
+    // The Bonesaw event first tries its local helpers, then checks their flags
+    // before refusing. Only fill that gap for an able party mate within reach.
+    // Leave its target, armor, infection and limb logic to the game's own event.
+    const assistFlags = { 1: 1340, 3: 1338, 4: 1336, 5: 1335, 6: 1337, 9: 1339 };
+    // HIME replaces the running command list when it displays choices.
+    let sawLists;
+    const _partySetup = Game_Interpreter.prototype.setup;
+    Game_Interpreter.prototype.setup = function (list, eventId) {
+        _partySetup.call(this, list, eventId);
+        if (!sawLists && window.$dataCommonEvents) {
+            sawLists = new Set([169, 170, 172, 173].map((id) => $dataCommonEvents[id]).filter(Boolean).map((ce) => ce.list));
+        }
+        this._coopSaw = !!sawLists && sawLists.has(list);
+    };
+    const _partyCondition = Game_Interpreter.prototype.command111;
+    Game_Interpreter.prototype.command111 = function () {
+        const p = this._params;
+        if (this._coopSaw && p[0] === 0 && p[1] === 1331 && p[2] === 1 && Coop.world.live
+            && !$gameSwitches.value(1331) && !Object.values(assistFlags).some((id) => $gameSwitches.value(id))) {
+            const peer = Coop.partyMates().find((mate) => mate.m === $gameMap.mapId() && mate.st === 'map'
+                && mate.hp > 0 && mate.assist === mate.ai && assistFlags[mate.ai]
+                && !$gameParty._actors.includes(mate.ai) && $gameMap.distance(mate.x, mate.y, $gamePlayer.x, $gamePlayer.y) <= 1);
+            if (peer) $gameSwitches.setValue(assistFlags[peer.ai], true);
+        }
+        return _partyCondition.call(this);
+    };
+
     function freeToHop() {
         const scene = SceneManager._scene;
         return scene instanceof Scene_Map && scene.isActive() && !SceneManager.isSceneChanging() && !Coop.battle && !Coop.dead
-            && !$gamePlayer.isTransferring() && !$gameMap.isEventRunning() && !$gameMessage.isBusy();
+            && !$gameSwitches.value(1210) && !$gamePlayer.isTransferring() && !$gameMap.isEventRunning() && !$gameMessage.isBusy();
     }
 
     // The leader went to another map: so does the line, onto their tile.

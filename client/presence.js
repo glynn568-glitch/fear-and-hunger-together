@@ -63,6 +63,15 @@
         return out.length ? out : undefined;
     }
 
+    // The game's helper checks use the actor's own arms and equipment. Only
+    // advertise an eligible leader, never the local copy of another player's actor.
+    const lastArm = { 1: 37, 3: 249, 4: 253, 5: 257, 6: 262, 9: 386 };
+    function canAssist(actor, state) {
+        if (!actor || state !== 'map' || !actor.isAlive() || $gameSwitches.value(1210)) return 0;
+        const id = actor.actorId();
+        return lastArm[id] && !$gameSwitches.value(lastArm[id]) && !actor.isEquipped($dataArmors[54]) ? id : 0;
+    }
+
     function snapshot() {
         const state = Coop.myState();
         if (state === 'title') {
@@ -95,6 +104,7 @@
             mhp: leader ? leader.mhp : 0,
             an: leader ? leader.name() : '',
             ai: leader ? leader.actorId() : 0,
+            assist: canAssist(leader, state),
             ini: STARTED_AS.filter((id) => $gameSwitches.value(id)),
             ps: $gameParty.size(),
             br: Coop.battle ? (Coop.battle.role === 'guest' ? 'g' : 'o') : '',
@@ -111,11 +121,12 @@
     let lastMapKey = '';
     Coop.reportPresence = function (force) {
         if (!Coop.connected) return;
+        const now = Date.now();
+        // Don't build a follower list or stringify a frame we cannot send.
+        if (!force && now - lastTime < 40) return;
         const snap = snapshot();
         const text = JSON.stringify(snap);
-        const now = Date.now();
         if (!force && text === lastSent && now - lastTime < 2000) return;
-        if (!force && now - lastTime < 40) return;
         lastSent = text;
         lastTime = now;
         snap.t = 'p';
@@ -168,6 +179,7 @@
     // (a burst after a long stall), they walk faster until caught up.
     const WALK_DELAY = 200; // ms
     const CATCH_UP = 1.5; // speed while more than two steps behind
+    const WALK_TAIL = 6; // frames at 60 Hz
     Game_CoopAvatar.prototype.update = function () {
         const q = this._steps;
         if (!this.isMoving()) {
@@ -177,13 +189,22 @@
                 this._x = s.x;
                 this._y = s.y;
                 this._walking = true;
-            } else if (!q.length) this._walking = false;
+            // A brief underrun isn't a new walk. Don't charge the initial
+            // 200 ms again when the next step is only a few frames late.
+            } else if (!q.length && this._stopCount >= WALK_TAIL) this._walking = false;
         }
         Game_Character.prototype.update.call(this);
     };
     Game_CoopAvatar.prototype.distancePerFrame = function () {
         const d = Game_Character.prototype.distancePerFrame.call(this);
-        return this._steps.length > 2 ? d * CATCH_UP : d;
+        if (this._steps.length > 2) return d * CATCH_UP;
+        // Only ease the end of the last known step. This gives a late
+        // packet a few extra frames without ever guessing the next tile.
+        if (this._walking && !this._steps.length) {
+            const left = Math.max(Math.abs(this._x - this._realX), Math.abs(this._y - this._realY));
+            if (left < WALK_TAIL * d) return Math.max(d * 0.375, left / WALK_TAIL);
+        }
+        return d;
     };
 
     Game_CoopAvatar.prototype.peer = function () {
@@ -312,7 +333,7 @@
     function freeToFollow() {
         const scene = SceneManager._scene;
         return Coop.world.live && !Coop.dead && !Coop.battle && scene instanceof Scene_Map && scene.isActive() && !SceneManager.isSceneChanging()
-            && !$gamePlayer.isTransferring() && $gameMap.mapId() !== 86 && !$gamePlayer.isTransparent() && !$gameMap.isEventRunning() && !$gameMessage.isBusy();
+            && !$gamePlayer.isTransferring() && !$gameSwitches.value(1210) && $gameMap.mapId() !== 86 && !$gamePlayer.isTransparent() && !$gameMap.isEventRunning() && !$gameMessage.isBusy();
     }
 
     function followTarget() {

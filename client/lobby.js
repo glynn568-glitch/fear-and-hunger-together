@@ -361,8 +361,9 @@
         const me = myRow();
         const myChar = charOf(me);
         const hostLockedToSave = isHost() && L.run && L.run.kind === 'save' && !L.founded;
+        const hostReturn = isHost() && L.founded && myChar && Coop.resumeLabel && Coop.resumeLabel();
         const otherByChar = {};
-        if (L.run) {
+        if (L.run && !isHost()) {
             for (const o of otherSaves()) otherByChar[o.char] = o;
         }
 
@@ -370,9 +371,12 @@
         for (const ch of CHARS) {
             const taken = takenBy(ch.id);
             const isMine = myChar === ch.id;
+            const fresh = L.confirm && L.confirm.fresh === ch.id ? 'Confirm new' : 'Join as New';
             const cls = 'coop-card' + (isMine ? ' mine' : taken ? ' taken' : '');
             let badge = 'Available';
-            if (isMine) {
+            if (isMine && hostReturn) {
+                badge = 'Your character';
+            } else if (isMine) {
                 badge = (me.pick ? 'Your pick (New)' : L.mine ? saveWords(L.mine) : 'Your pick') + (!isHost() && me.ready ? ' \u00b7 Ready' : '');
             } else if (taken) {
                 badge = 'Taken by ' + taken;
@@ -380,23 +384,25 @@
                 badge = 'Available to friends';
             }
 
-            let acts = '';
+            // Mouse, Tab and D-pad all use the first available action on the card.
+            let matching = '', acts = '';
             if (!taken) {
                 if (isHost()) {
                     if (L.founded) {
-                        if (isMine) acts += '<button class="big" data-card-act="rejoin" data-char="' + ch.id + '">Rejoin</button>';
+                        if (isMine && hostReturn) acts += '<button class="big" data-card-act="resume" data-char="' + ch.id + '">Resume</button>';
+                        else if (isMine) acts += '<button class="big" data-card-act="rejoin" data-char="' + ch.id + '">Rejoin</button>';
                         else if (!myChar) {
-                            acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">Join as New</button>';
-                            if (L.own && L.own.char === ch.id) acts += '<button data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                            acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">' + fresh + '</button>';
+                            if (L.own && L.own.char === ch.id) matching = '<button data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
                         }
                     } else if (!hostLockedToSave) {
                         acts += '<button' + (isMine ? ' class="big"' : '') + ' data-card-act="hostpick" data-char="' + ch.id + '">' + (isMine ? 'Picked' : 'Pick') + '</button>';
                     }
                 } else if (L.run) {
                     if (L.founded) {
-                        acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">Join as New</button>';
+                        acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">' + fresh + '</button>';
                         if (L.own && L.own.char === ch.id) {
-                            acts += '<button class="big" data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                            matching = '<button class="big" data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
                         }
                         const other = otherByChar[ch.id];
                         if (other && (!L.own || L.own.slot !== other.slot)) {
@@ -408,7 +414,7 @@
                         acts += '<button' + (newSel ? ' class="big"' : '') + ' data-card-act="pick" data-char="' + ch.id + '">' + (newSel ? 'Ready (New)' : 'Pick New') + '</button>';
                         if (L.own && L.own.char === ch.id) {
                             const ownSel = isMine && !me.pick && L.mine && L.mine.slot === L.own.slot;
-                            acts += '<button' + (ownSel ? ' class="big"' : '') + ' data-card-act="own" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc((ownSel ? 'Ready: ' : '') + 'My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                            matching = '<button' + (ownSel ? ' class="big"' : '') + ' data-card-act="own" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc((ownSel ? 'Ready: ' : '') + 'My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
                         }
                         const other = otherByChar[ch.id];
                         if (other && (!L.own || L.own.slot !== other.slot)) {
@@ -422,12 +428,20 @@
             html += '<div class="' + cls + '" data-char="' + ch.id + '">'
                 + '<div class="card-head"><span class="card-name">' + esc(ch.name) + '</span><span class="card-role">' + esc(ch.role) + '</span></div>'
                 + '<div class="card-badge">' + esc(badge) + '</div>'
-                + '<div class="card-acts">' + acts + '</div>'
+                + '<div class="card-acts">' + matching + acts + '</div>'
                 + '</div>';
         }
         if (html !== lastGridHtml) {
             lastGridHtml = html;
+            // The confirmation replaces the whole grid. Keep focus only if the
+            // exact action still exists. Never move it to a different character.
+            const active = grid.contains(document.activeElement) ? document.activeElement.dataset : null;
             grid.innerHTML = html;
+            if (active && active.cardAct) {
+                const same = Array.from(grid.querySelectorAll('button')).find(({ dataset: d }) =>
+                    d.cardAct === active.cardAct && d.char === active.char && d.slot === active.slot);
+                if (same) same.focus();
+            }
         }
     }
 
@@ -438,10 +452,11 @@
         const me = myRow();
         const myChar = charOf(me);
         const wait = L.run && !L.founded ? waitingOn() : [];
-        let html = '';
+        const resume = L.founded && Coop.resumeLabel && Coop.resumeLabel();
+        let html = resume ? '<button class="big" data-do="resume">' + esc(resume) + ' (' + Coop.keyName('R') + ')</button>' : '';
         if (isHost()) {
             if (L.founded) {
-                if (myChar) html += '<button class="big" data-do="joinrun">Rejoin run</button>';
+                if (myChar && !resume) html += '<button class="big" data-do="joinrun">Rejoin run</button>';
             } else {
                 const canStart = !!L.run && !!myChar && !wait.length;
                 html += '<button class="big" data-do="start"' + (canStart ? '' : ' disabled') + '>Start' + (wait.length ? ' (waiting on ' + esc(wait.join(', ')) + ')' : '') + '</button>';
@@ -459,6 +474,7 @@
         if (whyEl) {
             if (clash) whyEl.textContent = clash + ' is already taken. Pick another character.';
             else if (lastWhy) whyEl.textContent = lastWhy;
+            else if (resume) whyEl.textContent = 'Resume keeps your current character. Join as New starts over.';
             else if (L.founded) {
                 const active = inRunNames();
                 const who = active.length ? active.join(', ') : 'Another player';
@@ -478,6 +494,9 @@
 
     let lastModalNote = '';
     function render() {
+        // Everyone receives lobby messages. Only the open modal needs save
+        // previews, which can require synchronous reads from the host.
+        if (!box.classList.contains('open')) { lastModalNote = ''; return; }
         renderTop();
         renderRun();
         renderGrid();
@@ -537,6 +556,7 @@
 
     box.addEventListener('click', function (e) {
         touched();
+        if (Coop.resuming || SceneManager.isSceneChanging()) return;
         const b = e.target.closest('button');
         if (!b) {
             const card = e.target.closest('.coop-card');
@@ -575,6 +595,20 @@
         }
 
         const cardAct = b.getAttribute('data-card-act');
+        const act = b.getAttribute('data-do');
+        // The room retains the host's original pick. Sending join for it starts
+        // the opening again. Never fall back to that if a return expires.
+        if (cardAct === 'resume' || act === 'resume') {
+            Coop.resumeRun();
+            return;
+        }
+        if (cardAct === 'rejoin' || act === 'joinrun') {
+            if (!ensureName()) return;
+            setWhy('');
+            if (Coop.resumeLabel && Coop.resumeLabel()) Coop.resumeRun();
+            else say('join');
+            return;
+        }
         if (cardAct) {
             const charId = Number(b.getAttribute('data-char'));
             if (cardAct === 'hostpick') {
@@ -602,6 +636,13 @@
             } else if (cardAct === 'join') {
                 if (!ensureName()) return;
                 setWhy('');
+                if (Coop.resumeLabel && Coop.resumeLabel() && (!L.confirm || L.confirm.fresh !== charId)) {
+                    L.confirm = { fresh: charId };
+                    setWhy('Confirm new to start over, or Resume to keep your character.');
+                    renderGrid();
+                    return;
+                }
+                L.confirm = null;
                 say('claim', { pick: charId, join: true });
             } else if (cardAct === 'joinown') {
                 if (!ensureName()) return;
@@ -626,23 +667,14 @@
                     L.mine = save;
                     say('claim', { pick: 0, has: save.char, join: true });
                 }
-            } else if (cardAct === 'rejoin') {
-                if (!ensureName()) return;
-                setWhy('');
-                say('join');
             }
             return;
         }
 
-        const act = b.getAttribute('data-do');
         if (act === 'start') {
             if (!ensureName()) return;
             setWhy('');
             say('start');
-        } else if (act === 'joinrun') {
-            if (!ensureName()) return;
-            setWhy('');
-            say('join');
         } else if (act === 'unready') {
             setWhy('');
             say('ready', { on: false });
@@ -679,6 +711,7 @@
     }
     function close() {
         if (box.classList.contains('open')) {
+            if (L.confirm) { L.confirm = null; setWhy(''); }
             box.classList.remove('open');
             if (box.contains(document.activeElement)) document.activeElement.blur();
             Input.clear();

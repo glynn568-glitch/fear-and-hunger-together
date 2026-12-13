@@ -103,6 +103,26 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
         await a.keyboard.press('KeyQ');
         check('and the key again after a key is pressed', await a.evaluate(() => Coop.keyName('F')) === 'F');
 
+        await a.evaluate(() => { $gameParty.gainGold(11); SceneManager.push(Scene_GameEnd); });
+        await waitFor(a, () => SceneManager._scene instanceof Scene_GameEnd && SceneManager._scene.isActive(), 8000, 'end menu');
+        const gold = await a.evaluate(() => { SceneManager._scene.commandToTitle(); return $gameParty.gold(); });
+        await waitFor(a, () => Coop.lobby.isOpen() && !!document.querySelector('#coop-lobby [data-do=resume]'), 12000, 'resume in lobby');
+        const newPick = '#coop-lobby [data-card-act="join"][data-char="661"]';
+        await a.focus(newPick);
+        await tap(a, BTN.A);
+        const focusedPick = () => a.evaluate((sel) => document.activeElement === document.querySelector(sel)
+            && document.activeElement.textContent, newPick);
+        check('A keeps the same character focused for confirmation', await focusedPick() === 'Confirm new');
+        await tap(a, BTN.B);
+        check('B backs out without losing the selected character or the return', await focusedPick() === 'Join as New'
+            && await a.evaluate(() => !!Coop.resumeLabel() && !Coop.lobby.going));
+        await a.focus(newPick);
+        await tap(a, BTN.A);
+        await tap(a, BTN.RT);
+        await waitFor(a, () => T.onMap() && Coop.world.live, 12000, 'RT resumes through the lobby');
+        check('resuming clears the pending fresh start before the next lobby visit', await a.evaluate(() => !Coop.lobby.confirm));
+        check('RT resumes the character through the lobby', await a.evaluate(() => $gameParty.gold()) === gold);
+
         // The lobby and Together panels at the title: D-pad, A and B navigate the HTML modals cleanly.
         t = await openPlayer(s.browser, 'http://localhost:8538/?name=Cy', 'C');
         await waitFor(t, () => window.SceneManager && SceneManager._scene instanceof Scene_Title && window.Coop && Coop.connected && Coop.lobby && Coop.lobby.isOpen() && !SceneManager.isSceneChanging(), 90000, 'C in the title lobby');

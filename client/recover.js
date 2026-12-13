@@ -15,6 +15,32 @@
     const EVERY = 30000;
     let lastSent = 0;
     let offer = null; // { ageSec }
+    let atTitle = null; // A voluntary menu exit, only while this same room is still playing.
+    const clearReturn = () => { atTitle = null; };
+    Coop.tableBusy = () => $gameSwitches.value(1210) || !!(Coop._localEvents && Coop._localEvents.size);
+    const _toTitle = Scene_GameEnd.prototype.commandToTitle;
+    Scene_GameEnd.prototype.commandToTitle = function () {
+        clearReturn();
+        if (Coop.world.live && Coop.connected && !Coop.dead && !Coop.battle && !Coop.tableBusy()
+            && !$gameMap.isEventRunning() && !$gameMessage.isBusy() && !$gamePlayer.isTransferring()
+            && Coop.others().some((p) => !p.bot && p.st && p.st !== 'title')) {
+            try {
+                const blob = checkpoint();
+                atTitle = { blob, name: Coop.name, runId: Coop.world.runId, char: Coop.CHARS.find((c) => $gameSwitches.value(c.id)) };
+            } catch (e) { Coop.note('Could not keep the character for rejoining: ' + e.message); }
+        }
+        _toTitle.call(this);
+    };
+    Coop.on('runover', function () { clearReturn(); offer = null; });
+    Coop.on('offline', function () { clearReturn(); offer = null; Coop.resuming = false; });
+    Coop.on('entered', clearReturn);
+
+    function checkpoint() {
+        $gameSystem.onBeforeSave();
+        const stamp = Coop.world.saveStamp;
+        Coop.world.saveStamp = 0;
+        try { return JsonEx.stringify(DataManager.makeSaveContents()); } finally { Coop.world.saveStamp = stamp; }
+    }
 
     function safe() {
         return Coop.world.live && !Coop.dead && !Coop.battle && SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive()
@@ -24,19 +50,14 @@
     Coop.parkNow = function (anyway) {
         // anyway: a dead body sent home. The usual park is map-only, so a drop
         // cannot be used to walk back a death or a fight.
-        if (!Coop.connected || !Coop.world.live) return 0;
+        if (!Coop.connected || !Coop.world.live || Coop.tableBusy()) return 0;
         if (anyway === 'leaving') { if (Coop.dead || Coop.battle || !(SceneManager._scene instanceof Scene_Map)) return 0; }
         else if (anyway ? !Coop.dead : !safe()) return 0;
         // A number on every park, so a send-home can wait until this one is on disk
         // before the title (which is what throws a living body's park away).
         Coop._parkWait = (Coop._parkWait || 0) + 1;
         if (anyway === true) Coop._parkAck = 0;
-        $gameSystem.onBeforeSave();
-        // Not tied to a bed save: carrying on uses the world as it is now.
-        const stamp = Coop.world.saveStamp;
-        Coop.world.saveStamp = 0;
-        let json;
-        try { json = JsonEx.stringify(DataManager.makeSaveContents()); } finally { Coop.world.saveStamp = stamp; }
+        const json = checkpoint();
         Coop.send({ t: 'park', runId: Coop.world.runId, blob: json, n: Coop._parkWait });
         lastSent = Date.now();
         return Coop._parkWait;
@@ -76,7 +97,8 @@
     if (gpuBack && !(Date.now() - gpuBack.at < 120000)) gpuBack = null;
 
     Coop.on('parked', function (msg) {
-        offer = msg.has ? { ageSec: msg.ageSec } : null;
+        offer = msg.has ? { ageSec: msg.ageSec, name: Coop.name } : null;
+        if (Coop.lobby) Coop.lobby.render();
         if (gpuBack && !offer) {
             if (gpuBack.inWorld) {
                 const said = 'The graphics reset and nothing was kept. The last bed save is the safe point.';
@@ -95,7 +117,7 @@
             gpuBack = null;
             if (was) { gpuCarry = true; carryOn(); }
         }
-        if (!offer || !onTitle) { box.style.display = 'none'; return; }
+        if (!offer || !onTitle || offer.name !== Coop.name) { box.style.display = 'none'; return; }
         const mins = Math.max(1, Math.round(offer.ageSec / 60));
         const scale = Math.max(1, Math.min(2.4, (Graphics._realScale || 1) * 0.75));
         box.style.fontSize = Math.round(17 * scale) + 'px';
@@ -114,23 +136,46 @@
     Scene_Title.prototype.terminate = function () {
         _titleEnd.call(this);
         offer = null;
+        Coop.resuming = false;
+        clearReturn();
     };
 
-    let carryAsked = false;
+    Coop.resuming = false;
     let gpuCarry = false;
+    function localReturn() {
+        const l = Coop.lobby;
+        return atTitle && atTitle.name === Coop.name && l && l.founded && l.run && l.run.runId === atTitle.runId ? atTitle : null;
+    }
+    Coop.resumeLabel = function () {
+        const back = localReturn();
+        if (back) return 'Resume ' + (back.char ? back.char.name : 'character');
+        return offer && offer.name === Coop.name ? 'Resume last position' : '';
+    };
+    Coop.resumeRun = carryOn;
     function carryOn() {
-        if (!offer) return;
-        if (!(SceneManager._scene instanceof Scene_Title) || SceneManager.isSceneChanging()) return;
+        if (!(SceneManager._scene instanceof Scene_Title) || SceneManager.isSceneChanging() || !Coop.connected) return;
+        if (Coop.lobby && (Coop.lobby.going || Coop.lobby.line.includes(Coop.id))) return;
+        const back = localReturn();
+        if (back) {
+            if (back.char && Coop.others().some((p) => p.st !== 'title' && p.ini && p.ini.includes(back.char.id))) {
+                Coop.toast('That character is already in the run.', 4000);
+                return;
+            }
+            clearReturn();
+            restore({ blob: back.blob, local: true });
+            return;
+        }
+        if (!offer || offer.name !== Coop.name) return;
         offer = null;
-        carryAsked = true;
+        Coop.resuming = true;
         box.style.display = 'none';
         Coop.send({ t: 'park!' });
     }
     document.addEventListener('keydown', function (e) {
-        if (e.code !== 'KeyR' || e.repeat || e.ctrlKey || e.altKey || e.metaKey || !offer) return;
+        if (e.code !== 'KeyR' || e.repeat || e.ctrlKey || e.altKey || e.metaKey || !Coop.resumeLabel()) return;
         if (e.target && /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
         carryOn();
-    });
+    }, true);
     // The title takes a click. This line did not, so a mouse could only Continue the last bed (11/22).
     box.addEventListener('click', carryOn);
 
@@ -141,18 +186,19 @@
         if (Coop.toast) Coop.toast(said, 9000);
     });
 
-    Coop.on('parkdata', function (msg) {
+    Coop.on('parkdata', restore);
+    function restore(msg) {
         const scene = SceneManager._scene;
-        if (!(scene instanceof Scene_Title)) return;
+        if (!(scene instanceof Scene_Title) || SceneManager.isSceneChanging()) return;
+        // The AI also requests its own park directly when it comes home.
+        if (!Coop.resuming && !(msg && msg.blob)) return;
+        Coop.resuming = false;
         if (!msg || !msg.blob) {
-            if (!carryAsked) return;
-            carryAsked = false;
             const said = 'Nothing was kept from that drop. The last bed save is the safe point.';
             Coop.note(said);
             if (Coop.toast) Coop.toast(said, 8000);
             return;
         }
-        carryAsked = false;
         try {
             DataManager.createGameObjects();
             Coop.world._nextHow = 'park';
@@ -187,11 +233,11 @@
         } else if (msg.droppedAs === 'guest') {
             note = 'Carrying on. The fight you were in may have gone on without you.';
         } else {
-            note = 'Carrying on from where you dropped out.';
+            note = msg.local ? 'Back in the run.' : 'Carrying on from where you dropped out.';
         }
         if (gpuCarry) note = 'The graphics reset. ' + note;
         gpuCarry = false;
         // Said once the world has answered, so it is not talked over.
         Coop.world._resumeNote = note;
-    });
+    }
 })();

@@ -18,6 +18,16 @@ if (probe.error || !/ok/.test(probe.stdout || '')) {
 // This checkout, as WSL sees it (a worktree tests its own play.sh, not master's).
 const REPO = '/mnt/' + require('path').resolve(__dirname, '..').replace(/^([A-Za-z]):/, (m, d) => d.toLowerCase()).replace(/\\/g, '/');
 const GAME = '/mnt/d/SteamLibrary/steamapps/common/Fear & Hunger/www';
+let secondLauncher = REPO + '/play.sh';
+if (process.env.FH_TWIN) {
+    const fs = require('fs'), path = require('path');
+    const source = fs.readFileSync(path.join(__dirname, '..', 'play.sh'), 'utf8');
+    const twin = require('./twins').twinSource(process.env.FH_TWIN, 'play.sh', source);
+    if (twin !== null) {
+        fs.writeFileSync(path.join(__dirname, 'out', 'deck-relaunch.sh'), twin);
+        secondLauncher = REPO + '/test/out/deck-relaunch.sh';
+    }
+}
 const script = `
 set -e
 T=$(mktemp -d)
@@ -31,16 +41,33 @@ cat > "$T/bin/flatpak" <<'EOF'
 #!/bin/sh
 case "$1" in
   info) [ "$2" = com.google.Chrome ] && exit 0; exit 1 ;;
-  run) shift; echo "$@" > "$HOME/browser-args"
+  run) shift; echo "$@" > "$HOME/browser-args"; echo $$ >> "$HOME/browsers"
        for a in "$@"; do case "$a" in --app=*) curl -fs "\${a#--app=}" > "$HOME/page" ;; esac; done
        sleep 8; exit 0 ;;
 esac
 exit 1
 EOF
 chmod +x "$T/bin/flatpak"
+# Simulate an unrelated window with the same title and no real desktop dialogs.
+for tool in wmctrl xdotool zenity kdialog; do
+    printf '%s\\n' '#!/bin/sh' 'echo "$0 $*" >> "$HOME/desktop"' > "$T/bin/$tool"
+    chmod +x "$T/bin/$tool"
+done
 echo "FOUND $(HOME=$H ${REPO}/tools/node-linux-x64/bin/node ${REPO}/tools/find-game.js)"
 start=$(date +%s)
-HOME=$H PATH="$T/bin:/usr/bin:/bin" OS_RELEASE="$T/os-release" FH_SAVES="$T/saves" sh ${REPO}/play.sh --port=8546 > "$T/out" 2>&1 || true
+export HOME=$H PATH="$T/bin:/usr/bin:/bin" OS_RELEASE="$T/os-release" FH_SAVES="$T/saves"
+: > "$H/desktop"
+sh ${REPO}/play.sh --port=8546 > "$T/out" 2>&1 &
+first=$!
+i=0
+while [ ! -s "$H/page" ] && kill -0 "$first" 2>/dev/null && [ "$i" -lt 120 ]; do i=$((i+1)); sleep 0.1; done
+if [ -s "$H/page" ]; then
+    sh ${secondLauncher} --port=8546 > "$T/second" 2>&1 && echo "SECOND $(head -1 "$T/second")"
+    if kill -0 "$first" && kill -0 "$(head -1 "$H/browsers")" && curl -fs -o /dev/null http://localhost:8546/coop/hello; then echo "SESSION alive"; fi
+fi
+wait "$first" || true
+echo "BROWSERS $(wc -l < "$H/browsers")"
+echo "MATCHES $(grep -Ec 'wmctrl|xdotool' "$H/desktop" || true)"
 echo "TOOK $(( $(date +%s) - start ))"
 echo "ARGS $(cat "$H/browser-args" 2>/dev/null)"
 echo "PAGE $(grep -c '<title>' "$H/page" 2>/dev/null)"
@@ -58,6 +85,9 @@ check('the game window opens in Chrome installed as a Flatpak', /--app=http:\/\/
 check('full screen on SteamOS', /--start-fullscreen/.test(args));
 check('with a profile inside the Flatpak\'s own folder', args.includes('--user-data-dir=' + home + '/.var/app/com.google.Chrome/data/fh-together'));
 check('the game page loads', line('PAGE') === '1', out.slice(-600));
+check('a second launch leaves the original player and server running without focusing an unrelated window',
+    line('SESSION') === 'alive' && line('BROWSERS') === '1' && line('MATCHES') === '0'
+    && line('SECOND').includes('already running. Switch to its window.'), out.slice(-650));
 check('closing the game window stops the server and the start, so Steam sees it stopped', line('SERVER') === 'stopped' && Number(line('TOOK')) < 30, 'took ' + line('TOOK') + ' s, server ' + line('SERVER'));
 
 // The download: zipped on Windows the way tools/package.js does it, then unzipped on Linux.

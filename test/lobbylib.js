@@ -175,6 +175,23 @@ async function playIn(pages, ms, pad) {
     return done;
 }
 
+// Exercise the actual menu path, including the snapshot that a direct scene jump skips.
+async function quitToTitle(p) {
+    await p.evaluate(() => SceneManager._scene.callMenu());
+    const choose = async (type, symbol) => {
+        await waitFor(p, (type) => SceneManager._scene instanceof window[type] && SceneManager._scene._commandWindow
+            && SceneManager._scene._commandWindow.isOpenAndActive(), 8000, type + ' ready', type);
+        await p.evaluate((symbol) => {
+            const w = SceneManager._scene._commandWindow;
+            w.selectSymbol(symbol);
+            if (w.currentSymbol() !== symbol || !w.isCurrentItemEnabled()) throw new Error('Unavailable command ' + symbol);
+            w.processOk();
+        }, symbol);
+    };
+    await choose('Scene_Menu', 'gameEnd');
+    await choose('Scene_GameEnd', 'toTitle');
+    await waitFor(p, () => SceneManager._scene instanceof Scene_Title && Coop.lobby.isOpen() && Coop.lobby.founded, 15000, 'partner playing on');
+}
 const toTitle = async (p) => { await p.evaluate(() => SceneManager.goto(Scene_Title)); await waitFor(p, titleReady, 20000, p.label + ' at the title'); };
 const who = (p) => p.evaluate(() => ({ is: [661, 662, 663, 664].filter((id) => $gameSwitches.value(id)), shown: window.__shown, founded: Coop.log.some((l) => /founded the world/.test(l)) }));
 const errorsOf = async (pages) => { const out = []; for (const p of pages) out.push(...await p.evaluate(() => (window.__errs || []).splice(0))); return out; };
@@ -184,4 +201,4 @@ const menuIs = (p, lines, ms) => waitFor(p, (want) => {
     return !!w && w._list.map((c) => c.name + (c.enabled ? '' : '~')).join('|') === want;
 }, ms || 15000, 'the menu to read ' + lines.join(' / '), lines.join('|')).then(() => true, () => false);
 
-module.exports = { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, lobbyOpen, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf, plugPad, tapPad };
+module.exports = { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, lobbyOpen, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, quitToTitle, toTitle, who, errorsOf, plugPad, tapPad };

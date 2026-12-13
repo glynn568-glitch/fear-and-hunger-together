@@ -99,6 +99,10 @@
         const box = panel();
         if (box || chatOpen() || nameOpen()) releaseAll(st);
         if (box) {
+            if (box.id === 'coop-lobby' && down(RT) && box.querySelector('[data-do=resume]')) {
+                Coop.resumeRun();
+                return;
+            }
             const list = controls(box);
             const at = list.indexOf(document.activeElement);
             if (down(DOWN) || down(UP)) {

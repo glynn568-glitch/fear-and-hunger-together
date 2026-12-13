@@ -66,6 +66,44 @@ const WALKS = 4;
         check('without stopping between tiles', stalls <= 1, stalls + ' stalled frames in ' + walk.length + ' (' + paces + ')');
         check('stepping as they walk (legs moving, not sliding)', patterns >= 3 && changes >= STEPS * WALKS, patterns + ' patterns, ' + changes + ' changes');
         check('at A\'s pace', walks.every((w) => w.b > 0 && Math.abs(w.b - w.a) < 500), paces);
+
+        // Reproduce a rare packet gap without depending on random jitter.
+        // At 60 Hz a tile takes 16 frames at speed 4. The first step starts
+        // after 12 frames. Deliver the next just after it would finish.
+        const replay = await b.evaluate(() => {
+            const clock = Date.now;
+            let frame;
+            Date.now = () => Math.round(frame * 1000 / 60);
+            try {
+                function run(arrival) {
+                    const av = new Game_CoopAvatar(-1);
+                    const place = (x) => av.sync({ m: $gameMap.mapId(), x, y: 67, d: 6, sp: 4 });
+                    frame = 0;
+                    place(10);
+                    place(11);
+                    const positions = [];
+                    for (; frame < 80; frame++) {
+                        if (frame === arrival) place(12);
+                        av.update();
+                        positions.push(av._realX);
+                    }
+                    return {
+                        starts: positions.findIndex((x) => x > 10),
+                        stops: positions.filter((x, i) => x > 10 && x < 12 && x === positions[i - 1]).length,
+                        crosses: positions.findIndex((x) => x > 11),
+                        ends: positions.indexOf(12),
+                        bounded: positions.every((x, i) => x <= (i < arrival ? 11 : 12) && (!i || x >= positions[i - 1])),
+                    };
+                }
+                return { normal: run(16), late: run(32), gap: run(37), restart: run(44) };
+            } finally { Date.now = clock; }
+        });
+        const { normal, late, gap, restart } = replay;
+        check('an empty queue absorbs a four-frame delay without stopping or predicting a tile',
+            normal.starts === 12 && normal.crosses === 28 && late.stops === 0 && late.ends > 0 && late.ends <= 56
+            && Object.values(replay).every((r) => r.bounded && r.ends >= r.crosses), JSON.stringify(replay));
+        check('after a brief gap walk immediately, after a real stop buffer again',
+            gap.crosses === 37 && restart.crosses === 56, JSON.stringify({ gap, restart }));
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish(s ? [s.a, s.b] : []);
     if (s) await s.close();

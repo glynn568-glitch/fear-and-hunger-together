@@ -1,6 +1,6 @@
 # Code signing policy
 
-**Status:** not signed. An application to SignPath Foundation was declined in October 2026 (the project was new); releases are not signed, and Windows may say "Windows protected your PC" the first time (click **More info**, then **Run anyway**).
+**Windows builds are currently unsigned.** Windows may display a [SmartScreen reputation warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). Get the mod from its [itch.io page](https://phosphopho.itch.io/fear-and-hunger-together) or [GitHub releases](https://github.com/glynn568-glitch/fear-and-hunger-together/releases). If your antivirus reports a threat, stop and report the detection name, file and version.
 
 The rest of this page is the policy that would apply if signing is set up later (free code signing by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org)).
 

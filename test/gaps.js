@@ -28,6 +28,14 @@ const resumeOffer = (page) => page.evaluate(() => { const b = document.getElemen
         await a2.evaluate(install);
         await waitFor(a2, () => document.getElementById('coop-resume').style.display !== 'none', 8000, 'A is offered to carry on');
         check('back at the title, A is offered to carry on', /You dropped out a moment ago\. Press R to carry on from there\./.test((await resumeOffer(a2)).text));
+        await waitFor(a2, () => Coop.lobby.isOpen() && Coop.lobby.founded, 5000, 'live room');
+        check('the lobby offers the parked character while a partner plays on',
+            await a2.evaluate(() => !!document.querySelector('#coop-lobby [data-do=resume]')?.offsetWidth));
+        await a2.click('#coop-lobby [data-card-act=join][data-char="661"]');
+        await sleep(300);
+        check('one wrong click does not throw away the checkpoint',
+            await a2.evaluate(() => document.querySelector('#coop-lobby [data-card-act=join][data-char="661"]')?.textContent === 'Confirm new' && !Coop.lobby.going));
+        await a2.focus('#coop-lobby [data-do=resume]');
         await a2.keyboard.down('KeyR'); await sleep(120); await a2.keyboard.up('KeyR');
         await waitFor(a2, () => SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive() && Coop.world.live, 30000, 'A is back in the world');
         const back = await a2.evaluate(() => ({ x: $gamePlayer.x, y: $gamePlayer.y, items: $gameParty.numItems($dataItems[1]), party: $gameParty._actors.join(), map: $gameMap.mapId() }));

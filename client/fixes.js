@@ -154,7 +154,7 @@
         if (scene._messageWindow) { scene._messageWindow.terminateMessage(); scene._messageWindow.close(); }
         if ($gameScreen.brightness() < 255) $gameScreen.startFadeIn(30);
         const tone = $gameScreen.tone ? $gameScreen.tone() : null;
-        if (tone && tone[0] <= -200 && tone[1] <= -200 && tone[2] <= -200) $gameScreen.startTone([0, 0, 0, 0], 30);
+        if (tone && tone[0] <= -200 && tone[1] <= -200 && tone[2] <= -200) $gameScreen.startTint([0, 0, 0, 0], 30);
         if ($gamePlayer.isTransparent()) $gamePlayer.setTransparent(false);
         if (window.$gameSystem && !$gameSystem.isMenuEnabled()) $gameSystem.enableMenu();
         if (window.Coop && Coop.toast) Coop.toast('Unstuck: the running script was dropped.');
@@ -189,6 +189,9 @@
     const mouseScene = () => SceneManager._scene instanceof Scene_Title || SceneManager._scene instanceof Scene_Load;
     const hexenOpen = () => !!(SceneManager._scene instanceof Scene_Map && window.$gameSwitches && $gameSwitches.value(1210));
     const hexenReady = () => hexenOpen() && $gameSwitches.value(1212) && $gameSwitches.value(1213) && !(window.$gameMessage && $gameMessage.isBusy());
+    // The table's own question before it opens ("Use the Hexen", "Curse equipment", "Leave") takes it too (his session 12/11).
+    const hexenAsks = () => !!(SceneManager._scene instanceof Scene_Map && window.$gameMessage && $gameMessage.isChoice() && $gameMessage.choices().some((c) => /Use the Hexen/i.test(c)));
+    const hexenMouse = () => hexenOpen() || hexenAsks();
     const HEXEN_NODES = [
         [1, 241, 107], [2, 291, 133], [3, 369, 101], [4, 417, 101],
         [11, 233, 161], [12, 283, 186], [13, 409, 156], [14, 469, 138],
@@ -210,15 +213,27 @@
         }
         return best;
     }
-    const hexenPulse = {};
-    function pulseHexenKey(key) {
-        if (hexenPulse[key]) clearTimeout(hexenPulse[key]);
-        Input._currentState[key] = true;
-        hexenPulse[key] = setTimeout(function () {
-            hexenPulse[key] = 0;
-            if (Input._currentState) Input._currentState[key] = false;
-        }, 120);
+    // The parallel events poll only every few steps. Keep the clicked node
+    // until its own event reads it, even if the mouse moves or a frame stalls.
+    let hexenClick = null;
+    let hexenPointer = false;
+    function tableClick(interpreter, key) {
+        if (key !== hexenClick.key || !hexenReady() || !interpreter.isOnCurrentMap()) return false;
+        const event = $gameMap.event(interpreter.eventId());
+        const page = event && event.page();
+        if (!page || page.list !== interpreter._list || !page.conditions.switch1Valid || page.conditions.switch1Id !== 1210) return false;
+        const node = hexenClick.node;
+        // Two different events listen for OK. Only one has this node.
+        if (node && !page.list.some((c) => c.code === 111 && c.parameters[0] === 1 && c.parameters[1] === 166 && c.parameters[3] === node)) return false;
+        hexenClick = null;
+        if (node) $gameVariables.setValue(166, node);
+        return true;
     }
+    // A quick press and release between frames is triggered, but never held.
+    const _messageTriggered = Window_Message.prototype.isTriggered;
+    Window_Message.prototype.isTriggered = function () {
+        return (this.pause && TouchInput.isTriggered() && hexenOpen()) || _messageTriggered.call(this);
+    };
     const _processMapTouch = Scene_Map.prototype.processMapTouch;
     Scene_Map.prototype.processMapTouch = function () {
         if (hexenOpen()) return;
@@ -229,31 +244,58 @@
         const layer = SceneManager._scene && SceneManager._scene._windowLayer;
         return layer ? layer.children.find((w) => w instanceof Window_Selectable && w.isOpenAndActive()) : null;
     }
+    function listHit(w, event) {
+        return w.hitTest(w.canvasToLocalX(Graphics.pageToCanvasX(event.pageX)), w.canvasToLocalY(Graphics.pageToCanvasY(event.pageY)));
+    }
     function hoverList(w, event) {
         if (!w) return;
-        const i = w.hitTest(w.canvasToLocalX(Graphics.pageToCanvasX(event.pageX)), w.canvasToLocalY(Graphics.pageToCanvasY(event.pageY)));
+        const i = listHit(w, event);
         if (i >= 0 && i !== w.index() && w.isCursorMovable()) { w.select(i); SoundManager.playCursor(); }
     }
+    // Why a click on the open table did nothing. His co-op session 12/11: the skills ignored the
+    // mouse, which no run here could make happen.
+    function hexenMissed(event) {
+        if (!(window.$gameSwitches && $gameSwitches.value(1210)) || (window.$gameMessage && $gameMessage.isBusy())) return;
+        if (hexenMouse() && onPicture(event) && hexenReady()) return;
+        const t = event.target, scene = SceneManager._scene;
+        if (window.Coop && Coop.note) Coop.note('hexen: a click not taken ' + JSON.stringify({ scene: scene && scene.constructor.name, on: t && (t.id || t.tagName), sw1212: $gameSwitches.value(1212), sw1213: $gameSwitches.value(1213) }));
+    }
     TouchInput._onMouseDown = function (event) {
-        if (event.button === 0 && mouseScene() && onPicture(event)) this._onLeftButtonDown(event);
-        if (!hexenOpen() || !onPicture(event)) return;
-        if (event.button === 0) {
-            if (hexenReady()) {
-                const id = hexenHit(event);
-                if (id) { $gameVariables.setValue(166, id); pulseHexenKey('ok'); }
-            } else {
-                hoverList(activeList(), event);
-                this._onLeftButtonDown(event);
+        if (event.button === 0) hexenMissed(event);
+        if (event.button === 0 && onPicture(event) && SceneManager._scene instanceof Scene_Menu) {
+            const w = SceneManager._scene._commandWindow;
+            const i = w && w.isOpenAndActive() && !SceneManager.isSceneChanging() ? listHit(w, event) : -1;
+            if (i >= 0 && w.commandSymbol(i) === 'coopHexen') {
+                w.select(i);
+                w.processOk();
             }
+            return;
+        }
+        if (event.button === 0 && mouseScene() && onPicture(event)) this._onLeftButtonDown(event);
+        if (!hexenMouse() || !onPicture(event)) return;
+        if (hexenReady()) {
+            if (hexenClick) return;
+            const node = event.button === 0 && hexenHit(event);
+            if (node || event.button === 2) {
+                hexenClick = { key: node ? 'ok' : 'cancel', node, steps: 90 };
+                Graphics._canvas.style.cursor = '';
+                hexenPointer = false;
+            }
+        } else if (event.button === 0) {
+            const message = SceneManager._scene._messageWindow;
+            if (message && message.pause && !message.isAnySubWindowActive()) message._waitCount = 0;
+            hoverList(activeList(), event);
+            this._onLeftButtonDown(event);
         } else if (event.button === 2) {
-            if (hexenReady()) pulseHexenKey('cancel');
-            else this._onRightButtonDown(event);
+            this._onRightButtonDown(event);
         }
     };
     TouchInput._onMouseMove = function (event) {
-        if (hexenOpen() && onPicture(event)) {
+        if (hexenMouse() && onPicture(event)) {
+            if (hexenClick) return;
             if (hexenReady()) {
                 const id = hexenHit(event);
+                hexenPointer = !!id;
                 if (Graphics._canvas) Graphics._canvas.style.cursor = id ? 'pointer' : '';
                 if (id && $gameVariables.value(166) !== id) {
                     $gameVariables.setValue(166, id);
@@ -305,6 +347,28 @@
         }) || null;
     }
 
+    // Whether this map has a Hexen table to run an open one: the game's own, or Hexen anywhere's.
+    const tableMaps = new WeakMap();
+    function tableHere() {
+        if (pocketHexen && pocketHexen.ids.length) return pocketHexen.mapId === $gameMap.mapId();
+        if (!tableMaps.has($dataMap)) tableMaps.set($dataMap, !!existingHexenOpener());
+        return tableMaps.get($dataMap);
+    }
+    // A table on screen with no table on the map closes the way its own Esc closes it. His session
+    // 12/11: he walked off the map with Hexen anywhere open, and the table came along without the
+    // events that read its keys, and held him there.
+    function closeLostTable() {
+        for (const id of [1212, 1213, 1210]) $gameSwitches.setValue(id, false);
+        const tpls = loadHexenTemplates();
+        if (tpls) $gameMap._interpreter.setup(tpls[1].pages[1].list.filter((c) => c.code !== 123), 0);
+    }
+    // With a table open the arrow keys move its cursor. They walked the character too, behind the
+    // table and through a door to another map (the same session).
+    const _hexenCanMove = Game_Player.prototype.canMove;
+    Game_Player.prototype.canMove = function () {
+        return !hexenOpen() && _hexenCanMove.call(this);
+    };
+
     function overlayOpen() {
         if (document.querySelector('#coop-chat.open, #coop-lobby.open, #coop-together.open, #coop-setup.open')) return true;
         const help = document.getElementById('coop-help');
@@ -345,7 +409,7 @@
             delete $gameSelfSwitches._data[cur.mapId + ',' + cur.exitId + ',A'];
         }
         if (sameMap && cur.usedTable && cur.tone && cur.tone.some((v) => v !== 0) && window.$gameScreen) {
-            $gameScreen.startTone(cur.tone, 15);
+            $gameScreen.startTint(cur.tone, 15);
         }
     }
 
@@ -364,7 +428,7 @@
         const origDataLen = $dataMap.events.length;
         const origEvLen = $gameMap._events.length;
         const base = origDataLen + 1;
-        const ids = [];
+        const ids = [], clones = {};
         for (let i = 0; i < tpls.length; i++) {
             const id = base + i;
             const clone = JSON.parse(JSON.stringify(tpls[i]));
@@ -378,12 +442,12 @@
                 p.priorityType = 0;
             }
             Coop._localEvents.add(mapId + ',' + id);
-            $dataMap.events[id] = clone;
+            $dataMap.events[id] = clones[id] = clone;
             $gameMap._events[id] = new Game_Event(mapId, id);
             ids.push(id);
         }
         $gameMap.refresh();
-        pocketHexen = { mapId, ids, exitId: base + 1, origDataLen, origEvLen, tone, started: false, usedTable: false };
+        pocketHexen = { mapId, ids, clones, exitId: base + 1, origDataLen, origEvLen, tone, started: false, usedTable: false };
         $gameMap._events[base].start();
         return true;
     };
@@ -391,15 +455,19 @@
     const _hexenMapUpdate = Scene_Map.prototype.update;
     Scene_Map.prototype.update = function () {
         _hexenMapUpdate.call(this);
+        // Don't keep a click if a modded table has no matching reader.
+        if (hexenClick && (!this.isActive() || !hexenReady() || --hexenClick.steps <= 0)) hexenClick = null;
+        if (hexenPointer && (!this.isActive() || !hexenReady())) {
+            hexenPointer = false;
+            Graphics._canvas.style.cursor = '';
+        }
         if (pendingHexenFromMenu && this.isActive() && !SceneManager.isSceneChanging() && !(window.$gamePlayer && $gamePlayer.isTransferring())) {
             pendingHexenFromMenu = false;
             Coop.openHexen();
         }
+        if (pocketHexen && $gameMap.mapId() !== pocketHexen.mapId) cleanupPocketHexen(false);
+        if (hexenOpen() && this.isActive() && !$gameMap.isEventRunning() && !tableHere()) closeLostTable();
         if (!pocketHexen) return;
-        if (!window.$gameMap || $gameMap.mapId() !== pocketHexen.mapId) {
-            cleanupPocketHexen(false);
-            return;
-        }
         if (window.$gameSwitches && $gameSwitches.value(1210)) pocketHexen.usedTable = true;
         const active = (window.$gameSwitches && $gameSwitches.value(1210))
             || $gameMap.isEventRunning()
@@ -501,6 +569,21 @@
             if (c.code === 122 && p[0] === p[1] && p[3] === 3 && p[4] === 5 && p[5] > 0) fn(p[0], p[5]);
         }
     }
+    // The engine keeps a variable only inside the game's list, and a plugin
+    // (Olivia_MetaControls) reads the name of every variable asked for, so a
+    // spare gets a blank name. A save from before 12/11 can hold a running page
+    // whose spares this load never numbered: loading one in the prisons stopped
+    // the game on the first nameless one.
+    let gameVars = 0;
+    function nameVars(id) {
+        const names = $dataSystem.variables;
+        while (names.length <= id) names.push('');
+    }
+    const _vaValue = Game_Variables.prototype.value;
+    Game_Variables.prototype.value = function (id) {
+        nameVars(id);
+        return _vaValue.call(this, id);
+    };
     function untangleTrapVars(map) {
         const owner = trapOwners(map);
         // Only a real tangle: two events fill the same pair from two characters.
@@ -513,10 +596,11 @@
             const all = [...(writers[v] || [])].map((k) => k.split(':').map(Number));
             return all.some(([e, ch]) => ch === owner[v] && all.some(([e2, ch2]) => e2 !== e && ch2 !== ch));
         };
-        // A plugin (Olivia_MetaControls) reads every variable's name, so the spares get blank ones.
-        const names = $dataSystem.variables;
-        let spare = names.length;
-        const take = () => { names[spare] = names[spare] || ''; return spare++; };
+        // Each map numbers its spares from the end of the game's own list, the same on every
+        // load of it. Counted on from the last load, the next load got other numbers, and a
+        // save kept its running pages with the old ones (12/11).
+        let spare = gameVars;
+        const take = () => { nameVars(spare); return spare++; };
         for (const ev of map.events) {
             if (!ev || /^bearTrap/.test(ev.name)) continue;
             for (const page of ev.pages) {
@@ -589,6 +673,10 @@
     const _command111 = Game_Interpreter.prototype.command111;
     Game_Interpreter.prototype.command111 = function () {
         const p = this._params;
+        if (hexenClick && p[0] === 11 && tableClick(this, p[1])) {
+            this._branch[this._indent] = true;
+            return true;
+        }
         const actor = p[0] === 4 && p[2] === 1 && VERSES.includes(p[1]) && $gameActors.actor(p[1]);
         if (!actor) return _command111.call(this);
         this._branch[this._indent] = actor.name().toUpperCase() === String(p[3]).toUpperCase();
@@ -708,6 +796,12 @@
     const _onLoad = DataManager.onLoad;
     DataManager.onLoad = function (object) {
         _onLoad.apply(this, arguments);
+        if (object === window.$dataSystem) gameVars = object.variables.length;
+        // Back from a fight or the menu the game loads the map's file again: Hexen anywhere's
+        // events go back in, or the open table's events had no data and the next refresh threw.
+        if (object === $dataMap && pocketHexen && pocketHexen.clones && !$gamePlayer.isTransferring() && $gameMap.mapId() === pocketHexen.mapId) {
+            for (const id in pocketHexen.clones) object.events[id] = pocketHexen.clones[id];
+        }
         if (object === $dataMap && Array.isArray(object.events) && window.$dataSystem) untangleTrapVars(object);
         if (object === $dataWeapons) {
             for (const id in ON_HIT) {
