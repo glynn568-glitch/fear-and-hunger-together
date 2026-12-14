@@ -10,7 +10,7 @@ const { findGame } = require('../tools/find-game');
 const { sleep } = require('./common');
 const { latePair, put } = require('./late');
 
-const KNOWN = /physical_attack_animation|VideoFrame was garbage collected/;
+const KNOWN = /VideoFrame was garbage collected/;
 const BASE = Number(process.env.FH_BASE) || 8730;
 const PAIRS = 1; // one process per pair: run several with FH_BASE and their own lists
 const TURNS = Number(process.env.FH_TURNS) || 4;

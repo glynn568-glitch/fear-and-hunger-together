@@ -1,0 +1,11 @@
+{
+  "why": "0.2.3 audit finding: resumeFor only filtered cross-run checkpoints for bots, allowing a human to resume an old-run checkpoint into a fresh run.",
+  "code": "room.js resumeFor / world?, native/src/room.rs resume_for / world?",
+  "file": "Recovery.tla",
+  "edits": [
+    {
+      "old": "    /\\ LET allowed == disk.has /\\ (curRun = \"none\" \\/ disk.run = curRun)\n",
+      "new": "    /\\ LET allowed == disk.has\n"
+    }
+  ]
+}

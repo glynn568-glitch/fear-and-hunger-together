@@ -7,8 +7,25 @@
 // the same moment.
 //=============================================================================
 (function () {
-    const cache = { name: null, exists: {}, data: {} };
+    const cache = { name: null, exists: {}, data: {}, packed: {}, recovered: {} };
+    const warned = new Set();
     let accepted = ''; // the name the host has taken from this tab, on this line
+
+    function warnOnce(slot, text, toastMs) {
+        const key = Coop.name.toLowerCase() + ':' + slot;
+        if (warned.has(key)) return;
+        warned.add(key);
+        Coop.note(text);
+        if (Coop.toast && toastMs) Coop.toast(text, toastMs);
+    }
+
+    function validGlobal(json) {
+        if (!json) return null;
+        try {
+            const parsed = JSON.parse(json);
+            return Array.isArray(parsed) ? parsed : null;
+        } catch (e) { return null; }
+    }
 
     function base() {
         return 'coop/store/' + encodeURIComponent(Coop.name) + '/';
@@ -26,27 +43,161 @@
         if (cache.name === Coop.name) return;
         // The host refuses until it has taken the name; nameok asks then.
         if (accepted.toLowerCase() !== Coop.name.toLowerCase()) return;
-        cache.name = Coop.name;
         cache.exists = {};
         cache.data = {};
+        cache.packed = {};
+        cache.recovered = {};
         const res = Coop.fetchSync('GET', base() + 'index');
         if (res.status === 200) {
-            try { for (const key of JSON.parse(res.text)) cache.exists[key] = true; } catch (e) { /* empty index */ }
+            try {
+                for (const key of JSON.parse(res.text)) cache.exists[key] = true;
+                cache.name = Coop.name;
+            } catch (e) { /* retry the index */ }
         }
     }
 
-    const _saveToWeb = StorageManager.saveToWebStorage;
-    StorageManager.saveToWebStorage = function (savefileId, json) {
-        if (!routed(savefileId)) return _saveToWeb.call(this, savefileId, json);
-        ensureIndex();
-        const key = keyOf(savefileId);
-        const data = LZString.compressToBase64(json);
+    // A cheap check of the compressed bytes, including truncation that LZString
+    // would silently accept. Older saves have no checksum.
+    function checksum(data) {
+        let hash = 2166136261;
+        for (let i = 0; i < data.length; i++) hash = Math.imul(hash ^ data.charCodeAt(i), 16777619);
+        return hash >>> 0;
+    }
+
+    function matches(json, info) {
+        if (!json || !info) return false;
+        try {
+            const c = JsonEx.parse(json);
+            return c.system instanceof Game_System && c.party instanceof Game_Party &&
+                c.map instanceof Game_Map && c.player instanceof Game_Player &&
+                c.actors instanceof Game_Actors && c.switches instanceof Game_Switches &&
+                c.variables instanceof Game_Variables && c.screen instanceof Game_Screen &&
+                (info.coopRun == null || info.coopRun === (c.coop && c.coop.runId || '')) &&
+                (info.coopStamp == null || info.coopStamp === (c.coop && c.coop.stamp || 0));
+        } catch (e) { return false; }
+    }
+
+    function put(key, data) {
         const res = Coop.fetchSync('PUT', base() + key, data);
         if (res.status !== 204) {
             saveWhy = (res.text || '').replace(/\s+/g, ' ').trim().slice(0, 180) || ('the save was not kept (' + res.status + ')');
             throw new Error(saveWhy);
         }
         cache.exists[key] = true;
+    }
+
+    // Save the old bed and its own header together. A failed world save
+    // calls putBack outside 'saving' and must never rotate the rejected bed.
+    function keepPrevious(slot, old) {
+        if (cache.recovered[slot] || !old.info || !matches(old.file, old.info)) return;
+        const data = cache.packed[keyOf(slot)] || LZString.compressToBase64(old.file);
+        const hash = checksum(data);
+        if (old.info.coopChecksum != null && old.info.coopChecksum !== hash) return;
+        put('previous' + slot, JSON.stringify({ info: old.info, data, hash }));
+    }
+
+    // Resolve the header *before* Continue or the lobby picks a run, character
+    // or world stamp. Only protected slots need checking, once per name. Keep
+    // the compressed bytes for the engine so this costs no second download.
+    function checkBeds(json) {
+        const info = validGlobal(json);
+        if (!info) return null;
+        for (let slot = 1; slot < info.length; slot++) {
+            const key = keyOf(slot), previous = 'previous' + slot;
+            if (!info[slot] || !cache.exists[previous]) continue;
+            if (cache.exists[key]) {
+                const res = Coop.fetchSync('GET', base() + key);
+                if (res.status === 200) {
+                    const hash = info[slot].coopChecksum;
+                    if (hash == null ? matches(unpack(res.text), info[slot]) : checksum(res.text) === hash) {
+                        cache.packed[key] = res.text;
+                        continue;
+                    }
+                } else if (res.status !== 404) continue; // a connection error proves no damage
+            }
+            const res = Coop.fetchSync('GET', base() + previous);
+            if (res.status !== 200) continue;
+            let back;
+            try { back = JSON.parse(res.text); } catch (e) { /* unusable copy */ }
+            const file = back && typeof back.data === 'string' && checksum(back.data) === back.hash && unpack(back.data);
+            if (file && matches(file, back.info)) {
+                cache.recovered[slot] = true;
+                cache.data[key] = file;
+                info[slot] = back.info;
+                warnOnce(slot, 'Slot ' + slot + ' could not be read. Using the previous save from ' + new Date(back.info.timestamp).toLocaleString() + '.', 9000);
+            } else {
+                warnOnce(slot, 'Slot ' + slot + ' and its previous save could not be read.');
+                cache.data[key] = null;
+                info[slot] = null;
+            }
+        }
+        return JSON.stringify(info);
+    }
+
+    function unpack(data) {
+        try { return LZString.decompressFromBase64(data); } catch (e) { return null; }
+    }
+
+    function loadGlobal() {
+        if (cache.exists.global) {
+            const res = Coop.fetchSync('GET', base() + 'global');
+            if (res.status === 200) {
+                const checked = checkBeds(unpack(res.text));
+                if (checked !== null) {
+                    cache.packed.global = res.text;
+                    cache.data.global = checked;
+                    return checked;
+                }
+            } else if (res.status !== 404) {
+                return null;
+            }
+        }
+        if (cache.exists.previous0) {
+            const res = Coop.fetchSync('GET', base() + 'previous0');
+            if (res.status === 200) {
+                const checked = checkBeds(unpack(res.text));
+                if (checked !== null) {
+                    cache.recovered[0] = true;
+                    cache.data.global = checked;
+                    warnOnce(0, 'Save list could not be read. Using the previous copy.', 9000);
+                    return checked;
+                }
+            } else if (res.status !== 404) {
+                return null;
+            }
+        }
+        if (cache.exists.global) {
+            if (cache.exists.previous0) warnOnce(0, 'Save list and its previous copy could not be read.');
+            cache.data.global = null;
+        }
+        return null;
+    }
+
+    let writing = null;
+    const _saveToWeb = StorageManager.saveToWebStorage;
+    StorageManager.saveToWebStorage = function (savefileId, json) {
+        if (!routed(savefileId)) return _saveToWeb.call(this, savefileId, json);
+        ensureIndex();
+        const key = keyOf(savefileId);
+        const data = LZString.compressToBase64(json);
+        if (writing && writing.slot === savefileId) {
+            keepPrevious(savefileId, writing);
+            writing.checksum = checksum(data);
+        }
+        if (savefileId === 0 && writing && !cache.recovered[0] && cache.exists.global && cache.packed.global && validGlobal(cache.data.global)) {
+            put('previous0', cache.packed.global);
+        }
+        put(key, data);
+        if (savefileId === 0) {
+            cache.packed.global = data;
+            delete cache.recovered[0];
+            warned.delete(Coop.name.toLowerCase() + ':0');
+        } else if (savefileId > 0) {
+            cache.packed[key] = data;
+            delete cache.recovered[savefileId];
+            warned.delete(Coop.name.toLowerCase() + ':' + savefileId);
+            if (writing) writing.wrote = true;
+        }
         cache.data[key] = json;
     };
 
@@ -55,12 +206,15 @@
         if (!routed(savefileId)) return _loadFromWeb.call(this, savefileId);
         ensureIndex();
         const key = keyOf(savefileId);
+        if (key in cache.data) return cache.data[key];
+        if (savefileId === 0) return loadGlobal();
         if (!cache.exists[key]) return null;
-        if (cache.data[key] == null) {
+        if (!(key in cache.packed)) {
             const res = Coop.fetchSync('GET', base() + key);
             if (res.status !== 200) return null;
-            cache.data[key] = LZString.decompressFromBase64(res.text);
+            cache.packed[key] = res.text;
         }
+        cache.data[key] = unpack(cache.packed[key]);
         return cache.data[key];
     };
 
@@ -68,7 +222,7 @@
     StorageManager.webStorageExists = function (savefileId) {
         if (!routed(savefileId)) return _webExists.call(this, savefileId);
         ensureIndex();
-        return !!cache.exists[keyOf(savefileId)];
+        return !!(cache.exists[keyOf(savefileId)] || cache.recovered[savefileId]);
     };
 
     const _removeWeb = StorageManager.removeWebStorage;
@@ -80,6 +234,13 @@
         ensureIndex();
         const key = keyOf(savefileId);
         Coop.fetchSync('DELETE', base() + key);
+        if (savefileId >= 0 && cache.exists['previous' + savefileId]) {
+            Coop.fetchSync('DELETE', base() + 'previous' + savefileId);
+            delete cache.exists['previous' + savefileId];
+            delete cache.recovered[savefileId];
+        }
+        warned.delete(Coop.name.toLowerCase() + ':' + savefileId);
+        delete cache.packed[key];
         delete cache.exists[key];
         delete cache.data[key];
     };
@@ -171,17 +332,28 @@
         const stamp = quiet && pending ? pending.stamp : (Coop.world.live ? Coop.now() : Date.now());
         Coop.world.saveStamp = stamp;
         before = null;
-        if (Coop.world.live && !quiet && routed(savefileId)) {
-            const info = (DataManager.loadGlobalInfo() || [])[savefileId];
-            before = { slot: savefileId, stamp, file: StorageManager.load(savefileId), info: info ? JSON.parse(JSON.stringify(info)) : null };
-        }
         saving = true;
         saveWhy = '';
         let ok = false;
         // The engine usually catches a failed write and returns false. A throw still has to be said (11/22).
-        try { ok = _saveGame.call(this, savefileId); }
+        try {
+            if (routed(savefileId)) {
+                const info = (DataManager.loadGlobalInfo() || [])[savefileId];
+                const file = StorageManager.load(savefileId);
+                if (cache.name !== Coop.name || (cache.exists.global && !('global' in cache.data)) ||
+                    (cache.exists[keyOf(savefileId)] && !(keyOf(savefileId) in cache.data))) {
+                    throw new Error('could not read the existing save');
+                }
+                writing = { slot: savefileId, stamp, file, info };
+            }
+            ok = _saveGame.call(this, savefileId);
+        }
         catch (e) { ok = false; if (!saveWhy) saveWhy = String(e && e.message || 'it did not write').slice(0, 180); }
         finally { saving = false; }
+        const old = writing;
+        writing = null;
+        if (ok && Coop.world.live && !quiet) before = old;
+        if (!ok && old && old.wrote) putBack(old);
         // AI partners share the host's browser storage: only a person's saves count.
         if (ok && !Coop.isBot) try { localStorage.setItem('fhcoop.savedAs', Coop.name); } catch (e) { /* storage blocked */ }
         if (ok && Coop.world.live && !quiet) Coop.send({ t: 'savepoint', slot: savefileId, stamp, by: Coop.name, runId: Coop.world.runId });
@@ -227,6 +399,7 @@
         const info = _makeSavefileInfo.call(this);
         info.coopRun = Coop.world.runId || '';
         info.coopStamp = Coop.world.saveStamp || 0;
+        if (writing && writing.checksum != null) info.coopChecksum = writing.checksum;
         return info;
     };
 

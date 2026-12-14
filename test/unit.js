@@ -325,16 +325,47 @@ test('room.js lobby claim, world?, ONCE dedupe, savepoint/savefail, park/park!, 
         fs.writeFileSync(path.join(tmp, 'runs', 'blocked-run'), 'not-a-dir');
         wsHost.pushJson({ t: 'savepoint', stamp: 200 });
         assert.equal(wsHost.last('savefail').stamp, 200);
+        room.runId = runId;
 
-        // park / park? / park!
-        wsJoiner.pushJson({ t: 'park', runId, blob: 'state-blob-1', n: 3 });
+        // park / park? / park! validation and cross-run isolation
+        wsJoiner.pushJson({ t: 'park', runId: '', blob: 'x', n: 1 });
+        assert.equal(wsJoiner.last('parkno').why, 'incomplete checkpoint');
+        wsJoiner.pushJson({ t: 'park', runId: 'wrong-run', blob: JSON.stringify({ coop: { runId: 'wrong-run' } }), n: 2 });
+        assert.equal(wsJoiner.last('parkno').why, 'incomplete checkpoint');
+
+        const state = { coop: { runId } };
+        for (const k of ['system', 'screen', 'timer', 'switches', 'variables', 'selfSwitches', 'actors', 'party', 'map', 'player']) state[k] = { '@': 'Game_' + k };
+        state.map._mapId = 1;
+        const blob = JSON.stringify(state);
+        wsJoiner.pushJson({ t: 'park', runId, blob, n: 3 });
         assert.equal(wsJoiner.last('parkok').n, 3);
-        wsJoiner.pushJson({ t: 'park?' });
-        assert.equal(wsJoiner.last('parked').has, true);
         wsJoiner.pushJson({ t: 'park!' });
-        assert.equal(wsJoiner.last('parkdata').blob, 'state-blob-1');
-        wsJoiner.pushJson({ t: 'park?' });
-        assert.equal(wsJoiner.last('parked').has, false);
+        assert.equal(wsJoiner.last('parkdata').blob, null);
+        wsJoiner.close();
+        const retry = createMockSocket();
+        room.accept(retry, false);
+        retry.pushJson({ t: 'name', name: 'Bo', token: 'tok-bo' });
+        retry.pushJson({ t: 'park?' });
+        assert.equal(retry.last('parked').has, true);
+        retry.pushJson({ t: 'park!' });
+        assert.equal(retry.last('parkdata').blob, blob);
+        retry.pushJson({ t: 'park?' });
+        assert.equal(retry.last('parked').has, true);
+
+        // Cross-run checkpoint is hidden and rejected when a different run is founded
+        room.runId = 'other-run-active';
+        retry.pushJson({ t: 'park?' });
+        assert.equal(retry.last('parked').has, false);
+        retry.pushJson({ t: 'park!' });
+        assert.equal(retry.last('parkdata').blob, null);
+        retry.pushJson({ t: 'world?', how: 'park', ini: [664], runId });
+        assert.equal(retry.last('worldbusy').runId, 'other-run-active');
+
+        room.runId = runId;
+        retry.pushJson({ t: 'world?', how: 'park', ini: [664], runId: room.runId });
+        retry.pushJson({ t: 'leftworld' });
+        retry.pushJson({ t: 'park?' });
+        assert.equal(retry.last('parked').has, false);
 
         room.persist();
     } finally {

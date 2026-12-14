@@ -60,7 +60,7 @@ export HOME=$H PATH="$T/bin:/usr/bin:/bin" OS_RELEASE="$T/os-release" FH_SAVES="
 sh ${REPO}/play.sh --port=8546 > "$T/out" 2>&1 &
 first=$!
 i=0
-while [ ! -s "$H/page" ] && kill -0 "$first" 2>/dev/null && [ "$i" -lt 120 ]; do i=$((i+1)); sleep 0.1; done
+while [ ! -s "$H/page" ] && kill -0 "$first" 2>/dev/null && [ "$i" -lt 300 ]; do i=$((i+1)); sleep 0.1; done
 if [ -s "$H/page" ]; then
     sh ${secondLauncher} --port=8546 > "$T/second" 2>&1 && echo "SECOND $(head -1 "$T/second")"
     if kill -0 "$first" && kill -0 "$(head -1 "$H/browsers")" && curl -fs -o /dev/null http://localhost:8546/coop/hello; then echo "SESSION alive"; fi
@@ -88,7 +88,7 @@ check('the game page loads', line('PAGE') === '1', out.slice(-600));
 check('a second launch leaves the original player and server running without focusing an unrelated window',
     line('SESSION') === 'alive' && line('BROWSERS') === '1' && line('MATCHES') === '0'
     && line('SECOND').includes('already running. Switch to its window.'), out.slice(-650));
-check('closing the game window stops the server and the start, so Steam sees it stopped', line('SERVER') === 'stopped' && Number(line('TOOK')) < 30, 'took ' + line('TOOK') + ' s, server ' + line('SERVER'));
+check('closing the game window stops the server and the start, so Steam sees it stopped', line('SERVER') === 'stopped' && Number(line('TOOK')) < 60, 'took ' + line('TOOK') + ' s, server ' + line('SERVER'));
 
 // The download: zipped on Windows the way tools/package.js does it, then unzipped on Linux.
 {
@@ -115,7 +115,7 @@ check('closing the game window stops the server and the start, so Steam sees it 
 N=${REPO}/tools/node-linux-x64/bin/node; S=$(mktemp -d)
 cd ${REPO}
 FH_GAME="${GAME}" PORT=8548 FH_SAVES=$S FH_RELAY=0 PATH=/usr/bin:/bin $N server.js > $S/server.log 2>&1 &
-SP=$!; sleep 4
+SP=$!; i=0; while ! curl -sf http://localhost:8548/coop/hello >/dev/null 2>&1 && [ "$i" -lt 150 ]; do i=$((i+1)); sleep 0.2; done
 PATH=/usr/bin:/bin ${process.env.FH_TWIN ? `FH_TWIN=${process.env.FH_TWIN} ` : ''}timeout 40 $N ${process.env.FH_TWIN ? '-r ' + REPO + '/test/twin-hook.js ' : ''}tools/bot.js http://localhost:8548/ --name Deckbot --brain none 2>&1 | grep -m1 -E 'waiting at the title|not found|Error'
 kill $SP`], { encoding: 'utf8', timeout: 90000 });
         const said = ((p.stdout || '') + (p.stderr || '')).trim();

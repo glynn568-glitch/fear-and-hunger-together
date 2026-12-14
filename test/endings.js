@@ -145,7 +145,7 @@ async function one(name, c, check) {
             check(name + ': a New Game after the ending is a new run', fresh.run !== run0 && !fresh.out && !fresh.s, JSON.stringify(fresh));
         }
         for (const p of [a, b]) {
-            const errs = p.errors.filter((e) => !/physical_attack_animation|VideoFrame was garbage collected/.test(e));
+            const errs = p.errors.filter((e) => !/VideoFrame was garbage collected/.test(e));
             check(name + ': ' + p.label + ' has no script errors', errs.length === 0, errs.slice(0, 3).join(' || ').slice(0, 500));
         }
     } catch (e) {

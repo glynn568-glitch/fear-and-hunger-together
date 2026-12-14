@@ -211,7 +211,7 @@ const fileInstead = (dir) => {
                 await page.evaluate(() => {
                     window.__park = [];
                     Coop.on('parkno', (m) => window.__park.push(m && m.why || ''));
-                    Coop.send({ t: 'park', n: 1, runId: Coop.world.runId, blob: 'abc' });
+                    Coop.send({ t: 'park', n: 1, runId: Coop.world.runId, blob: JsonEx.stringify(DataManager.makeSaveContents()) });
                 });
                 const parked = await quiet(page, () => window.__park.length > 0, 8000, 'parkno');
                 const why = parked ? await page.evaluate(() => window.__park.join(' | ')) : '';

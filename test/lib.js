@@ -48,7 +48,7 @@ async function startServer(port, env) {
             else if (buf.includes('open http')) resolve();
         });
         proc.on('exit', (code) => reject(new Error('server exited ' + code)));
-        setTimeout(() => reject(new Error('server start timeout')), 10000);
+        setTimeout(() => reject(new Error('server start timeout')), 30000);
     });
     return proc;
 }

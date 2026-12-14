@@ -7,9 +7,8 @@
 // parked on the host. If they then vanish without saying goodbye, the title
 // screen offers to carry on from that point for the next twenty minutes.
 //
-// It is not a save. It is thrown away when the player returns to the title
-// on purpose, and when they drop out during a fight or while dead, so it
-// cannot be used to walk back a death or a bad battle.
+// Quitting to the title deliberately clears it. A drop while dead or
+// fighting carries that consequence into the next session.
 //=============================================================================
 (function () {
     const EVERY = 30000;
@@ -57,9 +56,16 @@
         // before the title (which is what throws a living body's park away).
         Coop._parkWait = (Coop._parkWait || 0) + 1;
         if (anyway === true) Coop._parkAck = 0;
-        const json = checkpoint();
-        Coop.send({ t: 'park', runId: Coop.world.runId, blob: json, n: Coop._parkWait });
+        // A transient serialization failure must not stop the map update or
+        // retry a full snapshot every frame.
         lastSent = Date.now();
+        let json;
+        try { json = checkpoint(); }
+        catch (e) {
+            Coop.emit('parkno', { why: String(e && e.message || e) });
+            return 0;
+        }
+        Coop.send({ t: 'park', runId: Coop.world.runId, blob: json, n: Coop._parkWait });
         return Coop._parkWait;
     };
     // The host has this park on disk. A dead send-home waits for that before the page closes.
@@ -161,7 +167,6 @@
                 Coop.toast('That character is already in the run.', 4000);
                 return;
             }
-            clearReturn();
             restore({ blob: back.blob, local: true });
             return;
         }
@@ -181,7 +186,7 @@
 
     // The park did not write. Said here, on this PC, not only in the host's log.
     Coop.on('parkno', function (msg) {
-        const said = 'Your place could not be kept. The last bed save is the safe point.';
+        const said = 'Checkpoint failed. Try Resume if available, or Continue from a bed save.';
         Coop.note(said + (msg && msg.why ? ' (' + msg.why + ')' : ''));
         if (Coop.toast) Coop.toast(said, 9000);
     });
@@ -194,19 +199,26 @@
         if (!Coop.resuming && !(msg && msg.blob)) return;
         Coop.resuming = false;
         if (!msg || !msg.blob) {
+            offer = null;
             const said = 'Nothing was kept from that drop. The last bed save is the safe point.';
             Coop.note(said);
             if (Coop.toast) Coop.toast(said, 8000);
+            if (Coop.lobby) Coop.lobby.render();
             return;
         }
         try {
             DataManager.createGameObjects();
             Coop.world._nextHow = 'park';
             DataManager.extractSaveContents(JsonEx.parse(msg.blob));
+            if (msg.local) clearReturn();
         } catch (e) {
-            console.error('[coop] could not carry on from the parked state', e);
-            Coop.toast('That could not be loaded. Use Continue instead.');
+            Coop.world._nextHow = '';
+            if (msg.local) clearReturn();
+            Coop.note('Could not load the checkpoint: ' + e.message);
+            Coop.toast(msg.local ? 'Could not resume your character. Join as New or use Continue.' : 'Checkpoint could not load. Retry Resume or use Continue.', 8000);
             DataManager.setupNewGame();
+            if (msg.local && Coop.lobby) Coop.lobby.render();
+            if (!Coop.isBot && !msg.local) ask();
             return;
         }
         SoundManager.playLoad();
@@ -218,8 +230,7 @@
         }
         SceneManager.goto(Scene_Map);
         $gameSystem.onAfterLoad();
-        // The room let go of the park it handed over: park again at the first safe moment, as on any
-        // way in, or a second drop soon after (a fight within 30 s) would find nothing kept (11/27).
+        // Replace the handoff copy only once the restored map is safe to park.
         lastSent = 0;
         let note = '';
         if (msg.droppedAs === 'dead') {

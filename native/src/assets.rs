@@ -42,6 +42,7 @@ embedded_assets!(
     "setup.js",
     "sheet.js",
     "shim.js",
+    "skill-motion.js",
     "state.js",
     "stream.js",
     "talk.js",

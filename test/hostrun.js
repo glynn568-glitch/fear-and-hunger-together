@@ -215,7 +215,15 @@ function balanceSwing() {
             const tint = Game_Screen.prototype.startTint;
             window.__tints = [];
             window.__tint = tint;
-            Game_Screen.prototype.startTint = function (tone, duration) { window.__tints.push(tone.join()); return tint.call(this, tone, duration); };
+            let sawHexen = false;
+            Game_Screen.prototype.startTint = function (tone, duration) {
+                if (!sawHexen) {
+                    if (tone[0] <= -200 || (window.$gameSwitches && $gameSwitches.value(1210))) sawHexen = true;
+                    else return;
+                }
+                window.__tints.push(tone.join());
+                return tint.call(this, tone, duration);
+            };
         });
         await b.keyboard.press('h');
         const hexPrompt = await waitFor(b, () => window.$gameMessage && $gameMessage.isChoice() && SceneManager._scene && SceneManager._scene._messageWindow && SceneManager._scene._messageWindow._choiceWindow && SceneManager._scene._messageWindow._choiceWindow.active, 5000, 'Hexen choice prompt open').then(() => true, () => false);
@@ -264,12 +272,11 @@ function balanceSwing() {
                 hexClosed = true;
             }
         }
-        const ours = () => b.errors.filter((e) => !/physical_attack_animation/.test(e));
         const hexTint = await waitFor(b, () => window.__tints.includes('-68,-68,-34,0'), 3000, 'map tint back after Hexen').then(() => true, () => false);
         const tints = await b.evaluate(() => { Game_Screen.prototype.startTint = window.__tint; return window.__tints; });
         check('closing Hexen anywhere on a tinted map puts the tint back',
-            hexClosed && hexTint && ours().length === 0,
-            JSON.stringify({ hexClosed, tints, errors: ours().slice(0, 2) }));
+            hexClosed && hexTint && b.errors.length === 0,
+            JSON.stringify({ hexClosed, tints, errors: b.errors.slice(0, 2) }));
         await b.evaluate(() => $gameScreen.startTint([-255, -255, -255, 0], 0));
         await b.keyboard.down('Control');
         await b.keyboard.down('Shift');
@@ -277,8 +284,8 @@ function balanceSwing() {
         await b.keyboard.up('Shift');
         await b.keyboard.up('Control');
         const unstuckLit = await waitFor(b, () => $gameScreen.tone().join() === '0,0,0,0', 3000, 'unstuck lifts a black tint').then(() => true, () => false);
-        check('unstuck lifts a black screen tint', unstuckLit && ours().length === 0,
-            JSON.stringify({ tone: await b.evaluate(() => $gameScreen.tone().join()), errors: ours().slice(0, 2) }));
+        check('unstuck lifts a black screen tint', unstuckLit && b.errors.length === 0,
+            JSON.stringify({ tone: await b.evaluate(() => $gameScreen.tone().join()), errors: b.errors.slice(0, 2) }));
         await b.evaluate(() => { SceneManager.push(Scene_Menu); });
         await waitFor(b, () => SceneManager._scene instanceof Scene_Menu && SceneManager._scene._commandWindow && SceneManager._scene._commandWindow.active, 8000, 'menu opens while Hexen on');
         const menuOn = await b.evaluate(() => {

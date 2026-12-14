@@ -40,7 +40,7 @@ async function link(check, port, rate, lag, label) {
         check(label + ': the owner\'s messages do not wait behind pictures', got.pings.length >= 20 && q(got.pings, 0.95) < 700 + lag, detail);
         check(label + ': the guest\'s keys reach the owner at once', keys.length >= 6 && q(keys, 1) < 300 + lag * 2, detail);
     } catch (e) { console.error(e); check(label + ': ran to the end', false); }
-    const errs = [a, b].map((p) => p.errors.filter((e) => !/physical_attack_animation/.test(e)));
+    const errs = [a, b].map((p) => p.errors);
     check(label + ': no script errors', !errs[0].length && !errs[1].length, [...errs[0], ...errs[1]].slice(0, 3).join(' || ').slice(0, 500));
     await w.close();
 }

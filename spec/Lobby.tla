@@ -26,7 +26,9 @@
    (room.js 'name': not "called"); one page per name (another tab taking a held name ends
    the hold, and the first page is then refused the name: room.js nametaken); someone who has
    been in the run under way is never offered their save of it, only saves of other runs
-   (client/lobby.js otherSaves leaves this run's out; room.js worldstale would refuse it). *)
+   (client/lobby.js otherSaves leaves this run's out; room.js worldstale would refuse it);
+   checkpoint disk staging, delivery loss, extraction failure, and cross-run checkpoint filtering
+   are formally verified in spec/recovery/Recovery.tla. *)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Host, Joiners, Partner, Chars, NoChar,
@@ -292,15 +294,21 @@ SoloStart(x, c) ==
     /\ body' = [body EXCEPT ![x] = c]
     /\ UNCHANGED <<conn, ready, away, pick, has, run, line, founded, entered>>
 
-\* A live checkpoint, after a dropped connection or a trip to the title while
-\* friends play on. Its character is abstract here. As for a solo start, Arrive
-\* checks again for a collision, even if somebody claimed it during loading.
-Resume(x, c) ==
-    /\ x \in Here \cap entered
+\* Reading a checkpoint is not a commit. While the same run continues and
+\* the checkpoint is in date, its owner may retry after a failed load. Disk
+\* replacement at the next safe park is abstracted as the same entitlement.
+CanResume(x, c) ==
+    /\ x \in entered
     /\ founded
     /\ at[x] = "title"
     /\ x \notin line
     /\ c \in Chars \ Busy
+
+\* Arrive checks for a collision again, even if somebody claimed the
+\* character during loading. Once in, no further redemption is possible.
+Resume(x, c) ==
+    /\ x \in Here
+    /\ CanResume(x, c)
     /\ at' = [at EXCEPT ![x] = "loading"]
     /\ body' = [body EXCEPT ![x] = c]
     /\ UNCHANGED <<conn, ready, away, pick, has, run, line, founded, entered>>
@@ -556,6 +564,15 @@ CalledOffIsOff ==
 DropKeepsCall ==
     [][\A x \in People : (x \in line /\ conn[x] /\ ~conn'[x] /\ line' # {}) => (x \in line' /\ CharOf(x)' = CharOf(x))]_vars
 
+\* Quit during loading, or a second drop before Arrive, must allow a
+\* retry of the same body when the line reconnects. Keep the old character
+\* in c because the page going back to the title clears body[x].
+RetryAfterInterruption ==
+    [][\A x \in entered \ line :
+         \A c \in {body[x]} :
+           (founded /\ at[x] = "loading" /\ c \in Chars \ Busy /\ at'[x] = "title")
+              => CanResume(x, c)']_vars
+
 \* ---- liveness ----
 LineMoves == \A x \in People : (x \in line) ~> (x \notin line)
 OffEnds == \A x \in People : (at[x] = "off") ~> (at[x] # "off")
@@ -574,6 +591,7 @@ Witness_CalledOff == \E x \in People : at[x] = "off"
 Witness_HostGoneRunOn == founded /\ ~conn[Host] /\ \E y \in Joiners : at[y] = "in"
 Witness_NewRunPicks == run = "new" /\ at[Host] = "in" /\ \E x \in Joiners : at[x] = "in" /\ pick[x] # NoChar
 Witness_Return == founded /\ \E x \in entered : at[x] = "loading" /\ x \notin line /\ body[x] \notin Busy
+Witness_RetryOffline == \E x \in People, c \in Chars : ~conn[x] /\ CanResume(x, c)
 Witness_SaveRun == run = "save" /\ at[Host] = "in" /\ \E x \in Joiners : at[x] = "in" /\ pick[x] = NoChar
 \* A joiner founded the run with the host here and not called (two minutes without a start).
 Witness_JoinerFounds == \E x \in Joiners : founded /\ entered = {x} /\ conn[Host] /\ at[Host] = "title"

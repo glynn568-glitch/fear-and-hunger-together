@@ -425,20 +425,13 @@ impl CdpClient {
                     "Runtime.exceptionThrown" => {
                         let details = params.get("exceptionDetails").unwrap_or(&Value::Null);
                         let ex = details.get("exception").unwrap_or(&Value::Null);
-                        let url = details.get("url").and_then(|x| x.as_str()).unwrap_or("");
-                        let stack = details.get("stackTrace").map(|x| x.to_string()).unwrap_or_default();
                         let desc = ex
                             .get("description")
                             .or_else(|| ex.get("value"))
                             .or_else(|| details.get("text"))
                             .and_then(|x| x.as_str())
                             .unwrap_or("Script error");
-                        if !url.contains("physical_attack_animation")
-                            && !stack.contains("physical_attack_animation")
-                            && !desc.contains("physical_attack_animation")
-                        {
-                            eprintln!("[bot error] {}", desc.lines().next().unwrap_or(desc));
-                        }
+                        eprintln!("[bot error] {}", desc.lines().next().unwrap_or(desc));
                     }
                     "Runtime.bindingCalled"
                         if params.get("name").and_then(|x| x.as_str()) == Some("__cdpBridge") =>

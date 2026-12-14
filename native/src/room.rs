@@ -102,6 +102,38 @@ fn home_file_in(save_dir: &Path, name: &str) -> PathBuf {
     save_dir.join("parked").join("home").join(base)
 }
 
+// Match room.js. JsonEx can encode a game object by reference.
+fn valid_checkpoint(blob: &str, run_id: &str) -> bool {
+    if run_id.is_empty() { return false; }
+    let Ok(c) = serde_json::from_str::<Value>(blob) else { return false };
+    c["coop"]["runId"].as_str() == Some(run_id)
+        && c["map"]["_mapId"].as_u64().unwrap_or(0) > 0
+        && ["system", "screen", "timer", "switches", "variables", "selfSwitches", "actors", "party", "map", "player"]
+            .iter().all(|k| c[*k]["@"].is_string() || c[*k]["@r"].is_i64())
+}
+
+fn write_json_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp", file.display()));
+    let result = (|| {
+        let mut out = fs::File::create(&tmp)?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        fs::rename(&tmp, file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn write_checkpoint(file: &Path, parked: &Value) -> std::io::Result<()> {
+    write_json_atomic(file, &parked.to_string())
+}
+
 pub fn read_parked_in(save_dir: &Path, name: &str, partner: bool) -> Option<Value> {
     if partner {
         if let Ok(bytes) = fs::read(home_file_in(save_dir, name)) {
@@ -874,6 +906,12 @@ impl Inner {
             for id in unnamed {
                 self.send_id(id, &json!({ "t": "decides", "on": false }));
             }
+            // The new host may have loaded before the previous host left.
+            if self.peers[&n].live && self.recall_names.is_some() {
+                if let Some(arc) = self.self_weak.upgrade() {
+                    self.maybe_recall(&arc);
+                }
+            }
         }
     }
 
@@ -979,7 +1017,7 @@ impl Inner {
             if let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(m) = v.as_object_mut() {
                     m.insert("droppedAs".to_string(), Value::String(dropped_as.to_string()));
-                    let _ = fs::write(&file, serde_json::to_string(&v).unwrap_or_default());
+                    let _ = write_checkpoint(&file, &v);
                 }
             }
         }
@@ -1003,19 +1041,21 @@ impl Inner {
                             obj.insert("droppedAs".to_string(), Value::String(s.fight));
                         }
                     }
-                    let hf = self.home_file(name);
-                    if let Some(parent) = hf.parent() {
-                        let _ = fs::create_dir_all(parent);
+                    if write_checkpoint(&self.home_file(name), &parked).is_ok() {
+                        self.unpark(name);
                     }
-                    let _ = fs::write(&hf, serde_json::to_string(&parked).unwrap_or_default());
                 }
             }
         }
-        self.unpark(name);
     }
 
-    fn read_parked(&self, name: &str, partner: bool) -> Option<Value> {
-        read_parked_in(&self.save_dir, name, partner)
+    fn resume_for(&self, peer: &Peer) -> Option<Value> {
+        if !peer.named || peer.live { return None; }
+        let bot = self.is_bot(peer);
+        let parked = read_parked_in(&self.save_dir, &peer.name, bot)?;
+        let run = parked["runId"].as_str()?;
+        if self.founded && !run.is_empty() && run != self.run_id { return None; }
+        valid_checkpoint(parked["blob"].as_str()?, run).then_some(parked)
     }
 
     fn deliver_owed(&mut self, peer_id: u8, name: &str) {
@@ -2269,6 +2309,11 @@ impl Inner {
                     self.send_id(peer_id, &json!({ "t": "worldbusy", "runId": rid }));
                     return;
                 }
+                if other && how == "park" {
+                    let rid = self.run_id.clone();
+                    self.send_id(peer_id, &json!({ "t": "worldbusy", "runId": rid }));
+                    return;
+                }
                 if self.founded && how == "load" && !msg_run_id.is_empty() && msg_run_id == self.run_id && self.entered.contains(&who) {
                     let others: Vec<String> = self
                         .peers
@@ -2391,6 +2436,9 @@ impl Inner {
                     self.lobby_reset();
                 } else if founded_now {
                     self.lobby_run = None;
+                }
+                if !self.peers[&peer_id].live && matches!(how, "new" | "load") {
+                    self.unpark(&peer_name);
                 }
                 if let Some(p) = self.peers.get_mut(&peer_id) {
                     p.lob.ready = false;
@@ -2735,23 +2783,26 @@ impl Inner {
             "park" => {
                 let p = &self.peers[&peer_id];
                 let ok_hold = p.live || self.recall_holds(&p.name, p.named);
-                let blob = msg.get("blob").and_then(|x| x.as_str());
-                if !ok_hold || !p.named || blob.map(|b| b.len() > 24 * 1024 * 1024).unwrap_or(true) {
+                if !ok_hold || !p.named {
                     return;
                 }
+                let blob = msg.get("blob").and_then(|x| x.as_str()).unwrap_or("");
                 let pname = p.name.clone();
-                let rid = msg.get("runId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let rid = msg.get("runId").and_then(|x| x.as_str()).unwrap_or("");
+                if blob.len() > 24 * 1024 * 1024 || (self.founded && rid != self.run_id) || !valid_checkpoint(blob, rid) {
+                    self.send_id(peer_id, &json!({ "t": "parkno", "why": "incomplete checkpoint" }));
+                    return;
+                }
                 let n = msg.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
                 let file = self.park_file(&pname);
-                let res = (|| -> std::io::Result<()> {
-                    if let Some(dir) = file.parent() {
-                        fs::create_dir_all(dir)?;
-                    }
-                    fs::write(&file, json!({ "at": now_ms(), "runId": rid, "blob": blob.unwrap() }).to_string())?;
-                    Ok(())
-                })();
+                let res = write_checkpoint(&file, &json!({ "at": now_ms(), "runId": rid, "blob": blob }));
                 match res {
-                    Ok(()) => self.send_id(peer_id, &json!({ "t": "parkok", "n": n })),
+                    Ok(()) => {
+                        if self.is_bot(p) {
+                            let _ = fs::remove_file(self.home_file(&pname));
+                        }
+                        self.send_id(peer_id, &json!({ "t": "parkok", "n": n }));
+                    }
                     Err(e) => {
                         let why = write_why(&e);
                         self.log(format!("park failed for {}: {}", pname, e));
@@ -2764,7 +2815,7 @@ impl Inner {
                 if !p.named {
                     return;
                 }
-                let parked = self.read_parked(&p.name, self.is_bot(p));
+                let parked = self.resume_for(p);
                 let age_sec = parked
                     .as_ref()
                     .and_then(|v| v.get("at").and_then(|x| x.as_i64()))
@@ -2773,22 +2824,13 @@ impl Inner {
                 self.send_id(peer_id, &json!({ "t": "parked", "has": parked.is_some(), "ageSec": age_sec }));
             }
             "park!" => {
-                let (named, pname, is_bot) = {
-                    let p = &self.peers[&peer_id];
-                    (p.named, p.name.clone(), self.is_bot(p))
-                };
-                let parked = if named { self.read_parked(&pname, is_bot) } else { None };
+                // Keep the original until its first safe replacement. A
+                // live peer cannot redeem it during play.
+                let parked = self.resume_for(&self.peers[&peer_id]);
                 let blob = parked.as_ref().and_then(|v| v.get("blob").cloned()).unwrap_or(Value::Null);
                 let dropped_as = parked.as_ref().and_then(|v| v.get("droppedAs").and_then(|x| x.as_str())).unwrap_or("").to_string();
                 let home = truthy(parked.as_ref().and_then(|v| v.get("home")));
                 self.send_id(peer_id, &json!({ "t": "parkdata", "blob": blob, "droppedAs": dropped_as, "home": home }));
-                if parked.is_some() {
-                    if home {
-                        let _ = fs::remove_file(self.home_file(&pname));
-                    } else {
-                        self.unpark(&pname);
-                    }
-                }
             }
             "owed" => {
                 let name = msg.get("name").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
@@ -2887,10 +2929,8 @@ impl Inner {
                 let stamp = msg.get("stamp").and_then(|x| x.as_i64()).unwrap_or(0);
                 let dir = self.run_dir(&self.run_id);
                 let res = (|| -> std::io::Result<()> {
-                    fs::create_dir_all(&dir)?;
                     let txt = serde_json::to_string(&self.world).unwrap_or_else(|_| "{}".to_string());
-                    fs::write(dir.join(format!("world@{}.json", stamp)), txt)?;
-                    Ok(())
+                    write_json_atomic(&dir.join(format!("world@{}.json", stamp)), &txt)
                 })();
                 if let Err(e) = res {
                     self.dirty = true;
@@ -3420,6 +3460,125 @@ mod tests {
         room.drop_peer(b, "dropped");
         let third = room.inner.lock().unwrap().lobby_held["bo"].gen;
         assert!(third > second, "hold generations {second} then {third}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_validation_staging_and_cross_run_isolation() {
+        let (room, dir) = test_room("checkpoint-recovery");
+        let run_id = "run-alpha-01".to_string();
+        let mut state = json!({ "coop": { "runId": run_id } });
+        for k in [
+            "system", "screen", "timer", "switches", "variables",
+            "selfSwitches", "actors", "party", "map", "player",
+        ] {
+            state[k] = json!({ "@": format!("Game_{}", k) });
+        }
+        state["map"]["_mapId"] = json!(1);
+        let blob = state.to_string();
+
+        assert!(valid_checkpoint(&blob, &run_id));
+        assert!(!valid_checkpoint(&blob, ""));
+        assert!(!valid_checkpoint(r#"{"party":{}}"#, &run_id));
+        let mut by_ref = state.clone();
+        by_ref["player"] = json!({ "@r": 2 });
+        assert!(valid_checkpoint(&by_ref.to_string(), &run_id));
+
+        let (a, mut ra) = join(&room, true);
+        let (b, mut rb) = join(&room, false);
+        room.on_text(a, r#"{"t":"name","name":"Ann","token":"ta"}"#);
+        room.on_text(b, r#"{"t":"name","name":"Bo","token":"tb"}"#);
+        room.on_text(a, r#"{"t":"world?","how":"new","ini":[661]}"#);
+        let founded_id = room.inner.lock().unwrap().run_id.clone();
+        room.on_text(b, &json!({ "t": "world?", "how": "new", "ini": [664], "runId": founded_id }).to_string());
+        heard(&mut ra);
+        heard(&mut rb);
+
+        // Build blob matching the founded run_id
+        state["coop"]["runId"] = json!(founded_id);
+        let founded_blob = state.to_string();
+
+        // Reject incomplete / mismatched runId checkpoints
+        room.on_text(b, &json!({ "t": "park", "runId": "wrong-run", "blob": blob, "n": 1 }).to_string());
+        assert_eq!(of_type(&heard(&mut rb), "parkno").len(), 1);
+
+        // Successful park writes atomically
+        room.on_text(b, &json!({ "t": "park", "runId": founded_id, "blob": founded_blob, "n": 2 }).to_string());
+        let ok = heard(&mut rb);
+        assert_eq!(of_type(&ok, "parkok")[0]["n"], json!(2));
+        let park_file = park_file_in(&dir, "Bo");
+        let saved_bytes = fs::read(&park_file).unwrap();
+
+        // Staging failure leaves prior checkpoint byte-for-byte intact
+        let tmp_blocker = PathBuf::from(format!("{}.tmp", park_file.display()));
+        fs::create_dir_all(&tmp_blocker).unwrap();
+        room.on_text(b, &json!({ "t": "park", "runId": founded_id, "blob": founded_blob, "n": 3 }).to_string());
+        assert_eq!(of_type(&heard(&mut rb), "parkno").len(), 1);
+        assert_eq!(fs::read(&park_file).unwrap(), saved_bytes);
+        fs::remove_dir(&tmp_blocker).unwrap();
+
+        // Live player cannot replay checkpoint
+        room.on_text(b, r#"{"t":"park!"}"#);
+        assert_eq!(of_type(&heard(&mut rb), "parkdata")[0]["blob"], Value::Null);
+
+        // Drop and reconnect: checkpoint stays across dropped reply until safe replace or new start
+        room.drop_peer(b, "dropped");
+        let (b2, mut rb2) = join(&room, false);
+        room.on_text(b2, r#"{"t":"name","name":"Bo","token":"tb2"}"#);
+        heard(&mut rb2);
+        room.on_text(b2, r#"{"t":"park?"}"#);
+        assert_eq!(of_type(&heard(&mut rb2), "parked")[0]["has"], json!(true));
+        room.on_text(b2, r#"{"t":"park!"}"#);
+        assert_eq!(of_type(&heard(&mut rb2), "parkdata")[0]["blob"], json!(founded_blob));
+        room.on_text(b2, r#"{"t":"park?"}"#);
+        assert_eq!(of_type(&heard(&mut rb2), "parked")[0]["has"], json!(true));
+
+        // Cross-run isolation for humans when host starts another run
+        room.inner.lock().unwrap().run_id = "other-run-active".to_string();
+        room.on_text(b2, r#"{"t":"park?"}"#);
+        assert_eq!(of_type(&heard(&mut rb2), "parked")[0]["has"], json!(false));
+        room.on_text(b2, r#"{"t":"park!"}"#);
+        assert_eq!(of_type(&heard(&mut rb2), "parkdata")[0]["blob"], Value::Null);
+        room.on_text(b2, &json!({ "t": "world?", "how": "park", "ini": [664], "runId": founded_id }).to_string());
+        assert_eq!(of_type(&heard(&mut rb2), "worldbusy")[0]["runId"], json!("other-run-active"));
+
+        // Entering fresh clears old checkpoint
+        room.on_text(b2, r#"{"t":"world?","how":"new","ini":[664]}"#);
+        heard(&mut rb2);
+        room.on_text(b2, r#"{"t":"leftworld"}"#);
+        room.on_text(b2, r#"{"t":"park?"}"#);
+        assert_eq!(of_type(&heard(&mut rb2), "parked")[0]["has"], json!(false));
+
+        room.drop_peer(a, "done");
+        room.drop_peer(b2, "done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tell_decider_triggers_pending_recall_when_live_host_takes_over() {
+        let dir = env::temp_dir().join(format!("fh-room-recall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let partners = Partners::new(0, crate::find_game::Settings::default(), Arc::new(|_| {}));
+        let room = Room::new(dir.clone(), Some(partners), Arc::new(|_| {}));
+        let (old_host, _) = join(&room, true);
+        let (new_host, _) = join(&room, true);
+        let (bot_peer, _) = join(&room, false);
+        room.on_text(old_host, r#"{"t":"name","name":"Ann","token":"t1"}"#);
+        room.on_text(new_host, r#"{"t":"name","name":"Bo","token":"t2"}"#);
+        room.on_text(bot_peer, r#"{"t":"name","name":"Claude","token":"tb"}"#);
+        {
+            let mut g = room.inner.lock().unwrap();
+            g.founded = true;
+            g.run_id = "run-recall".to_string();
+            g.peers.get_mut(&new_host).unwrap().live = true;
+            g.recall_names = Some(vec!["Claude".to_string()]);
+            assert!(!g.recall_pending);
+        }
+        // Dropping old_host transfers decider to live new_host and invokes maybe_recall.
+        room.drop_peer(old_host, "closed");
+        assert!(room.inner.lock().unwrap().recall_pending);
+        room.drop_peer(new_host, "done");
+        room.drop_peer(bot_peer, "done");
         let _ = fs::remove_dir_all(&dir);
     }
 }

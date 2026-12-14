@@ -72,7 +72,7 @@ async function fight(owner, guest, label, noVideo) {
         await sleep(1000);
         await fight(owner, guest, 'live video:', false);
         await fight(owner, guest, 'relayed stills (fallback):', true);
-        const errs = [...owner.errors, ...guest.errors].filter((e) => !/physical_attack_animation/.test(e));
+        const errs = [...owner.errors, ...guest.errors];
         console.log('script errors:', errs.length, errs.slice(0, 3).join(' | ').slice(0, 400));
     } catch (e) { console.error(e); }
     await shown.close();

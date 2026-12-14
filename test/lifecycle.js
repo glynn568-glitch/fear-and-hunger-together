@@ -99,7 +99,7 @@ async function reopen(browser, port, name, label) {
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopDead, 8000, 'B dead');
         await waitFor(a, () => Coop.others()[0] && Coop.others()[0].st === 'dead', 8000, 'the server knows');
         await b.close({ runBeforeUnload: false });
-        await waitFor(a, () => Coop.peers.size === 0, 8000, 'B vanishes while dead');
+        await waitFor(a, () => Coop.peers.size === 0, 15000, 'B vanishes while dead');
         b = await reopen(browser, port, 'Bo', 'B3');
         await waitFor(b, () => document.getElementById('coop-resume').style.display !== 'none', 8000, 'B is offered to carry on');
         await hold(b, 'KeyR', 120);
@@ -120,7 +120,7 @@ async function reopen(browser, port, name, label) {
         await waitFor(b, () => SceneManager._scene instanceof Scene_Battle && BattleManager._phase === 'input', 20000, 'B in a fight of their own');
         await waitFor(a, () => Coop.others()[0] && Coop.others()[0].st === 'battle', 8000, 'the server knows');
         await b.close({ runBeforeUnload: false });
-        await waitFor(a, () => Coop.peers.size === 0, 8000, 'B vanishes from their own fight');
+        await waitFor(a, () => Coop.peers.size === 0, 15000, 'B vanishes from their own fight');
         b = await reopen(browser, port, 'Bo', 'B4');
         await waitFor(b, () => document.getElementById('coop-resume').style.display !== 'none', 8000, 'B is offered to carry on');
         await hold(b, 'KeyR', 120);

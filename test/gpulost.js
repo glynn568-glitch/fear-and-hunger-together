@@ -2,6 +2,8 @@
 // now and then): every page of that browser loses its WebGL context at once and can never draw again.
 // Each page parks its place, reloads, and carries on from it without a key pressed. A third loss in
 // ten minutes stops with a message instead of reloading for ever.
+const fs = require('fs');
+const path = require('path');
 const puppeteer = require('puppeteer-core');
 const { twoPlayers, checker, sleep, waitFor } = require('./common');
 const { shot, openPlayer } = require('./lib');
@@ -106,6 +108,12 @@ const printed = (p) => p.evaluate(() => { const e = document.getElementById('Err
         await back(b, 'B back on the map after losing the picture mid-fight');
         await back(a, 'A back again');
         check('B is out of the fight and on the map', await b.evaluate(() => !Coop.battle && SceneManager._scene instanceof Scene_Map));
+        const reparked = await waitFor(b, () => (Coop._parkAck || 0) > 0, 8000, 'B reparked after carry-on').then(() => true, () => false);
+        const parkB = path.join(t.server.saves, 'parked', 'bo.json');
+        let parked = null;
+        try { parked = JSON.parse(fs.readFileSync(parkB, 'utf8')); } catch (e) { /* missing or unreadable */ }
+        check('carrying on parks a fresh checkpoint right away instead of leaving the fight drop on disk',
+            reparked && !!parked && !parked.droppedAs, JSON.stringify({ reparked, droppedAs: parked && parked.droppedAs }));
         check('nothing printed an error screen', !(await printed(a)) && !(await printed(b)), (await printed(a)) + (await printed(b)));
 
         // 3. Both reloads drew through WebGL again (Chrome blocks it for the page after a second crash

@@ -67,7 +67,7 @@ async function pageWsUrl(port) {
     throw new Error('no browser page target found');
 }
 
-async function launch(opts) {
+async function launchOnce(opts) {
     const o = opts || {};
     if (o.userDataDir) fs.mkdirSync(o.userDataDir, { recursive: true });
     // Remove stale DevToolsActivePort before spawning so we never read a previous run's port.
@@ -246,6 +246,18 @@ async function launch(opts) {
             killTree();
         },
     };
+}
+
+async function launch(opts) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await launchOnce(opts);
+        } catch (e) {
+            const msg = String(e && e.message || e);
+            if (attempt >= 4 || !/ProcessSingleton|exited \(21\)/.test(msg)) throw e;
+            await new Promise((r) => setTimeout(r, 1000));
+        }
+    }
 }
 
 module.exports = { launch };

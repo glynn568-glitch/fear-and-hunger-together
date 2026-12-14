@@ -72,7 +72,7 @@ const SECONDS = Number(process.argv[2] || 150);
         console.log('B', JSON.stringify(rb));
         if (ra.live && rb.live) { await sleep(1500); await compare(); }
         console.log('worlds agree:', agree, '(' + checks + ' checks)');
-        const errs = [...a.errors, ...b.errors].filter((e) => !/physical_attack_animation/.test(e));
+        const errs = [...a.errors, ...b.errors];
         console.log('script errors:', errs.length);
         for (const e of [...new Set(errs)].slice(0, 6)) console.log('   ', e.slice(0, 600));
         console.log('screenshots', await shot(a, 'soak-a'), await shot(b, 'soak-b'));

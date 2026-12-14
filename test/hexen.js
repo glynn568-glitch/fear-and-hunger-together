@@ -11,7 +11,6 @@ const MAP = 37, DOOR = { x: 2, y: 38 }, BELOW = 75;
     try {
         s = await twoPlayers(8742);
         const { a, b } = s;
-        const ours = () => b.errors.filter((e) => !/physical_attack_animation/.test(e));
         const who = await Promise.all([a, b].map((p) => p.evaluate(() => ({ decides: Coop.decides, can: Coop.canEditRules ? Coop.canEditRules() : null }))));
         const decider = who[0].decides ? a : b;
         await decider.evaluate(() => { ConfigManager.coopHexen = true; ConfigManager.save(); Coop.sendRules(); });
@@ -70,8 +69,8 @@ const MAP = 37, DOOR = { x: 2, y: 38 }, BELOW = 75;
         await press('Escape', 1);
         const escaped = await waitFor(b, () => !$gameSwitches.value(1210) && !$gameMap.isEventRunning() && !$gameScreen.picture(10) && $gamePlayer.canMove(), 8000, 'Esc closes the table').then(() => true, () => false);
         check('back from a fight the open table still answers its keys, and Esc closes it',
-            back.sw === '111' && stillWorks.v166 !== 1 && escaped && ours().length === 0,
-            JSON.stringify({ back, stillWorks, escaped, errors: ours().slice(0, 2) }));
+            back.sw === '111' && stillWorks.v166 !== 1 && escaped && b.errors.length === 0,
+            JSON.stringify({ back, stillWorks, escaped, errors: b.errors.slice(0, 2) }));
 
         // Moved to another map with it open (a trap, a scene): it closes instead of holding the player.
         const again = await open();
@@ -80,7 +79,7 @@ const MAP = 37, DOOR = { x: 2, y: 38 }, BELOW = 75;
         await waitFor(b, (m) => $gameMap.mapId() === m && !$gamePlayer.isTransferring(), 20000, 'the floor below', BELOW);
         const closed = await waitFor(b, () => !$gameSwitches.value(1210) && !$gameMap.isEventRunning() && !$gameScreen.picture(10) && $gamePlayer.canMove(), 10000, 'the table closed').then(() => true, () => false);
         check('carried to another map with the table open, the table closes and the character can move again',
-            closed && ours().length === 0, JSON.stringify({ closed, now: await state(), errors: ours().slice(0, 2) }));
+            closed && b.errors.length === 0, JSON.stringify({ closed, now: await state(), errors: b.errors.slice(0, 2) }));
 
         // Use the real picture coordinates on a letterboxed Deck-sized display.
         // The press must survive until the table's parallel event reads it.

@@ -252,7 +252,7 @@ async function whereBusy(p) {
             if (!h || !q) { await sleep(3000); continue; }
 
             for (const p of pages) {
-                const errs = p.errors.filter((e) => !/Greenworks failed|VideoFrame was garbage collected|physical_attack_animation/.test(e));
+                const errs = p.errors.filter((e) => !/Greenworks failed|VideoFrame was garbage collected/.test(e));
                 for (const e of errs.slice(p.errorsSeen)) event('ERROR', p.label + ': ' + e.slice(0, 400));
                 p.errorsSeen = errs.length;
                 if (st[p.label].stopped) { event('ERROR', p.label + ': the game stopped (SceneManager stopped)'); endWhy = p.label + "'s game crashed"; }

@@ -246,7 +246,7 @@ function allowed(req, url) {
 
 // Each player's saves live on that player's own PC, under their name.
 function storeFile(pathname) {
-    const m = /^\/coop\/store\/([\w \-']{1,16})\/(global|file\d{1,3})$/.exec(pathname);
+    const m = /^\/coop\/store\/([\w \-']{1,16})\/(global|(?:file|previous)\d{1,3})$/.exec(pathname);
     return m ? path.join(SAVES, 'players', m[1].trim().toLowerCase(), m[2] + '.rpgsave') : null;
 }
 
@@ -266,9 +266,10 @@ function handleStore(req, res, file) {
             let why = '';
             try {
                 fs.mkdirSync(path.dirname(file), { recursive: true });
-                fs.writeFileSync(file + '.tmp', Buffer.concat(chunks));
+                fs.writeFileSync(file + '.tmp', Buffer.concat(chunks), { flush: true });
                 fs.renameSync(file + '.tmp', file);
             } catch (e) {
+                try { fs.unlinkSync(file + '.tmp'); } catch (_) { /* no staged file */ }
                 why = writeWhy(e);
                 console.error('could not write a save: ' + (e && e.message));
             }
@@ -450,7 +451,7 @@ function listSavedPlayers() {
         if (!entry.isDirectory()) return false;
         try {
             return fs.readdirSync(path.join(dir, entry.name), { withFileTypes: true })
-                .some((slot) => slot.isFile() && /^file\d+\.rpgsave$/i.test(slot.name));
+                .some((slot) => slot.isFile() && /^(?:file\d+|previous[1-9]\d*)\.rpgsave$/i.test(slot.name));
         } catch (e) { return false; }
     }).map((entry) => entry.name).sort();
 }

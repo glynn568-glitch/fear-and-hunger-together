@@ -17,7 +17,6 @@ const install = require('./helpers');
 const { findGame } = require('../tools/find-game');
 
 const HOST = 8500, JOINER = 8501;
-const KNOWN = /physical_attack_animation/; // the game's own plugin, broken in the release
 
 // Where a door or stair puts the player on each map: the first direct
 // transfer found in the game data that leads there.
@@ -134,7 +133,7 @@ async function startPair(stamp) {
                 const fa = await a.evaluate(() => Coop.world.fingerprint()), fb = await b.evaluate(() => Coop.world.fingerprint());
                 if (fa !== fb) row.errors.push('shared state differs between the two machines');
             }
-            for (const p of [a, b]) for (const e of p.errors) if (!KNOWN.test(e)) row.errors.push(p.label + ': ' + e.slice(0, 300));
+            for (const p of [a, b]) for (const e of p.errors) row.errors.push(p.label + ': ' + e.slice(0, 300));
             if (died || states.some((s) => !/^Scene_(Map|Battle|CoopSpectate)$/.test(s.scene))) {
                 row.notes.push('pair restarted');
                 restarts++;

@@ -1,0 +1,11 @@
+{
+  "why": "0.2.3 safeguard: a live player must not be allowed to request and replay their parked handoff copy during play.",
+  "code": "room.js resumeFor (!peer.live), native/src/room.rs resume_for",
+  "file": "Recovery.tla",
+  "edits": [
+    {
+      "old": "    /\\ phase = \"title\"\n    /\\ ~asked /\\ ~reply.pending\n",
+      "new": "    /\\ phase \\in {\"title\", \"live\"}\n    /\\ ~asked /\\ ~reply.pending\n"
+    }
+  ]
+}

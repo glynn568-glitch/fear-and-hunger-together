@@ -64,7 +64,7 @@ async function night(hostPort, hostSaves, joinSaves) {
         const old = await b.evaluate(() => { const info = DataManager.loadGlobalInfo(); const ok = StorageManager.exists(1) && !!StorageManager.load(1); return { ok, stamp: info && info[1] && info[1].coopStamp }; });
         check("a save under Bo's name on the host is not offered to his page, nor copied to his PC", !old.ok && !fs.existsSync(path.join(SB, 'players', BO, 'file1.rpgsave')), JSON.stringify(old));
         for (const name of ['file1.rpgsave', 'global.rpgsave']) fs.renameSync(path.join(SA, 'players', BO, name), path.join(SB, 'players', BO, name));
-        for (const p of pages) check(p.label + ' has no script errors', !p.errors.some((e) => !/physical_attack_animation|VideoFrame was garbage collected/.test(e)), p.errors.slice(0, 2).join(' || ').slice(0, 400));
+        for (const p of pages) check(p.label + ' has no script errors', !p.errors.some((e) => !/VideoFrame was garbage collected/.test(e)), p.errors.slice(0, 2).join(' || ').slice(0, 400));
         await n.close();
 
         //--- night two: Bo hosts, Ann joins him --------------------------------
@@ -117,7 +117,7 @@ async function night(hostPort, hostSaves, joinSaves) {
         await load(a, 3);
         const left = await a.evaluate(() => Object.keys(Coop.world.fs).join());
         check('and one made after leaving by a transfer that is no door wakes no other floor', left === '114,3451', left);
-        for (const p of pages) check(p.label + ' has no script errors', !p.errors.some((e) => !/physical_attack_animation|VideoFrame was garbage collected/.test(e)), p.errors.slice(0, 2).join(' || ').slice(0, 400));
+        for (const p of pages) check(p.label + ' has no script errors', !p.errors.some((e) => !/VideoFrame was garbage collected/.test(e)), p.errors.slice(0, 2).join(' || ').slice(0, 400));
         await n.close();
 
         //--- night three: Ann hosts, but her PC has no copy of that bed's world --

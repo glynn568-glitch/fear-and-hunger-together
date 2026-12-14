@@ -35,9 +35,11 @@ The executable is unsigned. Windows may show a [SmartScreen warning](https://lea
 
 ## Getting back into a run
 
-Use the same player name as before. If a friend keeps playing while you **Quit to Title**, choose **Resume** in that same window (**R** or **RT**). Closing the window from the title loses that temporary return. After a dropped connection, reconnect promptly and look for **Resume last position**. The host keeps a recent checkpoint for up to 20 minutes.
+Use the same player name as before. If a friend keeps playing while you **Quit to Title**, choose **Resume** in that same window (**R** or **RT**). Closing the window from the title loses that temporary return. After a dropped connection, reconnect promptly and look for **Resume last position**. The host keeps a recent checkpoint for up to 20 minutes. If the connection cuts out during Resume, you can try again within that same window of time.
 
 To go back to a bed save together, everyone returns to the title first. The host picks the save, then each friend chooses **My save** on their character card. **Join as New** starts a fresh character.
+
+When you save over a slot, your PC keeps one previous good copy, as well as a backup of your save list. If the latest file is missing or damaged, the game tells you when it switches to that older copy. Check the date and character before continuing. The same protection applies when a friend saves for everyone.
 
 ## Controls & co-op rules
 

@@ -11,7 +11,7 @@ const { findGame } = require('../tools/find-game');
 const { sleep } = require('./common');
 const { latePair, onMap, put } = require('./late');
 
-const KNOWN = /physical_attack_animation|VideoFrame was garbage collected/;
+const KNOWN = /VideoFrame was garbage collected/;
 const BASE = Number(process.env.FH_BASE) || 8760;
 const SOLO = !!process.env.FH_SOLO; // the same pages with one player outside any world: what the game does alone
 const PAIRS = 1; // one process per pair: run several with FH_BASE and their own map lists

@@ -395,6 +395,18 @@ struct ServerState {
     notes_kept: Mutex<NotesKept>,
 }
 
+fn is_player_slot_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".rpgsave") else { return false };
+    if let Some(n) = stem.strip_prefix("file") {
+        return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(n) = stem.strip_prefix("previous") {
+        return !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 fn list_saved_players(saves_dir: &Path) -> Vec<String> {
     let Ok(players) = fs::read_dir(saves_dir.join("players")) else { return Vec::new() };
     let mut names = Vec::new();
@@ -403,9 +415,7 @@ fn list_saved_players(saves_dir: &Path) -> Vec<String> {
         let Ok(mut slots) = fs::read_dir(player.path()) else { continue };
         if slots.any(|slot| {
             let Ok(slot) = slot else { return false };
-            let name = slot.file_name().to_string_lossy().to_ascii_lowercase();
-            name.strip_prefix("file").and_then(|n| n.strip_suffix(".rpgsave"))
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            is_player_slot_file(&slot.file_name().to_string_lossy())
                 && slot.file_type().is_ok_and(|t| t.is_file())
         }) {
             if let Ok(name) = player.file_name().into_string() { names.push(name); }
@@ -1210,7 +1220,7 @@ fn send_disk_file(
 }
 
 fn store_file_path(saves_dir: &Path, pathname: &str) -> Option<PathBuf> {
-    let re = Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/(global|file\d{1,3})$").unwrap();
+    let re = Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/(global|(?:file|previous)\d{1,3})$").unwrap();
     let caps = re.captures(pathname)?;
     let who = caps[1].trim().to_ascii_lowercase();
     let slot = &caps[2];
@@ -1247,7 +1257,15 @@ async fn handle_store(method: Method, file: PathBuf, body: Body, logger: &Logger
                 }
             }
             let tmp = PathBuf::from(format!("{}.tmp", file.display()));
-            if let Err(e) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &file)) {
+            let write_res = (|| -> std::io::Result<()> {
+                let mut out = File::create(&tmp)?;
+                out.write_all(&bytes)?;
+                out.sync_all()?;
+                drop(out);
+                fs::rename(&tmp, &file)
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp);
                 logger.err(&format!("could not write a save: {}", e));
                 return text_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2888,6 +2906,8 @@ mod tests {
         for (who, file) in [
             ("Bo", "file1.rpgsave"),
             ("ann", "File12.RPGSAVE"),
+            ("Pat", "previous1.rpgsave"),
+            ("Zero", "previous0.rpgsave"),
             ("Cy", "global.rpgsave"),
             ("Dee", "file.rpgsave"),
             ("Eve", "file2.rpgsave.bak"),
@@ -2897,9 +2917,30 @@ mod tests {
         }
         fs::create_dir_all(players.join("Fay").join("file3.rpgsave")).unwrap(); // a folder, not a save
         fs::write(players.join("file4.rpgsave"), b"x").unwrap(); // a save, not a player
-        assert_eq!(list_saved_players(&saves), vec!["Bo".to_string(), "ann".to_string()]);
+        assert_eq!(list_saved_players(&saves), vec!["Bo".to_string(), "Pat".to_string(), "ann".to_string()]);
         assert!(list_saved_players(&saves.join("nowhere")).is_empty());
         let _ = fs::remove_dir_all(&saves);
+    }
+
+    #[tokio::test]
+    async fn handle_store_stages_atomically_and_cleans_up_on_failure() {
+        let dir = env::temp_dir().join(format!("fh-srv-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file1.rpgsave");
+        let logger = Logger::new();
+
+        let ok = handle_store(Method::PUT, file.clone(), Body::from("good-bytes"), &logger).await;
+        assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "good-bytes");
+        assert!(!dir.join("file1.rpgsave.tmp").exists());
+
+        // Block rename target directory with a non-empty folder at .tmp so create fails cleanly
+        fs::create_dir_all(dir.join("file1.rpgsave.tmp")).unwrap();
+        let fail = handle_store(Method::PUT, file.clone(), Body::from("bad-bytes"), &logger).await;
+        assert_eq!(fail.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "good-bytes");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

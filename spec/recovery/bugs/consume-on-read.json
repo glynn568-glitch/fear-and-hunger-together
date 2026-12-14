@@ -1,0 +1,11 @@
+{
+  "why": "0.2.2 regression: park! deleted the checkpoint on read before delivery or extraction succeeded, so dropping the reply lost the player's checkpoint.",
+  "code": "room.js 'park!' (this.unpark), native/src/room.rs 'park!'",
+  "file": "Recovery.tla",
+  "edits": [
+    {
+      "old": "    /\\ disk' = disk\n",
+      "new": "    /\\ disk' = IF disk.has /\\ (curRun = \"none\" \\/ disk.run = curRun) THEN NoDisk ELSE disk\n"
+    }
+  ]
+}

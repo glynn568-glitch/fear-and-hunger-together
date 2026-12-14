@@ -47,9 +47,8 @@ function checker() {
     };
     check.finish = (pages) => {
         for (const p of pages || []) {
-            // Not ours: the base game's missing animation file, and Chrome's notice that it
-            // tidied up a video frame itself (fight video between headless tabs under load).
-            const errs = p.errors.filter((e) => !/physical_attack_animation|VideoFrame was garbage collected/.test(e));
+            // Chrome can reclaim a video frame between headless tabs under load.
+            const errs = p.errors.filter((e) => !/VideoFrame was garbage collected/.test(e));
             check(p.label + ' has no script errors', errs.length === 0, errs.slice(0, 3).join(' || ').slice(0, 700));
         }
         const failed = results.filter((r) => !r).length;

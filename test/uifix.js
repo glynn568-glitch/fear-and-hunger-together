@@ -13,7 +13,7 @@ const HOST_LINK = "The host's link may have changed. Ask them for it again: Toge
 const UNREAD = 'The server log could not be read. Send server-*.log and launcher.log from your FearAndHungerTogether data folder.';
 const COPIED = 'Bug report copied. Paste it into your message about the bug.';
 const PARK_EMPTY = 'Nothing was kept from that drop. The last bed save is the safe point.';
-const PARK_NO = 'Your place could not be kept. The last bed save is the safe point.';
+const PARK_NO = 'Checkpoint failed. Try Resume if available, or Continue from a bed save.';
 const REPLACED = 'This game is open in another tab or window.';
 const NAME_KEY = 'Type a name first (bottom left).';
 const NAME_PAD = 'Type a name first (bottom left). Steam+X opens the keyboard on a Steam Deck.';
@@ -477,7 +477,7 @@ async function click(page, sel) {
                 noted: Coop.log.some((l) => l.indexOf(said) >= 0 && l.indexOf('disk full') >= 0),
             };
         }, PARK_NO);
-        check('a park that did not write says the bed save is the safe point', kept.toast === PARK_NO && kept.noted, JSON.stringify(kept));
+        check('a failed checkpoint explains the recovery options', kept.toast === PARK_NO && kept.noted, JSON.stringify(kept));
         await page.evaluate(() => { if (window.__send) Coop.send = window.__send; });
 
         const version = await page.evaluate(() => {

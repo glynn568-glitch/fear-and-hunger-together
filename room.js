@@ -4,6 +4,31 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// JsonEx can save a top-level object by reference (in particular the
+// player). Validate the envelope without running game code on the server.
+function validCheckpoint(blob, runId) {
+    if (typeof blob !== 'string' || typeof runId !== 'string' || !runId) return false;
+    try {
+        const c = JSON.parse(blob);
+        return c.coop.runId === runId && c.map._mapId > 0 &&
+            ['system', 'screen', 'timer', 'switches', 'variables', 'selfSwitches', 'actors', 'party', 'map', 'player']
+                .every((k) => c[k] && (typeof c[k]['@'] === 'string' || Number.isInteger(c[k]['@r'])));
+    } catch (e) { return false; }
+}
+
+// Synchronous: a send-home can close its page the instant we acknowledge.
+function writeCheckpoint(file, parked) {
+    const tmp = file + '.tmp';
+    try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(tmp, JSON.stringify(parked), { flush: true });
+        fs.renameSync(tmp, file);
+    } catch (e) {
+        try { fs.unlinkSync(tmp); } catch (_) { /* no staged file */ }
+        throw e;
+    }
+}
+
 const LAG = Number(process.env.FH_LAG || 0);
 // FH_WRITES_TRACE=<file>|<kind><key> (e.g. out.ndjson|va88): one line per thing the room does with
 // that one key, to check real runs against spec/writes/Writes.tla (Room.traceWrite). A floor switch
@@ -173,6 +198,9 @@ class Room {
         if (now) this.send(now, { t: 'decides', on: true });
         // Another tab on the host's PC still unnamed was told it might decide (hello's mayDecide): no more.
         if (now) for (const p of this.peers.values()) if (p.host && !p.named && p !== now) this.send(p, { t: 'decides', on: false });
+        // An older local tab can close *after* its successor has loaded.
+        // There will be no second world? to trigger the pending recall.
+        if (now && now.live && this._recall) this.maybeRecall();
     }
 
     // The host's word on the run options: only the ones that exist, only on or off. True if one moved.
@@ -307,7 +335,7 @@ class Room {
             const file = this.parkFile(name);
             const parked = JSON.parse(fs.readFileSync(file, 'utf8'));
             parked.droppedAs = droppedAs;
-            fs.writeFileSync(file, JSON.stringify(parked));
+            writeCheckpoint(file, parked);
         } catch (e) { /* nothing parked */ }
     }
 
@@ -339,10 +367,9 @@ class Room {
             // for a drop). A park made after the press (the fight ended in time) is as it stands, and a death
             // stays a death.
             if (sent && sent.fight && parked.at < sent.at && parked.droppedAs !== 'dead') parked.droppedAs = sent.fight;
-            fs.mkdirSync(path.dirname(this.homeFile(name)), { recursive: true });
-            fs.writeFileSync(this.homeFile(name), JSON.stringify(parked));
+            writeCheckpoint(this.homeFile(name), parked);
+            this.unpark(name);
         } catch (e) { /* nothing parked: sent home mid-fight before its first park */ }
-        this.unpark(name);
     }
 
     // Good for twenty minutes: long enough to restart a browser, too short to be a save. A partner's
@@ -357,6 +384,17 @@ class Room {
             if (Date.now() - parked.at > 20 * 60 * 1000) { this.unpark(name); return null; }
             return parked;
         } catch (e) { return null; }
+    }
+
+    resumeFor(peer) {
+        if (!peer.named || peer.live) return null;
+        const bot = this.isBot(peer);
+        const parked = this.readParked(peer.name, bot);
+        if (!parked || !validCheckpoint(parked.blob, parked.runId)) return null;
+        // A checkpoint from a different run stays behind so neither a bot nor a
+        // human brings an old-run body into a fresh run through Resume.
+        if (this.founded && parked.runId && parked.runId !== this.runId) return null;
+        return parked;
     }
 
     //--- the lobby ---------------------------------------------------------------
@@ -934,6 +972,10 @@ class Room {
                 this.send(peer, { t: 'worldbusy', runId: this.runId });
                 break;
             }
+            if (other && how === 'park') {
+                this.send(peer, { t: 'worldbusy', runId: this.runId });
+                break;
+            }
             // Nor may a save be loaded into a run its owner has already been
             // part of this session: that would be their body from the past.
             if (this.founded && how === 'load' && msg.runId && String(msg.runId) === this.runId && this.entered.has(who)) {
@@ -1010,6 +1052,7 @@ class Room {
             if (founded && !called) this.lobbyReset();
             else if (founded) this.lobby.run = null;
             if (peer.lob) peer.lob.ready = false;
+            if (!peer.live && (how === 'new' || how === 'load')) this.unpark(peer.name);
             peer.live = true;
             peer.ini = ini;
             peer.deadWait = false;
@@ -1159,11 +1202,16 @@ class Room {
             break;
         case 'park': // a player's own state, parked against a dropped connection
             // A partner sent home with the run parks after its live flag is cleared.
-            if ((!peer.live && !this.recallHolds(peer)) || !peer.named || typeof msg.blob !== 'string' || msg.blob.length > 24 * 1024 * 1024) break;
+            if ((!peer.live && !this.recallHolds(peer)) || !peer.named) break;
+            if (typeof msg.blob !== 'string' || Buffer.byteLength(msg.blob) > 24 * 1024 * 1024 || (this.founded && msg.runId !== this.runId) || !validCheckpoint(msg.blob, msg.runId)) {
+                this.send(peer, { t: 'parkno', why: 'incomplete checkpoint' });
+                break;
+            }
             try {
-                fs.mkdirSync(path.join(this.saveDir, 'parked'), { recursive: true });
-                // Sync: a send-home closes the page as soon as this is answered, and an async write can lose the race.
-                fs.writeFileSync(this.parkFile(peer.name), JSON.stringify({ at: Date.now(), runId: String(msg.runId || ''), blob: msg.blob }));
+                writeCheckpoint(this.parkFile(peer.name), { at: Date.now(), runId: msg.runId, blob: msg.blob });
+                if (this.isBot(peer)) {
+                    try { fs.unlinkSync(this.homeFile(peer.name)); } catch (e) { /* no older body */ }
+                }
             } catch (e) {
                 const why = writeWhy(e);
                 console.log('park failed for ' + peer.name + ': ' + (e && e.message));
@@ -1175,15 +1223,15 @@ class Room {
         case 'park?': {
             // Before the name is in, "nothing" would be a wrong answer; it asks again on nameok.
             if (!peer.named) break;
-            const parked = this.readParked(peer.name, this.isBot(peer));
+            const parked = this.resumeFor(peer);
             this.send(peer, { t: 'parked', has: !!parked, ageSec: parked ? Math.round((Date.now() - parked.at) / 1000) : 0 });
             break;
         }
         case 'park!': {
-            const parked = peer.named ? this.readParked(peer.name, this.isBot(peer)) : null;
+            // Receipt can be lost before the map loads. The first safe park
+            // replaces this copy. A live player cannot request it again.
+            const parked = this.resumeFor(peer);
             this.send(peer, { t: 'parkdata', blob: parked ? parked.blob : null, droppedAs: parked ? parked.droppedAs || '' : '', home: !!(parked && parked.home) });
-            // Once; it is not a save.
-            if (parked && parked.home) { try { fs.unlinkSync(this.homeFile(peer.name)); } catch (e) { /* gone */ } } else if (parked) this.unpark(peer.name);
             break;
         }
         case 'owed': { // a fight ended for a guest who is no longer there to be told
@@ -1226,8 +1274,7 @@ class Room {
             if (!this.runId || !peer.live) break;
             const dir = this.runDir(this.runId);
             try {
-                fs.mkdirSync(dir, { recursive: true });
-                fs.writeFileSync(path.join(dir, `world@${Number(msg.stamp)}.json`), JSON.stringify(this.world));
+                writeCheckpoint(path.join(dir, `world@${Number(msg.stamp)}.json`), this.world);
             } catch (e) {
                 // A save of this bed would carry on into an empty world (readWorld finds no world@ for it):
                 // nobody saves alongside, and the saver is told to save again (11/22 review).

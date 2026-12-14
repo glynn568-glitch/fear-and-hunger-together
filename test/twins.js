@@ -16,6 +16,102 @@ const OUT = path.join(__dirname, 'out', 'twins');
 
 // file: relative to the repo. find must occur exactly once in it.
 const TWINS = {
+    'recall-host-change': {
+        why: 'A local host tab left after its successor loaded, stranding the partner recall until another load.',
+        suite: 'recall', file: 'room.js', rests: ['native/src/room.rs'],
+        find: '        if (now && now.live && this._recall) this.maybeRecall();', put: '',
+    },
+    'park-serialization': {
+        why: 'A broken serializer must not take the map update down with it.',
+        suite: 'recovery', file: 'client/recover.js',
+        find: "            Coop.emit('parkno', { why: String(e && e.message || e) });", put: '            throw e;',
+    },
+    'park-retry': {
+        why: 'A failed checkpoint load left the next regular bed tagged as a resume.',
+        suite: 'recovery', file: 'client/recover.js',
+        find: "            Coop.world._nextHow = '';", put: '',
+    },
+    'park-partial': {
+        why: 'A direct write can destroy the old checkpoint before the new one is complete.',
+        suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
+        find: "        fs.writeFileSync(tmp, JSON.stringify(parked), { flush: true });",
+        put: "        fs.writeFileSync(file, JSON.stringify(parked)); return;",
+    },
+    'park-incomplete': {
+        why: 'A partial state from the game must not replace the last usable checkpoint.',
+        suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
+        find: " || !validCheckpoint(msg.blob, msg.runId)", put: "",
+    },
+    'park-handoff': {
+        why: 'Closing the tab during checkpoint delivery consumed the only copy.',
+        suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
+        find: "            this.send(peer, { t: 'parkdata', blob:",
+        put: "            this.unpark(peer.name);\n            this.send(peer, { t: 'parkdata', blob:",
+    },
+    'park-replay': {
+        why: 'A live player could ask for the handoff copy after returning.',
+        suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
+        find: '        if (!peer.named || peer.live) return null;', put: '        if (!peer.named) return null;',
+    },
+    'bed-previous': {
+        why: 'A damaged bed had no working predecessor on the joining PC.',
+        suite: 'recovery', file: 'client/save.js', rests: ['native/src/server.rs', 'server.js'],
+        find: '            keepPrevious(savefileId, writing);', put: '',
+    },
+    'bed-header': {
+        why: 'A recovered body can be paired with the wrong world if the newer stamp survives.',
+        suite: 'recovery', file: 'client/save.js',
+        find: '                info[slot] = back.info;', put: '',
+    },
+    'global-corrupt-lockout': {
+        why: 'Checking !cache.data.global instead of !("global" in cache.data) locked saving out after global.rpgsave corruption.',
+        suite: 'recovery', file: 'client/save.js',
+        find: "                if (cache.name !== Coop.name || (cache.exists.global && !('global' in cache.data)) ||",
+        put: "                if (cache.name !== Coop.name || (cache.exists.global && !cache.data.global) ||",
+    },
+    'global-previous': {
+        why: 'A damaged global.rpgsave had no previous0 backup to restore the save list from.',
+        suite: 'recovery', file: 'client/save.js', rests: ['native/src/server.rs', 'server.js'],
+        find: "            put('previous0', cache.packed.global);", put: '',
+    },
+    'bed-double-damaged': {
+        why: 'A slot whose primary and backup were both damaged stayed listed in globalInfo.',
+        suite: 'recovery', file: 'client/save.js',
+        find: '                info[slot] = null;', put: '',
+    },
+    'park-cross-run': {
+        why: 'A human checkpoint from a finished run was offered as Resume in a fresh run.',
+        suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
+        find: '        if (this.founded && parked.runId && parked.runId !== this.runId) return null;',
+        put: '        if (bot && this.founded && parked.runId && parked.runId !== this.runId) return null;',
+    },
+    'park-cross-run-world': {
+        why: 'An old-run human checkpoint could still slip into a new run via world? if already in flight.',
+        suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
+        find: "            if (other && how === 'park') {\n                this.send(peer, { t: 'worldbusy', runId: this.runId });\n                break;\n            }",
+        put: '',
+    },
+    'park-expired-render': {
+        why: 'An expired parkdata reply left a dead Resume button rendered in the open lobby modal.',
+        suite: 'recovery', file: 'client/recover.js',
+        find: '            if (Coop.toast) Coop.toast(said, 8000);\n            if (Coop.lobby) Coop.lobby.render();',
+        put: '            if (Coop.toast) Coop.toast(said, 8000);',
+    },
+    'motion-boot': {
+        why: 'Loading the shipped animation plugin evaluates its settings object as code at startup.',
+        suite: 'skillmotion', file: 'client/boot.js', rests: ['client/skill-motion.js'],
+        find: "            plugin.name = '../../coop/skill-motion';", put: '',
+    },
+    'motion-tag': {
+        why: 'The slash effect can play without the actor performing Leg sweep.',
+        suite: 'skillmotion', file: 'client/skill-motion.js', rests: ['client/boot.js'],
+        find: "tag === 'true' || types.has(skill.stypeId)", put: 'types.has(skill.stypeId)',
+    },
+    'motion-type': {
+        why: 'Checking the skill tag alone misses the configured skill type.',
+        suite: 'skillmotion', file: 'client/skill-motion.js', rests: ['client/boot.js'],
+        find: 'types.has(skill.stypeId)', put: 'false',
+    },
     'pointer-hidden': {
         why: 'The off-screen partner test must catch a missing arrow after the remote position actually arrives.',
         suite: 'pointer', file: 'client/pointer.js',
@@ -268,7 +364,7 @@ const TWINS = {
     'parkno': {
         why: '11/22: a park that did not write was only a silence',
         suite: 'uifix', file: 'client/recover.js',
-        find: "        const said = 'Your place could not be kept. The last bed save is the safe point.';",
+        find: "        const said = 'Checkpoint failed. Try Resume if available, or Continue from a bed save.';",
         put: "        const said = '';",
     },
     'chat-keys': {

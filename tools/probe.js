@@ -24,7 +24,7 @@ const CHROME = process.env.CHROME || ['C:\\Program Files\\Google\\Chrome\\Applic
     try {
         const page = (await browser.pages())[0];
         const errors = [];
-        page.on('pageerror', (e) => { if (!/physical_attack_animation/.test(String(e && e.stack))) errors.push(String(e && e.message)); });
+        page.on('pageerror', (e) => errors.push(String(e && e.message)));
         await page.goto(url.href, { waitUntil: 'domcontentloaded' });
         await page.waitForFunction(() => window.SceneManager && SceneManager._scene instanceof Scene_Title && window.Coop && Coop.connected, { timeout: 120000, polling: 250 });
         await page.evaluate(installBot, { character: '', follow: option('at', '') });

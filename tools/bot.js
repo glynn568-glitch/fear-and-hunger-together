@@ -146,8 +146,6 @@ process.on('uncaughtException', (e) => {
     page.on('console', (m) => { const t = m.text(); if (t.startsWith('[bot]') || (process.env.BOT_VERBOSE && t.startsWith('[coop]'))) console.log(t); });
     page.on('pageerror', (e) => {
         if (stopping) return;
-        // One plugin the game ships fails to parse on every machine; not news.
-        if (/physical_attack_animation/.test(String(e && e.stack))) return;
         console.log('[bot] script error: ' + String(e && e.message || e).slice(0, 300));
     });
     // Leaving on purpose: out of the world first, so it is not kept as a dropped player.

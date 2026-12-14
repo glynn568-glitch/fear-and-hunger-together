@@ -117,6 +117,9 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
         check('shared switch and variable sync across relay', true, `sw=${sharedSwitch}, var=${sharedVar}`);
 
         // 4. Battle spectating via WebCodecs VP9 (CLIP=2) under relayOnly mode
+        for (const p of [a, b]) {
+            await waitFor(p, () => SceneManager._scene instanceof Scene_Map && !$gameMap.isEventRunning() && !$gameMessage.isBusy() && !$gamePlayer.isTransferring(), 15000, p.label + ' idle before battle');
+        }
         await a.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
         await waitFor(a, () => SceneManager._scene instanceof Scene_Battle && SceneManager._scene.isActive() && !SceneManager.isSceneChanging() && ['start', 'input', 'turn'].includes(BattleManager._phase), 20000, 'Ann battle active');
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer.clip === true && Coop.viewer.frames > 5, 25000, 'Bo watches WebCodecs battle stream');

@@ -60,7 +60,7 @@ function check(name, ok, detail) {
 
         console.log('screenshots', await shot(a, 'two-a'), await shot(b, 'two-b'));
         for (const p of [a, b]) {
-            const errs = p.errors.filter((e) => !/physical_attack_animation/.test(e));
+            const errs = p.errors;
             check(p.label + ' has no script errors', errs.length === 0, errs.slice(0, 3).join(' || ').slice(0, 500));
         }
     } catch (e) {

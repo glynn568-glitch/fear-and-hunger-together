@@ -4,10 +4,10 @@
 **Project URL:** fear-and-hunger-together
 **Short description (tagline):** Co-op for Fear & Hunger: up to four friends in one dungeon, with an optional AI partner. Free fan mod.
 **Classification:** Game mod. **Kind:** Downloadable. **Release status:** In development (v2).
-**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.2.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.2-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
+**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.3.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.3-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
 **Genre:** Role Playing. **Tags:** co-op, multiplayer, horror, dark-fantasy, mod, rpg-maker, fear-and-hunger, ai.
-**AI generation disclosure:** Yes. Code, Text and Graphics: AI coding tools helped build the mod and generate its simple code-drawn icon (no image generator was used), and the optional AI partner writes its own dialogue while you play. All game art belongs to Miro Haverinen.
-**Icon** — Use the dark two-candle artwork from `client/icon.png` for new listings and app builds. The store cover and banner use the same file.
+**AI generation disclosure:** Yes. Code and Text: AI coding tools helped build the mod, and the optional AI partner writes its own dialogue while you play. All game art belongs to Miro Haverinen.
+**Icon:** Use the dark two-candle artwork from `client/icon.png` for new listings and app builds. The store cover and banner use the same file.
 **Cover image:** `dist/press/cover-itch.png` (1260x1000; shown at 630x500).
 **Screenshots, in this order:** one-fight, a-friends-view, ai-partner, dead-and-watching, together-panel, flesh-room (`dist/press/`, full size).
 **Links:** Source, issue tracker & Code signing policy (`docs/code-signing.md`): https://github.com/glynn568-glitch/fear-and-hunger-together
@@ -24,7 +24,7 @@ An optional AI partner is built in for solo runs or open slots. It plays an uncl
 
 ### How to start
 
-1. **Windows** — Install through the [itch.io desktop app](https://itch.io/app) for automatic updates, or download and extract the Windows ZIP below.
+1. **Windows:** Install through the [itch.io desktop app](https://itch.io/app) for automatic updates, or download and extract the Windows ZIP below.
    **Linux / Steam Deck:** Download and unzip the Linux build.
 2. **Windows:** Run **Fear & Hunger Together.exe** (a single ~6.3 MB app; your browser opens automatically).
    **Linux / Steam Deck:** Run `play.sh` (add `play.sh` as a Non-Steam Game to launch from Steam Game Mode).

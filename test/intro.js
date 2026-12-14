@@ -37,7 +37,7 @@ const { startServer, launch, openPlayer, waitFor, shot, sleep } = require('./lib
             if (i % 60 === 30) await shot(a, 'intro-' + Math.floor(i / 60));
         }
         console.log('screenshot', await shot(a, 'intro-end'));
-        const errs = a.errors.filter((e) => !/physical_attack_animation/.test(e));
+        const errs = a.errors;
         console.log('errors', errs.length, errs.slice(0, 4).join(' || ').slice(0, 800));
         const bad = a.logs.filter((l) => /^\[(http|requestfailed)/.test(l));
         console.log('failed requests', bad.length, bad.slice(0, 6).join(' | ').slice(0, 600));

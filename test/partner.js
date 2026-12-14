@@ -166,7 +166,7 @@ async function press(page, code) {
             check('a second person leaving does not end the run', stayedOk, JSON.stringify(stayed));
             // The rest of this block needs the partner still in the run. The catch drains it.
             if (!stayedOk) throw new Error('stop');
-            const boErrs = bo.errors.filter((e) => !/physical_attack_animation|VideoFrame was garbage collected/.test(e));
+            const boErrs = bo.errors.filter((e) => !/VideoFrame was garbage collected/.test(e));
             check('Bo has no script errors', boErrs.length === 0, boErrs.slice(0, 2).join(' || ').slice(0, 400));
             await bo.close();
             bo = null;

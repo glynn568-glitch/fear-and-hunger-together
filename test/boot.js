@@ -29,9 +29,7 @@ const { startServer, launch, openPlayer, waitFor, shot, sleep } = require('./lib
         const bad = page.logs.filter((l) => /^\[(http|requestfailed|warning)/.test(l));
         console.log('failed requests / warnings:', bad.length);
         for (const l of bad.slice(0, 20)) console.log('  ', l.slice(0, 300));
-        // The game ships one plugin that fails to parse; it fails the same way on desktop.
-        const ours = page.errors.filter((e) => !/physical_attack_animation/.test(e));
-        failed = ours.length > 0 || state.stopped || state.scene !== 'Scene_Title';
+        failed = page.errors.length > 0 || state.stopped || state.scene !== 'Scene_Title';
     } catch (e) {
         console.error(e);
         failed = true;
