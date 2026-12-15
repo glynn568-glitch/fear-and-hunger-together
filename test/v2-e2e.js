@@ -32,7 +32,10 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
             FH_MIND: 'none',
             FH_BOT_ARGS: '--brain none',
         });
-        joiner = await startServer(0, { FH_RELAY_URL: relayHttp });
+        // The launcher keeps the previous build's output. Give this guest a private log.
+        const guestDir = fs.mkdtempSync(path.join(path.dirname(host.saves), 'relay-report-'));
+        fs.writeFileSync(path.join(guestDir, 'launcher.log'), 'online with room code K7M-2P9 (private)\nleft K7M2P9\n');
+        joiner = await startServer(0, { FH_RELAY_URL: relayHttp, FH_SAVES: path.join(guestDir, 'saves') });
 
         browser = await launch();
         const a = await openPlayer(browser, `http://localhost:${host.port}/?name=Ann`, 'Ann');
@@ -48,17 +51,34 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
         await a.evaluate(() => { Coop.together.open(); Coop.together.act('online'); });
         await waitFor(a, () => /^[A-Z2-9]{3}-[A-Z2-9]{3}$/.test(document.querySelector('#coop-together [data-field=code]').textContent.trim()), 15000, 'host room code');
         const code = await a.evaluate(() => document.querySelector('#coop-together [data-field=code]').textContent.trim());
-        check('host publishes 6-char room code', /^[A-Z2-9]{3}-[A-Z2-9]{3}$/.test(code), code);
+        check('host publishes 6-char room code', /^[A-Z2-9]{3}-[A-Z2-9]{3}$/.test(code));
 
-        await b.evaluate((c) => {
-            Coop.together.open();
+        const missing = code === 'ABC-234' ? 'DEF-567' : 'ABC-234';
+        await b.evaluate(() => Coop.together.open());
+        const join = (value) => b.evaluate((c) => {
             document.querySelector('#coop-together [data-field=join]').value = c;
             Coop.together.act('join');
-        }, code);
+        }, value);
+        await join(missing);
+        await waitFor(b, () => /Nobody is hosting/.test(document.querySelector('#coop-together .why').textContent), 15000, 'unused code refused');
+        await join(code);
         await waitFor(b, () => /Joined/.test(document.querySelector('#coop-together .why').textContent), 15000, 'joiner joined');
         await waitFor(b, () => Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === 'Ann'), 15000, 'joiner sees host');
         await waitFor(a, () => Array.from(Coop.peers.values()).some((p) => p.name === 'Bo'), 15000, 'host sees joiner');
-        check('friend joins via 6-char room code', true, code);
+        check('friend joins via 6-char room code', true);
+
+        // Read what each player would paste, including the refused invite from before joining.
+        for (const p of pages) {
+            await p.evaluate(() => {
+                navigator.clipboard.writeText = async (text) => { window.__report = text; };
+                document.querySelector('#coop-together [data-do=report]').click();
+            });
+            await waitFor(p, () => !!window.__report, 8000, 'copy relay report');
+            const report = await p.evaluate(() => window.__report);
+            const events = p === a ? /online with room code/.test(report) : /could not join .*Nobody is hosting/.test(report) && /:\d\d joined /.test(report) && /left \(code\)/.test(report);
+            check(p.label + ' copied report keeps relay events but omits room codes', events &&
+                [code, missing, 'K7M-2P9'].every((c) => !report.includes(c) && !report.includes(c.replace('-', ''))));
+        }
 
         for (const p of pages) await p.evaluate(() => Coop.together.close());
 

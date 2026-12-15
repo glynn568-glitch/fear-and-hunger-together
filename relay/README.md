@@ -2,16 +2,20 @@
 
 A tiny stateless WebSocket relay that lets players host and join with 6-character room codes (`K7M-2P9`) without `cloudflared` or port forwarding.
 
-## Option A: Deploy free on Cloudflare Workers (recommended)
+The Windows and Linux builds share the public endpoint in `relay/default.txt`. Leaving `relay` blank in `settings.json` selects it. If the host cannot get a code, the mod tries a Cloudflare Quick Tunnel. Hosts can also select **Cloudflare link** directly.
+
+For a private server, set the same `relay` URL in each player's `settings.json` or supply it via `FH_RELAY_URL`. A custom server disables automatic fallback.
+
+## Deploy on Cloudflare Workers
 
 ```bash
 cd relay
 npx wrangler deploy
 ```
 
-Once deployed, set `"relay": "https://fh-coop-relay.<your-subdomain>.workers.dev"` in `settings.json` (or `FH_RELAY_URL` env var) and bake that default URL into `server.js` when you are ready to release.
+Use the HTTPS URL of your deployed Worker.
 
-## Option B: Self-host on any Node server / VPS
+## Self-host on a Node server
 
 ```bash
 PORT=8787 node relay/server.js

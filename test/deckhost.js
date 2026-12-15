@@ -1,8 +1,7 @@
-// Hosting online on Linux, as a Steam Deck does it, through a real Cloudflare tunnel (WSL here).
-// deck.js covers play.sh and finding the game; this covers what only Linux can break: cloudflared's
-// Linux build fetched and checked against its published checksum, made runnable, started, and its
-// address handed out once it works. A Deck player once could not host at all (10/20, never explained);
-// nothing had ever run this. Needs the internet: gate mode internet only. Skipped where there is no WSL.
+// Hosting online on Linux, as a Steam Deck does it (WSL here). Exercise the public
+// room by default. FH_TEST_TUNNEL=1 also tests publishing a real Quick Tunnel.
+// Always verify the first-time Linux cloudflared download, checksum and executable.
+// A missing WSL installation fails the internet gate.
 // Port 8547, never 8420: WSL hands its localhost ports to Windows, and a game started on Windows
 // while this runs on 8420 plays on this test's server.
 const { spawnSync } = require('child_process');
@@ -36,46 +35,77 @@ rm -rf "$T"`, 300000);
     check('it is the build tunnel.js names (' + VERSION + ')', new RegExp('^SAYS .*version ' + VERSION.replace(/\./g, '\\.') + '\\b', 'm').test(out), (out.match(/^SAYS .*$/m) || [''])[0]);
 }
 
-// Host online the way the Together panel does it, with Hide my IP on, and reach the link from outside.
+// Runs inside WSL. Keep the invite in this process and only pass verdicts back to Windows.
+async function linuxHost(relay) {
+    const { checkInvite, relayOrigin, probeRoom, guestHello, sleep } = require('./test/lib');
+    const report = (name, ok) => console.log((ok ? 'OK ' : 'BAD ') + name);
+    const app = 'http://localhost:8547/coop/app';
+    const headers = { 'x-fh-app': '1', 'content-type': 'application/json' };
+    const online = (on) => fetch(app + '/online', {
+        method: 'POST', headers, body: JSON.stringify({ on, private: true }), signal: AbortSignal.timeout(90000),
+    }).then((r) => r.json());
+    let state, start;
+    try {
+        for (let tries = 0; tries < 4; tries++) {
+            start = Date.now();
+            state = await online(true);
+            if (relay || !/gave out no link/.test(state.error || '') || tries === 3) break;
+            await sleep(60000);
+        }
+        while (Date.now() - start < 120000 && state.mode === 'online' && !state.ready) {
+            await sleep(2000);
+            state = await (await fetch(app, { headers, signal: AbortSignal.timeout(10000) })).json();
+        }
+        report('Linux hands out a working invite within two minutes', state.ready && Date.now() - start <= 120000);
+        await checkInvite(state, report, relay);
+        if (relay) {
+            const socket = relayOrigin().replace(/^https:/, 'wss:') + '/join/' + state.code.replace('-', '');
+            report('a Linux guest reaches the game over public WSS with its room code', await guestHello(8547, socket));
+        } else {
+            const link = new URL(state.link);
+            const hello = link.origin + '/coop/hello';
+            const game = await (await fetch(hello + link.search, { signal: AbortSignal.timeout(20000) })).json();
+            report('a friend reaches this game through the link', game.fh === 'together' && game.hosting === true);
+            report('but not without its key', (await fetch(hello, { signal: AbortSignal.timeout(20000) })).status === 403);
+        }
+    } finally {
+        const stopped = await online(false);
+        report('Stop hosting goes back to just this PC', stopped.mode === 'local' && !stopped.link && !stopped.code);
+    }
+    await sleep(2000);
+    if (relay) report('the public relay retires the stopped room', await probeRoom(state.code, false));
+    console.log('DONE');
+}
+
 {
-    const r = wsl(`T=$(mktemp -d); H=$T/home
-mkdir -p "$H/.local/share/Steam/steamapps/common/Fear & Hunger" "$T/saves"
+    const relay = process.env.FH_TEST_TUNNEL !== '1';
+    const r = wsl(`set -e
+cd "${REPO}"
+T=$(mktemp -d); H=$T/home
+trap 'rm -rf "$T"' EXIT
+mkdir -p "$H/.local/share/Steam/steamapps/common/Fear & Hunger" "$T/saves" "$T/data"
+echo '{"relay":""}' > "$T/data/settings.json"
 printf '"libraryfolders"\\n{\\n\\t"0"\\n\\t{\\n\\t\\t"path"\\t\\t"%s"\\n\\t}\\n}\\n' "$H/.local/share/Steam" > "$H/.local/share/Steam/steamapps/libraryfolders.vdf"
 ln -s "${GAME}" "$H/.local/share/Steam/steamapps/common/Fear & Hunger/www"
-HOME=$H PATH="/usr/bin:/bin" FH_SAVES="$T/saves" sh ${REPO}/play.sh --no-browser --port=8547 > "$T/out" 2>&1 &
+unset FH_RELAY_URL FH_TUNNEL_FAKE FH_SETTINGS FH_RELAY FH_JOIN FH_TEST_DEFAULT_RELAY FH_QUICK_SERVICE FH_NS FH_DOH
+${relay ? '' : 'export FH_RELAY_URL=cloudflare'}
+if curl -s -m 2 -o /dev/null http://localhost:8547/; then echo 'BAD another process owns the Linux test port'; exit 1; fi
+HOME=$H PATH="/usr/bin:/bin" FH_DATA="$T/data" FH_SAVES="$T/saves" sh ./play.sh --no-browser --port=8547 > "$T/out" 2>&1 &
 PLAY=$!
-APP=http://localhost:8547/coop/app
-for i in $(seq 1 240); do curl -fs -o /dev/null http://localhost:8547/ && break; sleep 0.5; done
-for try in 1 2 3 4; do
-  T0=$(date +%s)
-  S=$(curl -s -m 90 -X POST -H 'x-fh-app: 1' -H 'content-type: application/json' -d '{"on":true,"private":true}' $APP/online)
-  echo "$S" | grep -q 'gave out no link' || break
-  sleep 60
-done
-while [ $(( $(date +%s) - T0 )) -lt 120 ] && echo "$S" | grep -q '"mode":"online"' && ! echo "$S" | grep -q '"ready":true'; do sleep 2; S=$(curl -s -H 'x-fh-app: 1' $APP); done
-echo "READY_AFTER $(( $(date +%s) - T0 ))"
-echo "STATE $S"
-L=$(echo "$S" | grep -o 'https://[a-z0-9-]*\\.trycloudflare\\.com/?k=[0-9a-f]*')
-ORIGIN=\${L%%/?k=*}; K=\${L##*k=}
-[ -n "$L" ] && echo "HELLO $(curl -s -m 20 "$ORIGIN/coop/hello?k=$K")"
-[ -n "$L" ] && echo "NOKEY $(curl -s -m 20 -o /dev/null -w '%{http_code}' "$ORIGIN/coop/hello")"
-echo "STOPPED $(curl -s -X POST -H 'x-fh-app: 1' -H 'content-type: application/json' -d '{"on":false}' $APP/online)"
-sleep 2
+trap 'kill "$PLAY" 2>/dev/null || true; wait "$PLAY" || true; rm -rf "$T"' EXIT
+for i in $(seq 1 240); do kill -0 "$PLAY"; curl -fs -o /dev/null http://localhost:8547/ && break; sleep 0.5; done
+kill -0 "$PLAY"
+"${NODE}" - <<'JS'
+(${linuxHost.toString()})(${relay}).catch((e) => {
+    console.log('BAD Linux checks failed (' + (e.cause?.code || e.code || e.name) + ')');
+    process.exitCode = 1;
+});
+JS
 echo "LEFT $(pgrep -fc '[c]loudflared tunnel .*127.0.0.1:8547')"
-# play.sh takes its server with it when it is stopped.
-kill $PLAY; sleep 1
-echo "--- server said"; cat "$T/out"; rm -rf "$T"`, 480000);
-    const out = (r.stdout || '') + (r.stderr || '');
-    const line = (k) => ((out.match(new RegExp('^' + k + ' (.*)$', 'm')) || [])[1] || '');
-    let state = {}, hello = {};
-    try { state = JSON.parse(line('STATE')); } catch (e) { /* checked below */ }
-    try { hello = JSON.parse(line('HELLO')); } catch (e) { /* checked below */ }
-    check('the host is online through a tunnel', /^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/\?k=[0-9a-f]+$/.test(state.link || ''), line('STATE').slice(0, 200) || out.slice(-600));
-    check('and its link is handed out as working within 2 minutes', state.ready === true, 'after ' + line('READY_AFTER') + ' s');
-    check('a friend reaches this game through the link', hello.fh === 'together' && hello.hosting === true, line('HELLO').slice(0, 200));
-    check('but not without its key', line('NOKEY') === '403', line('NOKEY'));
-    check('Stop hosting goes back to just this PC', /"mode":"local"/.test(line('STOPPED')), line('STOPPED').slice(0, 200));
-    check('and takes cloudflared with it', line('LEFT') === '0', line('LEFT'));
-    if (!state.ready) console.log(out.slice(out.indexOf('--- server said')).slice(0, 2000));
+`, 480000);
+    const out = r.stdout || '';
+    for (const [, verdict, name] of out.matchAll(/^(OK|BAD) (.+)$/gm)) check(name, verdict === 'OK');
+    check('Linux finished the live hosting checks', r.status === 0 && /^DONE$/m.test(out), r.error && r.error.code);
+    check('no cloudflared process remains', /^LEFT 0$/m.test(out));
 }
 process.exit(check.finish([]));

@@ -11,7 +11,7 @@ This is a free fan mod, not made or endorsed by Miro Haverinen. None of the game
 - **Chrome, Edge, Opera, or Brave** installed.
 - **Optional talking AI partner:** Claude Code, Codex, Grok Build, an API key (Anthropic, xAI Grok, OpenAI, Google Gemini, or OpenRouter), Hermes Agent, or a local model in Ollama / LM Studio. Without one, the partner still follows, heals itself, fights using built-in tactics, and takes typed commands.
 
-On first online host without a custom relay, the mod downloads `cloudflared` from Cloudflare and verifies its checksum. On Linux / Steam Deck, `play.sh` also fetches Node.js on first start if Node 18+ isn't installed.
+Room codes work out of the box. The first time you use a Cloudflare link, the mod downloads `cloudflared` and verifies its checksum. On Linux / Steam Deck, `play.sh` also fetches Node.js on first start if Node 18+ isn't installed.
 
 ## Starting
 
@@ -20,8 +20,9 @@ On first online host without a custom relay, the mod downloads `cloudflared` fro
 1. Install through the [itch.io desktop app](https://itch.io/app) for automatic updates, or extract the Windows ZIP from the [project page](https://phosphopho.itch.io/fear-and-hunger-together).
 2. Double-click **Fear & Hunger Together.exe** (a single ~6.3 MB standalone app; your browser opens automatically, and closing the window quits).
 3. Enter your name (bottom left), then open **Together** or choose New Game / Continue:
-   - **Host online:** gives you a shareable invite link, copied automatically. With a relay server URL set in `settings.json`, you get a short 6-character **room code** (such as `K7M-2P9`) as well.
-   - **Join a friend:** enter their room code or invite link (or click an invite link directly to launch and join).
+   - Choose **Host online** to get a six-character **room code**. Send it privately to your friends.
+   - Friends enter the code or paste an invite link under **Join a friend**, then select **Join**.
+   - If the built-in relay can't create a room, the host tries Cloudflare automatically. If someone can't join by code, choose **Stop hosting**, then **Cloudflare link**. Wait for the link to appear before sharing it.
    - **Lobby & Host Run Options:** pick a new run or a saved run, choose a character card (or load a save directly), toggle **Instanced loot**, **Balance changes**, or **Hexen anywhere**, and start when everyone is ready.
 
 The executable is unsigned. Windows may show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). Check the download source and [build details](docs/code-signing.md) before running it. If your antivirus detects a threat, stop and report the filename, version and detection name.
@@ -32,6 +33,7 @@ The executable is unsigned. Windows may show a [SmartScreen warning](https://lea
 2. Install **Google Chrome**, **Chromium**, **Microsoft Edge**, or **Brave** (on Steam Deck: Desktop Mode -> **Discover**).
 3. Unzip the Linux download anywhere (for example `~/Downloads`).
 4. Run `play.sh`. To launch from Steam Game Mode, add `play.sh` as a Non-Steam Game (**Games > Add a Non-Steam Game**, or add any program and point **Target** to `play.sh`) and select the **Gamepad** controller template if inputs aren't active.
+5. Open **Together** on the title screen. Choose **Host online** to get a code, or enter your friend's code or link under **Join a friend**.
 
 ## Getting back into a run
 
@@ -62,7 +64,7 @@ On a controller, **RT** lights a torch (`T`), **L3** swaps party formation (`C`)
 
 - **Fights:** Whoever touches an enemy hosts the battle; nearby players join automatically, watch the live stream, and enter commands for their own characters.
 - **Loot & bags:** Inventories stay personal. Containers are shared by default unless **Instanced loot** is enabled.
-- **Party line:** Up to four characters total across all players. Join a partner (`Enter` / `A`) to follow through doors and battles; hold any direction key to break out.
+- Press **Enter** or **A** to join a partner and follow them through doors and battles. Hold a direction to leave the line. The party fits four characters in total.
 - **Death & revival:** Fallen players spectate living teammates and can be revived at ritual circles (or with two Soul Stones when **Balance changes** is on). Hold Esc / B to release your character and pass their inventory to a partner.
 - **Sleeping & saving:** Resting in a bed saves everyone. Next session, any player in the run can host from their local copy of the save, and everyone else's matching slot is found automatically.
 
@@ -90,10 +92,13 @@ CLI equivalent from source: `node tools/bot.js --model sonnet --char priest`. On
 
 v2 stores saves, settings, partner config, and logs outside the extracted app folder so updates never wipe your progress:
 
-- **Windows:** `%APPDATA%\FearAndHungerTogether`
-- **Linux / Steam Deck:** `~/.local/share/fh-together` (or `$XDG_DATA_HOME/fh-together`)
-- **macOS:** `~/Library/Application Support/FearAndHungerTogether`
-- **Portable mode:** place an empty `.portable` file next to the app (or set `FH_DATA`) to use a local `data/` folder instead.
+| System | Data folder |
+| --- | --- |
+| Windows | `%APPDATA%\FearAndHungerTogether` |
+| Linux / Steam Deck | `~/.local/share/fh-together` (or `$XDG_DATA_HOME/fh-together`) |
+| macOS | `~/Library/Application Support/FearAndHungerTogether` |
+
+For **portable mode**, place an empty `.portable` file next to the app to use its local `data/` folder. You can also set `FH_DATA` to the folder of your choice.
 
 On first launch after v1, existing v1 saves, settings, and `partner-mind.json` are copied over automatically without touching your old files.
 
@@ -107,7 +112,9 @@ On first launch after v1, existing v1 saves, settings, and `partner-mind.json` a
 }
 ```
 
-Set `game` (doubled backslashes on Windows, like `"D:\\SteamLibrary\\steamapps\\common\\Fear & Hunger"`) only if automatic detection doesn't find your copy. Leave `relay` empty for automatic Cloudflare quick tunnels, or point it to your own relay server URL.
+Set `game` (doubled backslashes on Windows, like `"D:\\SteamLibrary\\steamapps\\common\\Fear & Hunger"`) only if automatic detection doesn't find your copy.
+
+Leave `relay` empty to use the built-in room server. This also works with an existing blank setting after an update. Set it to `"cloudflare"` to host with links by default and still join by room code. If you set a custom relay URL, everyone using that room code needs the same relay. Custom servers never switch providers automatically.
 
 ## Good to know
 
@@ -117,7 +124,7 @@ Set `game` (doubled backslashes on Windows, like `"D:\\SteamLibrary\\steamapps\\
 - Online hosting keeps **Hide my IP address** on by default (traffic and fight video route through your Cloudflare tunnel or relay). Turning it off allows peer-to-peer WebRTC via public STUN servers, which exposes your IP to connected players.
 - Saves live in your user-data folder (`%APPDATA%\FearAndHungerTogether\saves` on Windows, `~/.local/share/fh-together/saves` on Linux) on each player's own PC, not in the game's own save folder.
 - API keys pasted in **Together** stay in plain text in `partner-mind.json` inside your user-data folder; don't share that file.
-- Found a bug? Press **Ctrl+Shift+B** (or click **Copy a bug report** in **Together**). Room keys, API keys, and your Windows username are scrubbed automatically. Logs are `server-8420.log` and `launcher.log` in your user-data folder.
+- Found a bug? Press **Ctrl+Shift+B** (or click **Copy a bug report** in **Together**). The report hides room codes, link keys, API keys and your Windows username. Review it before sharing. Logs are `server-8420.log` and `launcher.log` in your user-data folder.
 
 ## For developers & tinkerers
 

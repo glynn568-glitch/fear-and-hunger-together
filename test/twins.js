@@ -515,8 +515,8 @@ const TWINS = {
     'one-tunnel': {
         why: '11/22: hosting online a second time replaced the key and link while already online',
         suite: 'houndhold', file: 'server.js',
-        find: '        if (!online) {\n',
-        put: '        if (true) {\n',
+        find: '        } else if (!online) {\n',
+        put: '        } else if (true) {\n',
     },
     'deck-title': {
         why: 'A second launch selected an unrelated window by a word in its title.',
@@ -972,6 +972,12 @@ const TWINS = {
         find: '    const hexenMouse = () => hexenOpen() || hexenAsks();',
         put: '    const hexenMouse = () => hexenOpen();',
     },
+    'four-map-return': {
+        why: 'After a battle the death test could leave a loading map before its windows existed.',
+        suite: 'four', file: 'test/four.js',
+        find: 'T.onMap() && SceneManager.isCurrentSceneStarted() &&\n            !SceneManager.isSceneChanging() && !!SceneManager._scene._mapNameWindow',
+        put: 'SceneManager._scene instanceof Scene_Map && !SceneManager.isSceneChanging()',
+    },
     'hexen-scene-ready': {
         why: 'The menu test probed a Scene_Map before RPG Maker had constructed its choice window.',
         suite: 'hexen', file: 'test/hexen.js',
@@ -1287,6 +1293,21 @@ const TWINS = {
         why: 'links were handed out before Cloudflare published them',
         suite: 'publish', file: 'tools/tunnel.js',
         find: 'zoneServers().then(viaZone).catch(() => viaHttps());', put: 'done();',
+    },
+    'pending-invite': {
+        why: 'the host was told they were online before the invite was usable',
+        suite: 'publish', file: 'client/together.js',
+        find: 'else if (online && !s.ready) status =', put: 'else if (false) status =',
+    },
+    'dns-timeout': {
+        why: 'after 90 seconds an edge connection made an unpublished invite look ready',
+        suite: 'publish', file: 'tools/tunnel.js',
+        find: "if (dnsAnswer === 'no') return false;", put: "if (dnsAnswer === 'no') return slow() && this.registered;",
+    },
+    'dns-alias': {
+        why: 'an alias without an address was enough to publish an unusable invite',
+        suite: 'publish', file: 'tools/tunnel.js', rests: ['native/src/tunnel.rs'],
+        find: 'r.resolve4(name).then', put: 'r.resolveAny(name).then',
     },
     'dns-authoritative': {
         why: 'links were held up to 90 s: asked too early, the public resolver remembered "no such name" for a minute',
@@ -1615,6 +1636,12 @@ const TWINS = {
         find: '            if (others.some((p) => (p === host || (p.lob && p.lob.ready)) && this.lobbyChar(p) === want) || this.lobbyBusy().has(want)) {',
         put: '            if (false) {',
     },
+    'relay-report-code': {
+        why: 'a guest shared live and refused room codes when copying a bug report',
+        suite: 'v2-e2e', file: 'server.js',
+        find: "return j.kind === 'code' ? 'relay room' : j.origin;",
+        put: "return j.kind === 'code' ? j.code : j.origin;",
+    },
     'relay-code-parse': {
         why: 'v2: 6-character room codes must route through the configured relay server',
         suite: 'v2-e2e', file: 'tools/relay-client.js',
@@ -1704,6 +1731,36 @@ const TWINS = {
         suite: 'uifix', file: 'client/net.js',
         find: '    ws.onclose = function (ev) {\n        if (Coop._ws !== ws) return;',
         put: '    ws.onclose = function (ev) {',
+    },
+    'relay-default': {
+        why: 'requiring explicit configuration sent fresh installs and upgrades straight to Cloudflare',
+        suite: 'relaydefault', file: 'server.js',
+        find: "const preferTunnel = configuredRelay.toLowerCase() === 'cloudflare';",
+        put: "const preferTunnel = !configuredRelay || configuredRelay.toLowerCase() === 'cloudflare';",
+    },
+    'relay-fallback': {
+        why: 'an unavailable default relay must still let the host send a private Cloudflare link',
+        suite: 'relaydefault', file: 'server.js', rests: ['client/together.js'],
+        find: 'if (customRelay) throw e;',
+        put: 'throw e;',
+    },
+    'relay-custom': {
+        why: 'a failed custom relay must never move a host to Cloudflare without consent',
+        suite: 'relaydefault', file: 'server.js',
+        find: 'if (customRelay) throw e;',
+        put: 'if (false) throw e;',
+    },
+    'relay-stop': {
+        why: 'a stopped room request must not start the backup when the pending socket closes',
+        suite: 'relaydefault', file: 'server.js', rests: ['tools/relay-client.js'],
+        find: 'if (hosting !== job) return;\n            if (relayHost) { relayHost.stop(); relayHost = null; }',
+        put: 'if (relayHost) { relayHost.stop(); relayHost = null; }',
+    },
+    'relay-wrong-room': {
+        why: 'the probe must confirm the exact code the guest entered',
+        suite: 'relaydefault', file: 'server.js',
+        find: 'if (!info || info.ok !== true || info.code !== j.code)',
+        put: 'if (!info || info.ok !== true)',
     },
 };
 

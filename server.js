@@ -38,7 +38,16 @@ const { Partners } = require('./partners');
 const { Tunnel } = require('./tools/tunnel');
 const { RelayHost, parseTarget } = require('./tools/relay-client');
 
-const RELAY_URL = String(process.env.FH_RELAY_URL || SETTINGS.relay || '').trim().replace(/\/+$/, '');
+// Blank in existing settings means follow the shipped default. A host can
+// prefer Cloudflare and still join someone else's room by code.
+const relayOverride = (process.env.FH_RELAY_URL || '').trim();
+const configuredRelay = relayOverride || String(SETTINGS.relay || '').trim();
+const preferTunnel = configuredRelay.toLowerCase() === 'cloudflare';
+const customRelay = !!configuredRelay && !preferTunnel;
+const testRelay = (process.env.FH_TEST_DEFAULT_RELAY || '').trim();
+const testTunnel = !testRelay && !relayOverride && (process.env.FH_TUNNEL_FAKE || process.env.FH_QUICK_SERVICE);
+const RELAY_URL = (customRelay ? configuredRelay : testRelay ||
+    fs.readFileSync(path.join(__dirname, 'relay', 'default.txt'), 'utf8').trim()).replace(/\/+$/, '');
 
 // FH_JOIN: play in a friend's game. This server serves this PC's own copy of
 // the game and passes only the co-op traffic (the socket and the save files)
@@ -47,6 +56,9 @@ const RELAY_URL = String(process.env.FH_RELAY_URL || SETTINGS.relay || '').trim(
 let JOIN = null;
 function parseJoin(link) {
     return parseTarget(link, RELAY_URL);
+}
+function joinLogTarget(j) {
+    return j.kind === 'code' ? 'relay room' : j.origin;
 }
 if (process.env.FH_JOIN) {
     try { JOIN = parseJoin(process.env.FH_JOIN); } catch (e) {
@@ -432,15 +444,57 @@ wss.on('connection', (ws, req) => acceptSocket(ws, req, isHost(req)));
 // cannot send to this server without being refused first by the browser.
 const tunnel = new Tunnel(PORT);
 let relayHost = null;
+let hosting = null; // identity protects a new request against an old connection finishing late
+let cloudflareFallback = false;
 let online = false; // hosting through the relay or tunnel
 let offer = ''; // a join code or link handed over by the launcher
 let offerAt = 0; // when: the same link clicked twice is offered twice
 let droppedAt = 0; // when the connection last dropped by itself: the panel tells the host
-tunnel.onDrop = () => { online = false; KEY = process.env.FH_KEY || ''; droppedAt = Date.now(); console.log('the tunnel dropped; not online any more'); broadcastAppState(); };
+tunnel.onDrop = () => hostingDropped('tunnel');
 tunnel.onReady = () => broadcastAppState();
 
-function useRelay() {
-    return !!(RELAY_URL && !process.env.FH_TUNNEL_FAKE);
+function stopHosting() {
+    hosting = null;
+    online = false;
+    cloudflareFallback = false;
+    tunnel.stop();
+    if (relayHost) { relayHost.stop(); relayHost = null; }
+    KEY = process.env.FH_KEY || '';
+}
+
+function hostingDropped(provider) {
+    stopHosting();
+    droppedAt = Date.now();
+    console.log('the ' + provider + ' dropped; not online any more');
+    broadcastAppState();
+}
+
+async function startHosting(job, useTunnel) {
+    if (!useTunnel && !preferTunnel && !testTunnel) {
+        try {
+            const host = new RelayHost(RELAY_URL, (vs, req) => acceptSocket(vs, req, false));
+            relayHost = host;
+            host.onDrop = () => { if (hosting === job) hostingDropped('relay'); };
+            await host.start();
+            if (hosting !== job) return;
+            online = true;
+            console.log('online with room code' + (room.relayOnly ? ' (private)' : ''));
+            return;
+        } catch (e) {
+            if (hosting !== job) return;
+            if (relayHost) { relayHost.stop(); relayHost = null; }
+            // Never move a custom server's players to a different provider on failure.
+            if (customRelay) throw e;
+            cloudflareFallback = true;
+            console.log('could not create a room code; trying Cloudflare');
+        }
+    }
+    KEY = require('crypto').randomBytes(8).toString('hex');
+    await tunnel.start();
+    if (hosting !== job) return;
+    online = true;
+    console.log('online through Cloudflare' + (room.relayOnly ? ' (private)' : ''));
+    if (!(await tunnel.whenReady(8000)) && hosting === job) console.log('the link is not published yet; waiting for Cloudflare');
 }
 
 function listSavedPlayers() {
@@ -457,7 +511,7 @@ function listSavedPlayers() {
 }
 
 function appState() {
-    const isRelay = !!(relayHost && relayHost.code);
+    const isRelay = !!(online && relayHost && relayHost.code);
     const ready = online && (isRelay ? relayHost.ready : tunnel.ready);
     const link = online ? (isRelay ? relayHost.formatted : (tunnel.url ? tunnel.url + '/?k=' + KEY : '')) : '';
     return {
@@ -465,6 +519,7 @@ function appState() {
         link,
         code: isRelay ? relayHost.formatted : '',
         relay: isRelay,
+        cloudflareFallback: online && cloudflareFallback,
         ready,
         joined: JOIN ? JOIN.link : '',
         private: !!room.relayOnly,
@@ -502,7 +557,9 @@ function bugReport() {
         '', '--- server log (end) ---', log ? log.filter((l) => !isMeter(l) && !isNote(l)).slice(-300).join('\n') : '(none)',
         '', '--- meters (latest) ---', log ? log.filter(isMeter).slice(-8).join('\n') || '(none yet)' : '(none)',
         '', '--- players\' notes (end) ---', log ? log.filter(isNote).slice(-150).join('\n') || '(none yet)' : '(none)',
-        '', '--- launcher log (end) ---', tail(path.join(data, 'launcher.log'), 40),
+        // A previous launcher's log can contain displayed or compact room codes.
+        '', '--- launcher log (end) ---', tail(path.join(data, 'launcher.log'), 40)
+            .replace(/\b(online with room code |(?:joined|left) (?:room )?|could not join )[A-Z2-9]{3}-?[A-Z2-9]{3}\b/g, '$1(code)'),
     ].join('\n');
     const home = os.homedir();
     return text.split(home).join('~')
@@ -520,12 +577,14 @@ async function probeHost(j) {
     if (j.kind === 'code') {
         let res;
         try {
-            res = await fetch(j.httpOrigin + '/probe/' + j.code, { signal: AbortSignal.timeout(10000) });
+            res = await fetch(j.httpOrigin + '/probe/' + j.code, { signal: AbortSignal.timeout(10000), redirect: 'error' });
         } catch (e) {
             return 'Cannot reach the relay server. Check your internet connection.';
         }
         if (res.status === 404) return 'Nobody is hosting with that code. Check the code or ask your friend.';
         if (!res.ok) return 'Cannot reach that room code right now.';
+        const info = await res.json().catch(() => null);
+        if (!info || info.ok !== true || info.code !== j.code) return 'Cannot reach that room code right now.';
         return '';
     }
     let res;
@@ -568,44 +627,24 @@ async function handleApp(req, res, pathname) {
     const body = await readJson(req);
     if (pathname === '/coop/app/online') {
         if (JOIN) { reply(200, { error: 'You are in a friend\'s game. Leave it first.' }); return; }
+        if (body.on && hosting && !online) { reply(200, { error: 'Already connecting. Please wait.' }); return; }
         room.relayOnly = !!body.private;
         // Every page, a joiner's too, stops or starts direct video at once.
         room.broadcast({ t: 'relay', on: room.relayOnly });
         if (!body.on) {
-            tunnel.stop();
-            if (relayHost) { relayHost.stop(); relayHost = null; }
-            online = false;
-            KEY = process.env.FH_KEY || '';
-            broadcastAppState();
-            reply(200, appState());
-            return;
-        }
-        if (!online) {
-            if (useRelay()) {
-                relayHost = new RelayHost(RELAY_URL, (vs, req) => acceptSocket(vs, req, false));
-                relayHost.onDrop = () => {
-                    online = false;
-                    relayHost = null;
-                    droppedAt = Date.now();
-                    console.log('the relay disconnected; not online any more');
-                    broadcastAppState();
-                };
-                try {
-                    const code = await relayHost.start();
-                    online = true;
-                    console.log('online with room code ' + code + (room.relayOnly ? ' (private)' : ''));
-                } catch (e) {
-                    relayHost = null;
-                    reply(200, { error: 'Could not go online: ' + e.message });
+            stopHosting();
+        } else if (!online) {
+            const job = {};
+            hosting = job;
+            try {
+                await startHosting(job, body.cloudflare === true);
+            } catch (e) {
+                if (hosting === job) {
+                    const why = cloudflareFallback ? 'Could not create a room code or start Cloudflare. ' : 'Could not go online: ';
+                    stopHosting();
+                    reply(200, { error: why + e.message });
                     return;
                 }
-            } else {
-                KEY = require('crypto').randomBytes(8).toString('hex');
-                try { await tunnel.start(); } catch (e) { KEY = process.env.FH_KEY || ''; reply(200, { error: 'Could not go online: ' + e.message }); return; }
-                online = true;
-                console.log('online at ' + tunnel.url + '/?k=' + KEY + (room.relayOnly ? ' (private)' : ''));
-                // Usually a few seconds; the panel follows on if Cloudflare is slower.
-                if (!(await tunnel.whenReady(8000))) console.log('the link is not published yet; waiting for Cloudflare');
             }
         }
         broadcastAppState();
@@ -618,14 +657,11 @@ async function handleApp(req, res, pathname) {
         try { j = parseJoin(body.link); } catch (e) { reply(200, { error: e.message || 'Enter a 6-character room code or host link.' }); return; }
         const why = await probeHost(j);
         // Kept on this PC too: a friend who cannot join is the one whose log gets sent (11/22 review C9).
-        if (why) { console.log('could not join ' + (j.link || j.origin) + ': ' + why); reply(200, { error: why }); return; }
-        tunnel.stop();
-        if (relayHost) { relayHost.stop(); relayHost = null; }
-        online = false;
-        KEY = process.env.FH_KEY || '';
+        if (why) { console.log('could not join ' + joinLogTarget(j) + ': ' + why); reply(200, { error: why }); return; }
+        stopHosting();
         JOIN = j;
         offer = '';
-        console.log('joined ' + (j.code ? 'room ' + j.code : j.origin));
+        console.log('joined ' + joinLogTarget(j));
         reconnectPages();
         broadcastAppState();
         reply(200, appState());
@@ -647,7 +683,7 @@ async function handleApp(req, res, pathname) {
     }
     if (pathname === '/coop/app/leave') {
         if (!body.fromTitle) { reply(200, { error: 'Go back to the title screen first.' }); return; }
-        if (JOIN) { console.log('left ' + (JOIN.code ? 'room ' + JOIN.code : JOIN.origin)); JOIN = null; reconnectPages(); }
+        if (JOIN) { console.log('left ' + joinLogTarget(JOIN)); JOIN = null; reconnectPages(); }
         broadcastAppState();
         reply(200, appState());
         return;

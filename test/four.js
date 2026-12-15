@@ -92,8 +92,26 @@ async function press(page, code) {
         check('each player chose for their own character, all four', order.slice().sort().join() === '1,3,4,5', order.join(' > '));
         await waitFor(a, () => BattleManager._phase !== 'input', 10000, 'the round plays');
 
+        // Di is the first to die next. Reproduce a slow map load on the return
+        // from spectating, before the engine creates the window that stop() closes.
+        await d.evaluate(() => {
+            const ready = Scene_Map.prototype.isReady;
+            let until;
+            Scene_Map.prototype.isReady = function () {
+                if (!until) {
+                    T.slowReturn = !this._mapNameWindow && !SceneManager.isCurrentSceneStarted();
+                    until = performance.now() + 1200;
+                }
+                if (performance.now() < until) return false;
+                Scene_Map.prototype.isReady = ready;
+                return ready.call(this);
+            };
+        });
         await a.evaluate(() => { $gameActors.actor(4).setHp(21); $gameActors.actor(5).setHp(33); BattleManager.abort(); });
-        for (const pg of pages) await waitFor(pg, () => SceneManager._scene instanceof Scene_Map && !SceneManager.isSceneChanging(), 20000, pg.label + ' back on the map');
+        for (const pg of pages) await waitFor(pg, () => T.onMap() && SceneManager.isCurrentSceneStarted() &&
+            !SceneManager.isSceneChanging() && !!SceneManager._scene._mapNameWindow, 20000, pg.label + ' back on the map');
+        check('Di returned through an unfinished map and reached the playable scene', await d.evaluate(() =>
+            T.slowReturn && SceneManager.isCurrentSceneStarted() && !!SceneManager._scene._mapNameWindow));
         const after = await Promise.all(pages.map((pg) => pg.evaluate(() => ({ party: $gameParty._actors.join(), hp: $gameParty.leader().hp, battle: !!Coop.battle }))));
         check('everyone comes home with their own character', after.map((x) => x.party).join(' ') === '1 3 4 5' && after.every((x) => !x.battle), JSON.stringify(after));
         check('wounds come home with them', after[2].hp === 21 && after[3].hp === 33, after.map((x) => x.hp).join(','));
@@ -111,7 +129,7 @@ async function press(page, code) {
         for (const pg of pages) await waitFor(pg, () => SceneManager._scene instanceof Scene_Gameover, 15000, pg.label + ' game over');
         check('the last death ends it for all four', true);
     } catch (e) {
-        check('ran to the end', false, e.message);
+        check('ran to the end', false, e.stack || e.message);
     } finally {
         await browser.close();
         for (const s of servers) s.kill();

@@ -1,6 +1,6 @@
 //=============================================================================
-// fh-coop: "Together" on the title screen. Host online (a link to send),
-// join a friend's game (paste their link), call in an AI partner. The server
+// fh-coop: "Together" on the title screen. Host online, join a friend's
+// game by code or link, or call in an AI partner. The server
 // on this PC does the switching (/coop/app in server.js); the page then
 // reconnects through whatever it has become.
 //=============================================================================
@@ -13,9 +13,10 @@
         + '<div class="status"></div>'
         + '<div data-part="host"><h3>Play with friends</h3>'
         + '<div class="row"><button class="big" data-do="online">Host online</button><button data-do="offline" hidden>Stop hosting</button>'
+        + '<button data-do="cloudflare">Cloudflare link</button>'
         + '<label><input type="checkbox" data-do="private"> Hide my IP address</label></div>'
-        + '<div data-part="link" hidden><div class="row"><div class="code-banner" data-field="code" hidden></div></div>'
-        + '<div class="row"><input type="text" readonly data-field="link"><button data-do="copy">Copy</button></div></div></div>'
+        + '<div data-part="link" hidden><div class="row"><div class="code-banner" data-field="code" hidden></div>'
+        + '<input type="text" readonly data-field="link"><button data-do="copy">Copy</button></div></div></div>'
         + '<div data-part="join"><h3>Join a friend</h3>'
         + '<div class="row"><input type="text" spellcheck="false" autocomplete="off" placeholder="Room code (e.g. K7M-2P9) or host link" data-field="join"></div>'
         + '<div class="row"><button class="big" data-do="join">Join</button></div></div>'
@@ -33,6 +34,8 @@
     const why = $('.why');
     let state = { mode: 'local' };
     let busy = false;
+    let requestId = 0;
+    const connecting = () => busy === 'online' || busy === 'cloudflare';
     let copyWhenReady = false;
 
     function api(pathname, body) {
@@ -46,21 +49,30 @@
     function show(s) {
         state = s;
         const joined = s.mode === 'joined', online = s.mode === 'online';
-        $('.status').textContent = joined ? 'You are in a friend\'s game.' : online ? (s.ready ? (s.code ? 'Online. Share your room code or link with friends.' : 'Online. Send your friends the link.') : 'Online. Your link is being published; it is copied as soon as it works.') : 'Just you, on this PC.';
+        let status = 'Just you, on this PC.';
+        if (joined) status = 'You are in a friend\'s game.';
+        else if (connecting()) status = busy === 'cloudflare' ? 'Starting Cloudflare...' : 'Going online...';
+        else if (online && !s.ready) status = (s.cloudflareFallback ? 'Room codes are unavailable. ' : '') + 'Waiting for Cloudflare to publish your link. If it takes several minutes, try hosting again later.';
+        else if (online && s.cloudflareFallback) status = 'Room codes are unavailable. Send your friends this Cloudflare link.';
+        else if (online) status = s.code ? 'Online. Send your friends this room code.' : 'Online. Send your friends the link.';
+        $('.status').textContent = status;
         const nameEl = $('[data-field=name]');
         if (nameEl && document.activeElement !== nameEl) nameEl.value = Coop.name || Coop.loadName() || '';
         $('[data-part=host]').hidden = joined;
-        $('[data-part=join]').hidden = joined || online;
+        $('[data-part=join]').hidden = joined || online || connecting();
         $('[data-part=leave]').hidden = !joined;
         $('[data-part=partner]').hidden = joined;
-        $('[data-do=online]').hidden = online;
-        $('[data-do=offline]').hidden = !online;
+        $('[data-do=online]').hidden = online || connecting();
+        $('[data-do=cloudflare]').hidden = online || connecting();
+        $('[data-do=offline]').hidden = !online && !connecting();
         $('[data-part=link]').hidden = !online || !s.ready;
         $('[data-field=code]').textContent = s.code || '';
         $('[data-field=code]').hidden = !online || !s.ready || !s.code;
-        $('[data-field=link]').value = s.link || '';
+        $('[data-field=link]').value = online && s.ready ? s.link || '' : '';
+        $('[data-field=link]').hidden = !!s.code;
+        $('[data-do=copy]').textContent = s.code ? 'Copy code' : 'Copy link';
         $('[data-do=private]').checked = !!s.private;
-        $('[data-do=private]').disabled = online;
+        $('[data-do=private]').disabled = online || connecting();
         showRules();
     }
 
@@ -141,21 +153,42 @@
     }
 
     function act(what) {
-        if (busy) return;
+        if (busy && !(what === 'offline' && connecting())) return;
         const run = (text, p, after) => {
-            busy = true;
+            const id = ++requestId;
+            busy = what;
             why.classList.remove('bad');
             why.textContent = text;
-            p.then((s) => { busy = false; why.textContent = ''; show(s); if (after) after(s); })
-                .catch((e) => { busy = false; why.textContent = e.message; why.classList.add('bad'); Coop.note('Together: ' + e.message); });
+            if (connecting()) show({ ...state, private: $('[data-do=private]').checked });
+            p.then((s) => {
+                if (id !== requestId) return;
+                busy = false;
+                why.textContent = '';
+                show(s);
+                if (after) after(s);
+            }).catch((e) => {
+                if (id !== requestId) return;
+                busy = false;
+                show(state);
+                why.textContent = e.message;
+                why.classList.add('bad');
+                Coop.note('Together: ' + e.message);
+            });
         };
-        if (what === 'online') {
+        if (what === 'online' || what === 'cloudflare') {
             commitTogetherName();
-            run('Going online... (the first time takes a little longer)', api('/online', { on: true, private: $('[data-do=private]').checked }), (s) => { if (s.ready) copy(s.link, 'Online. The link is copied: send it to your friends.'); else copyWhenReady = true; });
+            const cloudflare = what === 'cloudflare';
+            run('', api('/online', {
+                on: true, private: $('[data-do=private]').checked, cloudflare,
+            }), (s) => {
+                copyWhenReady = s.mode === 'online' && !s.ready;
+                if (s.ready) copy(s.link, s.code ? 'Room code copied.' : 'Link copied.');
+            });
         } else if (what === 'offline') {
+            copyWhenReady = false;
             run('', api('/online', { on: false, private: $('[data-do=private]').checked }));
         } else if (what === 'copy') {
-            copy(state.link, 'Copied.');
+            if (state.mode === 'online' && state.ready) copy(state.link, 'Copied.');
         } else if (what === 'join') {
             commitTogetherName();
             const link = $('[data-field=join]').value.trim();
@@ -297,6 +330,7 @@
     }
     function applyAppState(s) {
         if (!s) return;
+        const wasRelay = state.relay;
         state = s;
         if (box.classList.contains('open') && !busy) show(s);
         // The tunnel or code was slow to publish, and works now.
@@ -309,7 +343,8 @@
         // The tunnel dropped: the link friends have is dead, and only the host can make a new one.
         if (s.droppedAt !== dropSeen) {
             if (dropSeen !== null && s.droppedAt && s.mode === 'local') {
-                const said = 'Your link stopped working. Host online again and send the new link.';
+                const said = wasRelay ? 'Your room disconnected. Host online again and send the new code or link.' :
+                    'Your link stopped working. Host online again and send the new link.';
                 Coop.toast(said, 15000);
                 if (box.classList.contains('open')) { why.classList.add('bad'); why.textContent = said; }
             }
@@ -323,9 +358,8 @@
 
     function copy(text, said) {
         if (!text) return;
-        const done = () => { why.textContent = said; };
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, () => { $('[data-field=link]').select(); document.execCommand('copy'); done(); });
-        else { $('[data-field=link]').select(); document.execCommand('copy'); done(); }
+        const done = (message) => { if (state.link === text) why.textContent = message; };
+        writeClipboard(text).then(() => done(said), () => done('Could not copy. Select the invite and copy it manually.'));
     }
 
     function open(focusJoin) {

@@ -51,33 +51,20 @@ pub fn format_code(code: &str) -> String {
     }
 }
 
-pub fn ws_origin(relay_url: &str) -> Result<String, String> {
-    let u = Url::parse(relay_url.trim()).map_err(|e| e.to_string())?;
-    let proto = if u.scheme() == "https" || u.scheme() == "wss" {
-        "wss"
-    } else {
-        "ws"
+fn relay_origin(relay_url: &str, websocket: bool) -> Result<String, String> {
+    const INVALID: &str = "Use an HTTP, HTTPS, WS or WSS relay address.";
+    let u = Url::parse(relay_url.trim()).map_err(|_| INVALID.to_string())?;
+    let proto = match (u.scheme(), websocket) {
+        ("https" | "wss", true) => "wss",
+        ("https" | "wss", false) => "https",
+        ("http" | "ws", true) => "ws",
+        ("http" | "ws", false) => "http",
+        _ => return Err(INVALID.to_string()),
     };
     let host_port = match (u.host_str(), u.port()) {
         (Some(h), Some(p)) => format!("{}:{}", h, p),
         (Some(h), None) => h.to_string(),
-        _ => return Err("relay URL has no host".to_string()),
-    };
-    let path = u.path().trim_end_matches('/');
-    Ok(format!("{}://{}{}", proto, host_port, path))
-}
-
-pub fn http_origin(relay_url: &str) -> Result<String, String> {
-    let u = Url::parse(relay_url.trim()).map_err(|e| e.to_string())?;
-    let proto = if u.scheme() == "https" || u.scheme() == "wss" {
-        "https"
-    } else {
-        "http"
-    };
-    let host_port = match (u.host_str(), u.port()) {
-        (Some(h), Some(p)) => format!("{}:{}", h, p),
-        (Some(h), None) => h.to_string(),
-        _ => return Err("relay URL has no host".to_string()),
+        _ => return Err(INVALID.to_string()),
     };
     let path = u.path().trim_end_matches('/');
     Ok(format!("{}://{}{}", proto, host_port, path))
@@ -128,8 +115,8 @@ pub fn parse_target(input: &str, relay_url: &str) -> Result<JoinTarget, String> 
         }
         return Ok(JoinTarget::Code {
             display: format_code(&code),
-            ws_origin: ws_origin(relay_url)?,
-            http_origin: http_origin(relay_url)?,
+            ws_origin: relay_origin(relay_url, true)?,
+            http_origin: relay_origin(relay_url, false)?,
             link: format_code(&code),
             code,
         });
@@ -229,54 +216,49 @@ enum RelayOut {
 pub type OnRelayClient = Arc<dyn Fn(VirtualSocket, mpsc::UnboundedReceiver<VirtualMsg>, String) + Send + Sync>;
 
 pub struct RelayHost {
-    relay_ws: String,
-    pub code: Arc<Mutex<String>>,
-    pub formatted: Arc<Mutex<String>>,
-    pub ready: Arc<AtomicBool>,
-    stop_tx: Mutex<Option<mpsc::UnboundedSender<RelayOut>>>,
+    pub formatted: String,
+    stop_tx: mpsc::UnboundedSender<RelayOut>,
 }
 
 impl RelayHost {
-    pub fn new(relay_url: &str) -> Result<Self, String> {
-        Ok(Self {
-            relay_ws: ws_origin(relay_url)?,
-            code: Arc::new(Mutex::new(String::new())),
-            formatted: Arc::new(Mutex::new(String::new())),
-            ready: Arc::new(AtomicBool::new(false)),
-            stop_tx: Mutex::new(None),
-        })
-    }
-
-    pub async fn start(
-        &self,
+    pub async fn connect(
+        relay_url: &str,
         on_client: OnRelayClient,
         on_drop: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<String, String> {
-        {
-            let f = self.formatted.lock().unwrap();
-            if self.ready.load(Ordering::Relaxed) && !f.is_empty() {
-                return Ok(f.clone());
+    ) -> Result<Self, String> {
+        let url = format!("{}/host", relay_origin(relay_url, true)?);
+        // Keep the socket in this future until the code arrives. A timeout or
+        // cancelled host request must leave no task that can later take clients.
+        let (ws, formatted) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut ws, _) = connect_async(&url)
+                .await
+                .map_err(|e| format!("Could not connect to the relay: {}", e))?;
+            loop {
+                match ws.next().await {
+                    Some(Ok(TMsg::Text(txt))) => {
+                        let msg = serde_json::from_str::<Value>(&txt).unwrap_or(Value::Null);
+                        let code = msg.get("code").and_then(Value::as_str).unwrap_or("");
+                        let formatted = format_code(code);
+                        if msg.get("t").and_then(Value::as_str) != Some("hosted") || formatted.is_empty() {
+                            return Err("The relay did not return a valid room code.".to_string());
+                        }
+                        return Ok((ws, formatted));
+                    }
+                    Some(Ok(TMsg::Ping(_) | TMsg::Pong(_))) => continue,
+                    _ => return Err("Relay closed before room code arrived.".to_string()),
+                }
             }
-        }
-        let url = format!("{}/host", self.relay_ws);
-        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(&url))
-            .await
-            .map_err(|_| "Relay did not answer within 10 seconds.".to_string())?
-            .map_err(|e| format!("Could not connect to the relay: {}", e))?;
+        })
+        .await
+        .map_err(|_| "Relay did not answer within 10 seconds.".to_string())??;
 
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayOut>();
-        *self.stop_tx.lock().unwrap() = Some(out_tx.clone());
-
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
-        let code_ref = self.code.clone();
-        let fmt_ref = self.formatted.clone();
-        let ready_ref = self.ready.clone();
+        let stop_tx = out_tx.clone();
 
         tokio::spawn(async move {
             let clients: Arc<Mutex<HashMap<u8, (mpsc::UnboundedSender<VirtualMsg>, Arc<AtomicBool>)>>> =
                 Arc::new(Mutex::new(HashMap::new()));
-            let mut ready_tx = Some(ready_tx);
             let mut last_pong = Instant::now();
             let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
             ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -316,17 +298,6 @@ impl RelayHost {
                                 match t {
                                     "_pong" => {
                                         last_pong = Instant::now();
-                                    }
-                                    "hosted" => {
-                                        if let Some(c) = v.get("code").and_then(|x| x.as_str()) {
-                                            let f = format_code(c);
-                                            *code_ref.lock().unwrap() = c.to_string();
-                                            *fmt_ref.lock().unwrap() = f.clone();
-                                            ready_ref.store(true, Ordering::SeqCst);
-                                            if let Some(tx) = ready_tx.take() {
-                                                let _ = tx.send(Ok(f));
-                                            }
-                                        }
                                     }
                                     "_open" => {
                                         let cid = v.get("cid").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
@@ -382,37 +353,21 @@ impl RelayHost {
                 }
             }
 
-            let was_ready = ready_ref.swap(false, Ordering::SeqCst);
-            *code_ref.lock().unwrap() = String::new();
-            *fmt_ref.lock().unwrap() = String::new();
             let leftover: Vec<_> = clients.lock().unwrap().drain().collect();
             for (_, (tx, closed)) in leftover {
                 closed.store(true, Ordering::SeqCst);
                 let _ = tx.send(VirtualMsg::Closed(1006, "relay closed".to_string()));
             }
-            if let Some(tx) = ready_tx.take() {
-                let _ = tx.send(Err("Could not connect to the relay.".to_string()));
-            } else if was_ready {
-                on_drop();
-            }
+            on_drop();
         });
 
-        tokio::time::timeout(Duration::from_secs(10), ready_rx)
-            .await
-            .map_err(|_| {
-                self.stop();
-                "Relay did not answer within 10 seconds.".to_string()
-            })?
-            .map_err(|_| "Relay closed before room code arrived.".to_string())?
+        Ok(Self { formatted, stop_tx })
     }
+}
 
-    pub fn stop(&self) {
-        self.ready.store(false, Ordering::SeqCst);
-        *self.code.lock().unwrap() = String::new();
-        *self.formatted.lock().unwrap() = String::new();
-        if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(RelayOut::Stop);
-        }
+impl Drop for RelayHost {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(RelayOut::Stop);
     }
 }
 

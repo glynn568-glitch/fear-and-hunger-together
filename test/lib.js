@@ -27,6 +27,20 @@ async function startServer(port, env) {
         ...(env || {}),
     }).filter(([, v]) => v !== null));
     const useRust = process.env.FH_SERVER === 'rust' && !process.env.FH_TWIN;
+    if (env && env.FH_SETTINGS === null && (internet || env.FH_TEST_DEFAULT_RELAY)) {
+        // Both loaders merge the checkout's settings into an otherwise fresh profile.
+        // Mirror each package without supplying a relay URL or replacing an upgrade fixture.
+        if (!path.resolve(data).startsWith(OUT + path.sep)) throw new Error('Expected a disposable relay test profile');
+        if (useRust) {
+            mergedEnv.FH_APP_ROOT = path.join(data, 'app');
+            fs.mkdirSync(mergedEnv.FH_APP_ROOT, { recursive: true });
+            delete mergedEnv.FH_CLIENT_DIR; // Exercise the executable's embedded client.
+        } else {
+            const settings = path.join(data, 'settings.json');
+            fs.mkdirSync(data, { recursive: true });
+            if (!fs.existsSync(settings)) fs.writeFileSync(settings, '{"relay":""}\n', { flag: 'wx' });
+        }
+    }
     const rustBin = path.join(ROOT, 'native', 'target', 'release', process.platform === 'win32' ? 'fh-together.exe' : 'fh-together');
     const proc = spawn(useRust ? rustBin : process.execPath, useRust ? ['--serve'] : [...twin, path.join(ROOT, 'server.js')], {
         // Direct fight video unless a suite asks otherwise (FH_TEST_RELAY=1: every suite with
@@ -157,27 +171,95 @@ async function openPlayer(browser, url, label, slow) {
     return page;
 }
 
+// The internet gate must exercise the shipped default, even on a developer's PC with
+// a local relay or fake tunnel in the environment. Only the explicit tunnel run opts out.
+const publicRelay = process.env.FH_TEST_PUBLIC_RELAY === '1';
+const publicTunnel = process.env.FH_TEST_TUNNEL === '1';
+if (publicRelay && publicTunnel) throw new Error('Select only one internet test mode');
+const internet = publicRelay || publicTunnel;
+const internetEnv = {
+    FH_RELAY_URL: publicTunnel ? 'cloudflare' : null, FH_SETTINGS: null, FH_JOIN: null, FH_RELAY: null,
+    FH_TEST_DEFAULT_RELAY: null, FH_TUNNEL_FAKE: null, FH_QUICK_SERVICE: null, FH_NS: null, FH_DOH: null,
+};
+
+function relayOrigin() {
+    const origin = fs.readFileSync(path.join(ROOT, 'relay', 'default.txt'), 'utf8').trim().replace(/\/+$/, '');
+    const u = new URL(origin);
+    if (u.protocol !== 'https:' || u.origin !== origin) throw new Error('Expected the shipped HTTPS relay origin');
+    return origin;
+}
+
+// Check the room on the published service, independently of either game's settings.
+async function probeRoom(code, open) {
+    const compact = code.replace('-', '');
+    const r = await fetch(relayOrigin() + '/probe/' + compact, { redirect: 'error', signal: AbortSignal.timeout(15000) });
+    const body = await r.json();
+    return r.status === (open ? 200 : 404) && body.ok === open && body.code === compact;
+}
+
+// An HTTP probe or a WebSocket upgrade alone can succeed with no game at the other end.
+// Use the same build fields as client/net.js. A local room would grant this first player host rights.
+async function guestHello(port, socketUrl) {
+    const WebSocket = require('ws');
+    const build = await (await fetch(`http://localhost:${port}/coop/hello`)).json();
+    const query = new URLSearchParams({ fp: build.fp, build: build.build, mod: build.mod, v: build.version });
+    return new Promise((resolve, reject) => {
+        const ws = new WebSocket(socketUrl + '?' + query, { handshakeTimeout: 10000 });
+        const timer = setTimeout(() => fail('timeout'), 15000);
+        function fail(reason) {
+            clearTimeout(timer);
+            reject(new Error('No guest game handshake (' + reason + ')'));
+            ws.terminate();
+        }
+        ws.on('error', (e) => fail(e.code || 'socket error'));
+        ws.on('close', (code) => { clearTimeout(timer); reject(new Error('Socket closed before game handshake (' + code + ')')); });
+        ws.on('message', (data) => {
+            let msg;
+            try { msg = JSON.parse(data); } catch (e) { return fail('invalid message'); }
+            if (msg.t !== 'hello') return;
+            clearTimeout(timer);
+            resolve(msg.id > 0 && msg.relayOnly === true && msg.mayDecide === false);
+            ws.close();
+        });
+    });
+}
+
+async function checkInvite(app, check, relay) {
+    const valid = app.mode === 'online' && app.private === true && (relay
+        ? app.relay === true && /^[A-HJ-NP-Z2-9]{3}-[A-HJ-NP-Z2-9]{3}$/.test(app.code) && app.link === app.code
+        : !app.relay && /^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/\?k=[0-9a-f]+$/.test(app.link || ''));
+    check(relay ? 'the default host gives a private room code' : 'the host is online through a private tunnel', valid);
+    check('the invite is ready', app.ready === true);
+    if (!valid || !app.ready) throw new Error('No working invite (' + (app.error ? 'hosting failed' : 'not ready') + ')');
+    if (relay) check('the published HTTPS relay confirms this exact room', await probeRoom(app.code, true));
+}
+
 // The host goes online, privately, the way the Together panel does it, and follows on until
 // Cloudflare has published the link. Stopped and started again at once (to change Hide my IP, say):
 // the old cloudflared's exit once took the new tunnel's place, and no link came.
 // Cloudflare refuses a quick tunnel now and then, more often when several are asked for at once
 // (the internet gate brings up three suites together). The app's answer says to try again in a
 // minute, and so does this; any other failure is the test's to report.
-async function goOnline(port) {
+async function goOnline(port, check) {
     const head = { 'x-fh-app': '1', 'content-type': 'application/json' };
     const online = (on) => fetch(`http://localhost:${port}/coop/app/online`, { method: 'POST', headers: head, body: JSON.stringify({ on, private: true }) }).then((r) => r.json());
     let app;
     for (let tries = 0; tries < 4; tries++) {
-        await online(true);
-        await online(false);
+        const first = await online(true);
+        const stopped = await online(false);
+        if (publicRelay) {
+            check('the first room was ready before stopping', first.relay && first.ready && !!first.code);
+            check('Stop hosting removes the invite', stopped.mode === 'local' && !stopped.link && !stopped.code);
+        }
         app = await online(true);
-        if (!/gave out no link/.test(app.error || '')) break;
+        if (publicRelay || !/gave out no link/.test(app.error || '')) break;
         await sleep(60000);
     }
     for (let i = 0; i < 60 && app.mode === 'online' && !app.ready; i++) {
         await sleep(2000);
         app = await (await fetch(`http://localhost:${port}/coop/app`, { headers: head })).json();
     }
+    await checkInvite(app, check, publicRelay);
     return app;
 }
 
@@ -199,4 +281,5 @@ async function shot(page, name) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-module.exports = { startServer, launch, openPlayer, goOnline, waitFor, shot, sleep, OUT, ROOT, GPU_DIED };
+module.exports = { startServer, launch, openPlayer, goOnline, waitFor, shot, sleep, OUT, ROOT, GPU_DIED,
+    internet, internetEnv, publicRelay, relayOrigin, probeRoom, guestHello, checkInvite };

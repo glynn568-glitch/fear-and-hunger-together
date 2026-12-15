@@ -78,6 +78,7 @@ const panel = (p) => p.evaluate(() => {
     const published = new Set();
     // trycloudflare.com's own nameservers, asked over UDP as the tunnel asks them. They remember nothing.
     const zoneAsked = {};
+    let aliasOnly = false, aliasReplies = 0;
     const zone = dgram.createSocket('udp4');
     zone.on('message', (q, from) => {
         let at = 12;
@@ -86,12 +87,16 @@ const panel = (p) => p.evaluate(() => {
         const name = labels.join('.').toLowerCase();
         zoneAsked[name] = (zoneAsked[name] || 0) + 1;
         const yes = published.has(name);
+        const alias = aliasOnly && name === 'localhost' && !yes;
+        if (alias) aliasReplies++;
         const head = Buffer.alloc(12);
         q.copy(head, 0, 0, 2);
-        head.writeUInt16BE(0x8400 | (q.readUInt16BE(2) & 0x0100) | (yes ? 0 : 3), 2); // an authoritative answer, or "no such name"
+        head.writeUInt16BE(0x8400 | (q.readUInt16BE(2) & 0x0100) | (yes || alias ? 0 : 3), 2); // an authoritative answer, or "no such name"
         head.writeUInt16BE(1, 4);
-        head.writeUInt16BE(yes ? 1 : 0, 6);
-        const answer = yes ? Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]) : Buffer.alloc(0);
+        head.writeUInt16BE(yes || alias ? 1 : 0, 6);
+        // CNAME localhost -> a.localhost, without any IPv4 address for it.
+        const answer = alias ? Buffer.from([0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, 97, 0xc0, 12])
+            : yes ? Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]) : Buffer.alloc(0);
         zone.send(Buffer.concat([head, q.subarray(12, at + 5), answer]), from.port, from.address);
     });
     await new Promise((r) => zone.bind(ZONE, '127.0.0.1', r));
@@ -99,8 +104,16 @@ const panel = (p) => p.evaluate(() => {
     // saying so for about a minute after it did (10/20).
     const dohAsked = {}, nxAt = {};
     let nxMemory = 60000;
+    let probes = 0, reachable = false;
     const dns = require('http').createServer((req, res) => {
+        if (req.url === '/coop/hello') {
+            probes++;
+            res.writeHead(reachable ? 403 : 200);
+            res.end(reachable ? 'Ask the host for the full link.' : '<html>Sign in to this network</html>');
+            return;
+        }
         const name = new URL(req.url, 'http://x').searchParams.get('name');
+        if (name === '127.0.0.1') { res.writeHead(503); res.end(); return; }
         dohAsked[name] = (dohAsked[name] || 0) + 1;
         const remembered = Date.now() - (nxAt[name] || -Infinity) < nxMemory;
         const yes = published.has(name) && !remembered;
@@ -110,6 +123,35 @@ const panel = (p) => p.evaluate(() => {
     });
     await new Promise((r) => dns.listen(DNS, '127.0.0.1', r));
 
+    // Start the watch in the past. The tunnel has registered with an edge, but
+    // neither registration nor 90 seconds passing publishes the invite in DNS.
+    function watchLate(t) {
+        const now = Date.now;
+        Date.now = () => now() - 95000;
+        try { t.watchPublished(); } finally { Date.now = now; }
+    }
+    {
+        process.env.FH_NS = '127.0.0.1:' + ZONE;
+        const name = 'delayed-zone.invalid';
+        const t = new Tunnel(0);
+        t.url = 'https://' + name;
+        t.registered = true;
+        let copies = 0;
+        t.onReady = () => { copies++; };
+        watchLate(t);
+        const start = Date.now();
+        while (!zoneAsked[name] && !t.ready && Date.now() - start < 3000) await sleep(50);
+        await sleep(200);
+        check('after 90s registration cannot override a missing DNS name', !t.ready && !copies && zoneAsked[name] > 0,
+            JSON.stringify({ ready: t.ready, copies, queries: zoneAsked[name] || 0 }));
+        published.add(name);
+        const t0 = Date.now();
+        while (!t.ready && Date.now() - t0 < 8000) await sleep(100);
+        check('a late publication makes the original invite ready exactly once', t.ready && copies === 1 && zoneAsked[name] >= 2);
+        t.stop();
+        delete process.env.FH_NS;
+    }
+
     // Where nothing answers on UDP port 53 (blocked here), DNS over HTTPS is asked instead, and
     // still waited for. Which server is asked is the point here, so this resolver remembers nothing.
     const deaf = dgram.createSocket('udp4');
@@ -118,22 +160,33 @@ const panel = (p) => p.evaluate(() => {
         nxMemory = 0;
         process.env.FH_NS = '127.0.0.1:' + DEAF;
         process.env.FH_DOH = `http://127.0.0.1:${DNS}/dns-query`;
+        const blocked = new Tunnel(0);
+        blocked.url = `http://127.0.0.1:${DNS}`;
+        blocked.registered = true;
+        blocked.watchPublished();
         const name = 'blocked-port-zz9q.trycloudflare.com';
         const t = new Tunnel(0);
         t.url = 'https://' + name;
         t.registered = true;
-        t.watchPublished();
+        watchLate(t);
         const t0 = Date.now();
         while (!dohAsked[name] && !t.ready && Date.now() - t0 < 20000) await sleep(100);
         const fellBack = Date.now() - t0;
-        await sleep(3000);
-        check('with the nameservers out of reach, DNS over HTTPS is asked, and the link held while it says no such name', !t.ready && dohAsked[name] >= 2,
+        while (!t.ready && dohAsked[name] < 2 && Date.now() - t0 < 20000) await sleep(100);
+        check('after 90s DNS over HTTPS still holds the link while it says no such name', !t.ready && dohAsked[name] >= 2,
             'over HTTPS after ' + (fellBack / 1000).toFixed(1) + ' s, asked ' + (dohAsked[name] || 0) + 'x, ready ' + t.ready);
         published.add(name);
         const t1 = Date.now();
         while (!t.ready && Date.now() - t1 < 10000) await sleep(100);
-        check('...and handed out once it answers', t.ready, ((Date.now() - t1) / 1000).toFixed(1) + ' s');
+        check('...and handed out once it answers', t.ready && dohAsked[name] >= 3, ((Date.now() - t1) / 1000).toFixed(1) + ' s');
         t.stop();
+        while (!probes && !blocked.ready && Date.now() - t0 < 25000) await sleep(100);
+        check('when DNS checks fail a sign-in page cannot confirm the invite', probes > 0 && !blocked.ready);
+        reachable = true;
+        const retry = Date.now();
+        while (!blocked.ready && Date.now() - retry < 7000) await sleep(100);
+        check('the game answering the keyless check confirms the link even with DNS checks blocked', blocked.ready && probes >= 2);
+        blocked.stop();
         delete process.env.FH_NS;
         delete process.env.FH_DOH;
         nxMemory = 60000;
@@ -157,14 +210,28 @@ const panel = (p) => p.evaluate(() => {
         for (const p of [a, b]) await waitFor(p, () => window.SceneManager && SceneManager._scene instanceof Scene_Title && window.Coop && Coop.connected && window.Coop.together, 90000, 'title');
         await a.browserContext().overridePermissions(`http://localhost:${HOST}`, ['clipboard-read', 'clipboard-write', 'clipboard-sanitized-write']);
 
-        await a.evaluate(() => { Coop.together.open(); Coop.together.act('online'); });
-        await waitFor(a, () => /being published/.test(document.querySelector('#coop-together .status').textContent), 20000, 'online, link not yet published');
+        await a.evaluate(async () => {
+            await navigator.clipboard.writeText('before hosting');
+            Coop.together.open();
+            Coop.together.act('online');
+        });
+        await waitFor(a, () => !document.querySelector('#coop-together [data-do=offline]').hidden
+            && !/^Going online/.test(document.querySelector('#coop-together .status').textContent), 20000, 'hosting started');
         const early = await panel(a);
-        check('while Cloudflare has not published it, the link is not shown or copied', !early.linkShown && /being published/.test(early.status), JSON.stringify(early));
+        check('a pending invite tells the host to wait and leaves the field and clipboard alone',
+            !early.linkShown && !early.link && /^Waiting for Cloudflare/.test(early.status)
+            && await a.evaluate(() => navigator.clipboard.readText()) === 'before hosting', JSON.stringify(early));
         // Still unpublished a few seconds on, and trycloudflare.com's nameservers are being asked meanwhile.
         await sleep(6000);
         const still = await panel(a);
         check('...nor while its nameservers still say the name does not exist', !still.linkShown && zoneAsked.localhost >= 2, JSON.stringify(still) + ' asked ' + zoneAsked.localhost + 'x');
+        aliasOnly = true;
+        const until = Date.now() + 5000;
+        while (aliasReplies < 2 && Date.now() < until) await sleep(100);
+        const alias = await panel(a);
+        check('an alias alone cannot publish or copy the invite', aliasReplies >= 2 && !alias.linkShown && !alias.link
+            && /^Waiting for Cloudflare/.test(alias.status) && await a.evaluate(() => navigator.clipboard.readText()) === 'before hosting',
+            'CNAME replies ' + aliasReplies);
         published.add('localhost');
         const t0 = Date.now();
         const copied = await waitFor(a, () => /works now and is copied/.test(document.querySelector('#coop-together .why').textContent), 20000, 'the link is copied once it works').then(() => true, () => false);

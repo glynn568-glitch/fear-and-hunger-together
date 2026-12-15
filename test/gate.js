@@ -4,7 +4,7 @@
 //   direct    Hide my IP off: fight video straight between browsers
 //   join      the second player on their own PC, through their own server
 //   badlink   as shipped, over a poor line: 80 ms each way and 4 Mbit/s to each player
-//   internet  two people (test/humans.js) through a real Cloudflare tunnel, and hosting on Linux
+//   internet  two people (test/humans.js) through the public room relay, and hosting on Linux
 //             (test/deckhost.js): needs the internet
 //   twins     each fix taken back out (test/twins.js): its suite has to fail (run first)
 // Every suite runs as shipped; direct, join and badlink run the suites where the line can
@@ -47,7 +47,7 @@ const MODES = {
     direct: { FH_TEST_LINE: '1' },
     join: { FH_TEST_RELAY: '1', FH_TEST_JOIN: '1', FH_TEST_LINE: '1' },
     badlink: { FH_TEST_RELAY: '1', FH_LAG: '80', FH_RATE: '500000', FH_TEST_LINE: '1' },
-    internet: { FH_TEST_RELAY: '1', FH_TEST_TUNNEL: '1', FH_TEST_JOBS: '1', suites: ['humans', 'deckhost', 'lobby'] },
+    internet: { FH_TEST_RELAY: '1', FH_TEST_PUBLIC_RELAY: '1', FH_TEST_JOBS: '1', suites: ['humans', 'deckhost', 'lobby'] },
 };
 const asked = process.argv.slice(2);
 const modes = asked.length ? asked : Object.keys(MODES);
@@ -77,7 +77,9 @@ for (const mode of modes) {
     const result = path.join(OUT, 'gate', mode + '.json');
     // Six at a time: a suite the full machine makes flaky is rerun alone, not the gate.
     const env = Object.assign({ FH_TEST_JOBS: '6' }, process.env, { FH_TEST_LOGS_DIR: logs, FH_TEST_RESULT: result });
-    for (const k of ['FH_TEST_RELAY', 'FH_TEST_JOIN', 'FH_LAG', 'FH_RATE', 'FH_TEST_TUNNEL', 'FH_TEST_LINE', 'FH_TWINS_CHANGED', 'FH_SERVER']) delete env[k];
+    for (const k of ['FH_TEST_RELAY', 'FH_TEST_JOIN', 'FH_LAG', 'FH_RATE', 'FH_TEST_TUNNEL', 'FH_TEST_LINE', 'FH_TWINS_CHANGED', 'FH_SERVER',
+        'FH_TWIN', 'FH_TWINS_CLEAN_RUN', 'FH_TEST_PUBLIC_RELAY', 'FH_TEST_DEFAULT_RELAY', 'FH_RELAY_URL',
+        'FH_TUNNEL_FAKE', 'FH_TUNNEL_FAKE_DROP', 'FH_QUICK_SERVICE', 'FH_NS', 'FH_DOH', 'FH_JOIN', 'FH_SETTINGS']) delete env[k];
     const { suites, runner, ...vars } = MODES[mode];
     Object.assign(env, vars);
     // A result left over from an earlier run must never stand in for this one.

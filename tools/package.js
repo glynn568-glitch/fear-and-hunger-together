@@ -22,7 +22,7 @@ const zip = path.join(ROOT, 'dist', `${name}-${version}${linux ? '-linux' : ''}.
 
 const FILES = [
     'server.js', 'room.js', 'partners.js', 'package.json', 'package-lock.json', 'README.md', 'LICENSE', 'play.sh',
-    'relay/server.js',
+    'relay/server.js', 'relay/default.txt',
     'tools/paths.js', 'tools/cdp.js', 'tools/relay-client.js',
     'tools/bot.js', 'tools/bot-page.js', 'tools/brain.js', 'tools/voices.js', 'tools/find-game.js',
     'tools/version.js', 'tools/scan.js', 'tools/census.js', 'tools/lootmarks.js',

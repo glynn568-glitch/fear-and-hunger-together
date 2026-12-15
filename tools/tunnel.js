@@ -105,55 +105,54 @@ class Tunnel {
         const targetUrl = this.url;
         const name = new URL(targetUrl).hostname;
         const since = Date.now();
-        const done = () => { if (round === this.round && !this.ready) { this.ready = true; if (this.onReady) this.onReady(); } };
-        const probeHello = () => fetch(targetUrl.replace(/\/+$/, '') + '/coop/hello', { signal: AbortSignal.timeout(5000) })
-            .then((r) => (r.ok ? true : r.status === 403 ? r.text().then((t) => t.includes('Ask the host for the full link'), () => false) : false), () => false);
-        // After a minute and a half the link is handed out if cloudflared is registered
-        // (or /coop/hello answers); otherwise recheck every 5s instead of marking an unreachable link ready.
-        const checkTimeout = (retry) => {
-            if (round !== this.round || !this.url) return true;
-            if (Date.now() - since > 90000) {
-                if (this.registered) { done(); return true; }
-                probeHello().then((ok) => {
-                    if (round !== this.round || !this.url) return;
-                    if (ok || this.registered) done();
-                    else setTimeout(retry, 5000);
-                });
-                return true;
-            }
-            return false;
+        const active = () => round === this.round && this.url === targetUrl && !this.ready;
+        const done = () => { if (active()) { this.ready = true; if (this.onReady) this.onReady(); } };
+        const slow = () => Date.now() - since > 90000;
+        // Registration is the host's connection to the edge. A missing DNS record
+        // still keeps friends out, however long that connection has been up.
+        const confirmed = async (dnsAnswer) => {
+            if (dnsAnswer === 'no') return false;
+            if (dnsAnswer === 'yes' && this.registered) return true;
+            if (dnsAnswer === 'yes' && !slow()) return false;
+            // Blocked DNS checks or missing registration log. Ask without the key.
+            try {
+                const r = await fetch(targetUrl.replace(/\/+$/, '') + '/coop/hello', { signal: AbortSignal.timeout(5000), redirect: 'error' });
+                if (r.status === 403) return (await r.text()).trim() === 'Ask the host for the full link.';
+                const hello = r.ok && await r.json();
+                return hello && hello.fh === 'together' && hello.hosting === true;
+            } catch { return false; }
         };
         let failures = 0;
-        const viaHttps = () => {
-            if (checkTimeout(viaHttps)) return;
-            fetch((process.env.FH_DOH || 'https://cloudflare-dns.com/dns-query') + '?name=' + name + '&type=A', { headers: { accept: 'application/dns-json' }, signal: AbortSignal.timeout(5000) })
-                .then((r) => r.json())
-                .then((j) => {
-                    if (round !== this.round) return;
-                    if (j.Status === 0 && Array.isArray(j.Answer) && j.Answer.length && this.registered) done(); else setTimeout(viaHttps, 2000);
-                }, () => {
-                    // Cannot ask (DNS over HTTPS blocked here): after a few tries, trust the usual few seconds.
-                    if (round !== this.round) return;
-                    if (++failures >= 4 && this.registered) done(); else setTimeout(viaHttps, 2500);
-                });
+        const viaHttps = async () => {
+            if (!active()) return;
+            let answer = 'none';
+            try {
+                const r = await fetch((process.env.FH_DOH || 'https://cloudflare-dns.com/dns-query') + '?name=' + name + '&type=A', { headers: { accept: 'application/dns-json' }, signal: AbortSignal.timeout(5000) });
+                const j = r.ok && await r.json();
+                if (j.Status === 3 || j.Status === 0) answer = j.Status === 0 && Array.isArray(j.Answer) && j.Answer.some((a) => a.type === 1) ? 'yes' : 'no';
+            } catch { /* resolver unavailable */ }
+            if (!active()) return;
+            failures = answer === 'none' ? failures + 1 : 0;
+            if ((answer !== 'none' || failures >= 4) && await confirmed(answer)) done();
+            else if (active()) setTimeout(viaHttps, slow() ? 5000 : 2000);
         };
         // Every nameserver that answers must know the name: a friend's resolver may ask any of them.
         let unanswered = 0;
         const viaZone = (servers) => {
             const askers = servers.map((s) => { const r = new dns.promises.Resolver({ timeout: 2000, tries: 1 }); r.setServers([s]); return r; });
             const ask = () => {
-                if (checkTimeout(ask)) return;
+                if (!active()) return;
                 Promise.all(askers.map((r) => r.resolve4(name).then((a) => (a.length ? 'yes' : 'no'), (e) => (e.code === 'ENOTFOUND' || e.code === 'ENODATA' ? 'no' : 'none'))))
-                    .then((said) => {
-                        if (round !== this.round) return;
+                    .then(async (said) => {
+                        if (!active()) return;
                         if (said.every((s) => s === 'none')) {
                             // No answer three times running: UDP port 53 is blocked here.
                             if (++unanswered >= 3) { console.log('trycloudflare.com\'s nameservers do not answer here; asking over HTTPS'); viaHttps(); return; }
                         } else {
                             unanswered = 0;
-                            if (!said.includes('no') && this.registered) { done(); return; }
+                            if (await confirmed(said.includes('no') ? 'no' : 'yes')) { done(); return; }
                         }
-                        setTimeout(ask, 1000);
+                        if (active()) setTimeout(ask, slow() && !unanswered ? 5000 : 1000);
                     });
             };
             ask();
@@ -194,7 +193,9 @@ class Tunnel {
             }, 250);
             return Promise.resolve(this.url);
         }
-        this.starting = fetchCloudflared().then(() => new Promise((resolve, reject) => {
+        const round = this.round;
+        const starting = fetchCloudflared().then(() => new Promise((resolve, reject) => {
+            if (this.round !== round) { reject(new Error('stopped')); return; }
             // FH_QUICK_SERVICE: a stand-in for Cloudflare's service that hands out addresses (tests).
             const service = process.env.FH_QUICK_SERVICE ? ['--quick-service', process.env.FH_QUICK_SERVICE] : [];
             const proc = spawn(EXE, ['tunnel', '--no-autoupdate', ...service, '--url', 'http://127.0.0.1:' + this.port], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -203,7 +204,7 @@ class Tunnel {
             let partial = '';
             let warned = 0;
             let warnedAt = 0;
-            const timer = setTimeout(() => { this.stop(); reject(new Error('no tunnel address after 40 seconds')); }, 40000);
+            const timer = setTimeout(() => { if (this.proc === proc) this.stop(); reject(new Error('no tunnel address after 40 seconds')); }, 40000);
             // Could not be started at all (an antivirus took the file, say): told, not a crash.
             proc.on('error', (err) => {
                 clearTimeout(timer);
@@ -244,11 +245,13 @@ class Tunnel {
                     if (this.onDrop) this.onDrop();
                 }
             });
-        })).finally(() => { this.starting = null; });
-        return this.starting;
+        })).finally(() => { if (this.starting === starting) this.starting = null; });
+        this.starting = starting;
+        return starting;
     }
 
     stop() {
+        this.starting = null;
         const proc = this.proc;
         this.proc = null;
         this.url = '';

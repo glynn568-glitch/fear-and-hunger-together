@@ -1,19 +1,35 @@
 // Two people playing over the real internet, as near as one PC can get.
-// The host goes online through a real Cloudflare tunnel (as the Together
-// panel does, Hide my IP on); the friend's own server joins through that link,
+// The host goes online with a room code (or a Cloudflare link when requested).
+// With Hide my IP on, the friend's own server joins through that invite,
 // behind a line the test can break (test/chaos.js). Keys are pressed at a
 // person's pace, with slips. During a fight the friend's Wi-Fi blips, the line
 // drops, the tab is suspended, and a long outage gets them dropped. Afterwards:
 // nobody stuck, characters and bags as the fight left them, both games agree.
-// Needs the internet; creates a short-lived private quick tunnel.
-//   node test/humans.js
-const { startServer, launch, openPlayer, goOnline, waitFor, sleep } = require('./lib');
+// FH_TEST_PUBLIC_RELAY=1 for a public room, FH_TEST_TUNNEL=1 for a private quick
+// tunnel. Without either, the breakable line goes straight to the local host.
+const { startServer, launch, openPlayer, goOnline, waitFor, sleep, internet, internetEnv, publicRelay, relayOrigin, guestHello } = require('./lib');
 const install = require('./helpers');
 const { checker } = require('./common');
 const { chaosLink } = require('./chaos');
 
 const HOST = 8486, FRIEND = 8586, LINE = 8686;
 const rand = (a, b) => a + Math.random() * (b - a);
+
+// Check the actual default first. Only the subsequent battle needs a proxy between
+// the guest server and the public relay to interrupt the upstream connection.
+async function coldJoin(code, check) {
+    const guest = await startServer(0, { ...internetEnv, FH_RELAY_URL: '' });
+    try {
+        const r = await fetch(`http://localhost:${guest.port}/coop/app/join`, {
+            method: 'POST', headers: { 'x-fh-app': '1', 'content-type': 'application/json' },
+            body: JSON.stringify({ link: code, fromTitle: true }),
+        });
+        const app = await r.json();
+        check('an empty relay setting joins the same public code', r.ok && app.mode === 'joined' && app.joined === code);
+        check('the guest receives the private game handshake through the default relay',
+            await guestHello(guest.port, `ws://localhost:${guest.port}/coop/ws`));
+    } finally { guest.kill(); }
+}
 
 // A person: looks, thinks, presses; now and then the wrong way first.
 async function human(page, key) {
@@ -76,25 +92,21 @@ const enemy = (p, name) => p.evaluate((name) => {
 
 (async () => {
     const check = checker();
-    const host = await startServer(HOST, { FH_RELAY: null });
+    const host = await startServer(HOST, internet ? internetEnv : { FH_RELAY: null });
     let friendServer, line, browser, a, b;
     const ages = [], keyLag = [];
     try {
-        // FH_TEST_TUNNEL=1: the host goes online, privately, the way the Together
-        // panel does, and the friend comes in over the internet. Otherwise the
-        // friend's breakable line runs straight to the host on this PC.
-        let link;
-        if (process.env.FH_TEST_TUNNEL === '1') {
-            const app = await goOnline(HOST);
-            check('the host is online through a tunnel', /^https:\/\/.+trycloudflare\.com\/\?k=/.test(app.link || ''), JSON.stringify(app).slice(0, 200));
-            check('and its link works once it is handed out', !!app.ready, JSON.stringify(app).slice(0, 200));
-            link = new URL(app.link);
+        const app = internet && await goOnline(HOST, check);
+        if (publicRelay) {
+            await coldJoin(app.code, check);
+            line = await chaosLink(LINE, relayOrigin());
+            friendServer = await startServer(FRIEND, { ...internetEnv, FH_RELAY_URL: line.url, FH_JOIN: app.code });
         } else {
-            link = new URL(`http://localhost:${HOST}/`);
+            const link = new URL(app ? app.link : `http://localhost:${HOST}/`);
+            line = await chaosLink(LINE, link.origin);
+            const key = link.searchParams.get('k');
+            friendServer = await startServer(FRIEND, { ...(internet ? internetEnv : {}), FH_JOIN: `${line.url}/` + (key ? '?k=' + key : '') });
         }
-        line = await chaosLink(LINE, link.origin);
-        const key = link.searchParams.get('k');
-        friendServer = await startServer(FRIEND, { FH_JOIN: `${line.url}/` + (key ? '?k=' + key : '') });
         browser = await launch();
         a = await openPlayer(browser, `http://localhost:${HOST}/?name=Ann`, 'host');
         b = await openPlayer(browser, `http://localhost:${FRIEND}/?name=Bo`, 'friend');
@@ -239,7 +251,7 @@ const enemy = (p, name) => p.evaluate((name) => {
         const sorted = ages.slice().sort((x, y) => x - y), q = (p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] : -1);
         const kl = keyLag.slice().sort((x, y) => x - y);
         console.log(`over the internet: ${sorted.length} pictures, age typical ${q(0.5)} ms, p90 ${q(0.9)} ms; key to owner typical ${kl[kl.length >> 1]} ms, worst ${kl[kl.length - 1]} ms`);
-        check('pictures through the tunnel are mostly fresh (p90 under a second)', sorted.length > 50 && q(0.9) < 1000, `typical ${q(0.5)} p90 ${q(0.9)}`);
+        check('received pictures are mostly fresh (p90 under a second)', sorted.length > 50 && q(0.9) < 1000, `typical ${q(0.5)} p90 ${q(0.9)}`);
     } catch (e) { console.error(e); check('test ran to the end', false); }
     if (a && b) for (const p of [a, b]) console.log(p.label, JSON.stringify(await p.evaluate(() => ({ scene: SceneManager._scene.constructor.name, frame: Graphics.frameCount, battle: Coop.battle && { role: Coop.battle.role, lost: Coop.battle.lost, askedBack: Coop.battle.askedBack, owner: Coop.battle.owner, ownerName: Coop.battle.ownerName, fight: Coop.battle.fight }, peers: Coop.others().map((p) => p.id + ':' + p.name + ':' + p.st), now: Date.now(), id: Coop.id, live: Coop.world.live, log: Coop.log.slice(-12) })).catch((x) => String(x))));
     const code = check.finish([a, b].filter(Boolean));

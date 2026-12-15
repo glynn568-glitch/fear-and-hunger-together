@@ -8,14 +8,21 @@ function formatCode(code) {
     return c ? c.slice(0, 3) + '-' + c.slice(3) : '';
 }
 
+function relayAddress(relayUrl) {
+    let u;
+    try { u = new URL(String(relayUrl).trim()); } catch (e) { /* handled below */ }
+    if (!u || !u.host || !/^(https?|wss?):$/.test(u.protocol)) throw new Error('Use an HTTP, HTTPS, WS or WSS relay address.');
+    return u;
+}
+
 function wsOrigin(relayUrl) {
-    const u = new URL(String(relayUrl).trim());
+    const u = relayAddress(relayUrl);
     const proto = (u.protocol === 'https:' || u.protocol === 'wss:') ? 'wss:' : 'ws:';
     return proto + '//' + u.host + u.pathname.replace(/\/+$/, '');
 }
 
 function httpOrigin(relayUrl) {
-    const u = new URL(String(relayUrl).trim());
+    const u = relayAddress(relayUrl);
     const proto = (u.protocol === 'https:' || u.protocol === 'wss:') ? 'https:' : 'http:';
     return proto + '//' + u.host + u.pathname.replace(/\/+$/, '');
 }
@@ -119,20 +126,36 @@ class RelayHost {
                 this.stop();
                 reject(new Error('Relay did not answer within 10 seconds.'));
             }, 10000);
+            this._cancel = () => {
+                clearTimeout(timer);
+                if (!settled) { settled = true; reject(new Error('Hosting stopped.')); }
+            };
 
             ws.on('message', (data, isBinary) => {
                 if (this.ws !== ws) return;
+                if (!this.ready) {
+                    let msg;
+                    try { if (!isBinary) msg = JSON.parse(data); } catch (e) { /* invalid first frame */ }
+                    const code = msg && msg.t === 'hosted' && typeof msg.code === 'string' && normalizeCode(msg.code);
+                    if (!code) {
+                        settled = true;
+                        this.stop();
+                        reject(new Error('The relay did not return a valid room code.'));
+                        return;
+                    }
+                    this.code = code;
+                    this.formatted = formatCode(code);
+                    this.ready = true;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(this.formatted);
+                    return;
+                }
                 if (!isBinary) {
                     let msg;
                     try { msg = JSON.parse(data); } catch (e) { return; }
+                    if (!msg) return;
                     if (msg.t === '_pong') { this._lastPong = Date.now(); return; }
-                    if (msg.t === 'hosted' && msg.code) {
-                        this.code = msg.code;
-                        this.formatted = formatCode(msg.code);
-                        this.ready = true;
-                        if (!settled) { settled = true; clearTimeout(timer); resolve(this.formatted); }
-                        return;
-                    }
                     if (msg.t === '_open') {
                         const cid = Number(msg.cid);
                         const vs = new VirtualSocket(this, cid);
@@ -162,6 +185,7 @@ class RelayHost {
             });
 
             ws.on('open', () => {
+                if (this.ws !== ws) return;
                 this._lastPong = Date.now();
                 this._beat = setInterval(() => {
                     if (Date.now() - this._lastPong > 45000) { dropped(new Error('relay ping timeout')); try { ws.terminate(); } catch (e) {} return; }
@@ -172,8 +196,9 @@ class RelayHost {
 
             const dropped = (err) => {
                 clearTimeout(timer);
-                if (this._beat) { clearInterval(this._beat); this._beat = null; }
                 if (this.ws !== ws) return;
+                if (this._beat) { clearInterval(this._beat); this._beat = null; }
+                this._cancel = null;
                 const wasReady = this.ready;
                 this.ws = null;
                 this.code = '';
@@ -201,6 +226,7 @@ class RelayHost {
     }
 
     stop() {
+        if (this._cancel) { this._cancel(); this._cancel = null; }
         const ws = this.ws;
         this.ws = null;
         this.code = '';

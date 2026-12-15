@@ -70,7 +70,7 @@
 #coop-together h3 small { margin-left: 0.6em; font-size: 0.85em; color: #8a7f6c; }
 #coop-together .why { min-height: 1.2em; margin-top: 6px; color: #b9ad97; }
 #coop-together .why.bad { color: #e7a07a; }
-#coop-together .code-banner { font: 18px monospace; letter-spacing: 0.14em; color: #f2d28a; padding: 4px 10px; background: #1e1513; border: 1px solid #a0533c; }
+#coop-together .code-banner { font: 18px monospace; letter-spacing: 0.14em; color: #f2d28a; padding: 4px 10px; background: #1e1513; border: 1px solid #a0533c; user-select: all; }
 
 #coop-setup { z-index: 64; }
 

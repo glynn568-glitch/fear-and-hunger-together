@@ -4,7 +4,7 @@
 **Project URL:** fear-and-hunger-together
 **Short description (tagline):** Co-op for Fear & Hunger: up to four friends in one dungeon, with an optional AI partner. Free fan mod.
 **Classification:** Game mod. **Kind:** Downloadable. **Release status:** In development (v2).
-**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.3.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.3-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
+**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.4.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.4-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
 **Genre:** Role Playing. **Tags:** co-op, multiplayer, horror, dark-fantasy, mod, rpg-maker, fear-and-hunger, ai.
 **AI generation disclosure:** Yes. Code and Text: AI coding tools helped build the mod, and the optional AI partner writes its own dialogue while you play. All game art belongs to Miro Haverinen.
 **Icon:** Use the dark two-candle artwork from `client/icon.png` for new listings and app builds. The store cover and banner use the same file.
@@ -29,7 +29,8 @@ An optional AI partner is built in for solo runs or open slots. It plays an uncl
 2. **Windows:** Run **Fear & Hunger Together.exe** (a single ~6.3 MB app; your browser opens automatically).
    **Linux / Steam Deck:** Run `play.sh` (add `play.sh` as a Non-Steam Game to launch from Steam Game Mode).
 3. On the title screen, open **Together**:
-   - **Host online** for a shareable invite link (`Hide my IP address` is on by default). With your own relay server set in `settings.json`, you also get a short 6-character **room code**.
+   - Choose **Host online** and send your six-character room code privately to your friends. **Hide my IP address** is on by default.
+   - If the room server can't issue a code, the mod tries Cloudflare automatically. If a friend can't join by code, choose **Stop hosting**, then **Cloudflare link**. Wait for the link to appear before sharing it.
    - **Join a friend** with their room code or invite link.
 4. Pick a character (or load a save in the lobby) and start together.
 
@@ -44,7 +45,7 @@ Keep your player name. If friends keep playing after you **Quit to Title**, choo
 ### Features
 
 - **Shared or Split Exploration:** Roam separate floors or join a partner's party line (`Enter` / `A`) to transition through doors and enter battles together.
-- **Co-op Combat:** Whoever touches an enemy hosts the fight while nearby teammates stream the battle and command their own characters.
+- Whoever touches an enemy hosts the fight. Nearby teammates watch it live and command their own characters.
 - **Death & Revival:** Fallen players spectate living teammates and can be revived at ritual circles (or with two Soul Stones when **Balance changes** is on).
 - **Personal Bags, Shared World:** Inventories stay personal, bed saves keep matching local copies for everyone so any teammate can host next time, and world progress stays synced.
 - **Host Run Options** (in **Together** and Options): **Instanced loot**, **Balance changes**, and **Hexen anywhere** (`H` key or pause menu icon, with full mouse support).
@@ -55,7 +56,7 @@ Keep your player name. If friends keep playing after you **Quit to Title**, choo
 - A legitimate PC copy of **Fear & Hunger** (Steam or itch.io) on every player's PC, matching versions.
 - **Windows:** Edge, Chrome, Brave, or Opera installed.
 - **Linux / Steam Deck:** Chrome, Chromium, Edge, or Brave (Flatpak or native) plus internet on first run to fetch Node.js if missing.
-- **Online hosting (without a custom relay):** Downloads `cloudflared` automatically on first host, checked against Cloudflare's published checksum.
+- **Cloudflare links** download `cloudflared` on first use and check it against Cloudflare's published checksum.
 - **Optional talking AI partner:** Claude Code, Codex, Grok Build, an API key (Anthropic, xAI Grok, OpenAI, Google Gemini, OpenRouter, Hermes Agent), or Ollama / LM Studio. Works offline with no AI account using built-in tactics.
 
 ### Bug Reports

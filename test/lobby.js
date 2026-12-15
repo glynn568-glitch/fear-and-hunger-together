@@ -6,25 +6,21 @@
 //   2  back at the title with the run under way: Join
 // Always as friends really meet: Bo through a server of his own. Two pages on the host's PC
 // are both "the host" to the room.
-const { startServer, launch, openPlayer, goOnline, waitFor, sleep } = require('./lib');
+const { startServer, launch, openPlayer, goOnline, waitFor, sleep, internet, internetEnv, publicRelay, checkInvite } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
 const { titleReady, hud, hudIs, dimRows, key, choose, menuIs, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
 
 const PORT = 8541;
 
-// FH_TEST_TUNNEL=1 (the internet gate): one new run and one Join, the friend coming in
-// through a real tunnel the way test/humans.js does. The long localhost suite below stays
-// the default, so a flaky tunnel does not take the everyday lobby run with it.
-async function tunnelRun(check) {
+// One new run and one late Join over the public relay or an explicit Quick Tunnel.
+// The long localhost suite below stays the default.
+async function internetRun(check) {
     let server, joiner, browser, pages = [];
     try {
-        server = await startServer(PORT, { FH_MIND: 'none' });
-        const app = await goOnline(PORT);
-        check('the host is online through a tunnel', /^https:\/\/.+trycloudflare\.com\/\?k=/.test(app.link || ''), JSON.stringify(app).slice(0, 200));
-        check('and its link works once it is handed out', !!app.ready, JSON.stringify(app).slice(0, 200));
-        const link = app.link;
-        joiner = await startServer(PORT + 100, { FH_LOBBY_TRACE: null, FH_MIND: 'none' });
+        server = await startServer(PORT, { ...internetEnv, FH_MIND: 'none' });
+        let app = publicRelay ? null : await goOnline(PORT, check);
+        joiner = await startServer(PORT + 100, { ...internetEnv, FH_LOBBY_TRACE: null, FH_MIND: 'none' });
         browser = await launch();
         const a = await openPlayer(browser, `http://localhost:${PORT}/?name=Ann`, 'Ann');
         const b = await openPlayer(browser, `http://localhost:${PORT + 100}/?name=Bo`, 'Bo');
@@ -36,22 +32,34 @@ async function tunnelRun(check) {
         }
         check('both came in under their names', await a.evaluate(() => Coop.name) === 'Ann' && await b.evaluate(() => Coop.name) === 'Bo');
         await choose(a, 'Together');
-        await waitFor(a, () => /trycloudflare\.com\/\?k=/.test((document.querySelector('[data-field=link]') || {}).value || ''), 15000, 'the link in Together');
-        const shown = await a.evaluate(() => document.querySelector('[data-field=link]').value);
-        check('Together shows the tunnel link', shown === link, shown);
+        if (publicRelay) {
+            await a.evaluate(() => { navigator.clipboard.writeText = async (s) => { window.__invite = s; }; });
+            await a.click('#coop-together [data-do=online]');
+            await waitFor(a, () => {
+                const field = document.querySelector('#coop-together [data-field=code]');
+                return field && field.getClientRects().length && field.textContent && window.__invite;
+            }, 30000, 'a visible and copied room code');
+            app = await (await fetch(`http://localhost:${PORT}/coop/app`, { headers: { 'x-fh-app': '1' } })).json();
+            await checkInvite(app, check, true);
+            check('Together displays and copies the same public room code', await a.evaluate((code) =>
+                document.querySelector('#coop-together [data-field=code]').textContent.trim() === code && window.__invite === code, app.code));
+        } else {
+            await waitFor(a, () => /trycloudflare\.com\/\?k=/.test((document.querySelector('[data-field=link]') || {}).value || ''), 15000, 'the link in Together');
+            check('Together shows the tunnel link', await a.evaluate(() => document.querySelector('[data-field=link]').value) === app.link);
+        }
         await a.evaluate(() => Coop.together.close());
         await choose(b, 'Together');
-        await b.evaluate((l) => { document.querySelector('[data-field=join]').value = l; }, link);
+        await b.evaluate((l) => { document.querySelector('[data-field=join]').value = l; }, app.link);
         await b.click('#coop-together [data-do=join]');
         await waitFor(b, () => /Joined/.test(document.querySelector('#coop-together .why').textContent), 20000, 'Bo joined');
         await waitFor(b, () => Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === 'Ann'), 20000, 'Bo sees Ann');
         await b.evaluate(() => Coop.together.close());
         await sleep(500);
         await waitFor(b, () => Coop.lobby.on, 15000, 'Bo in the lobby').catch(() => {});
-        check('two at the title over the tunnel: the lobby opens for both', await lobbyIs(a) && await lobbyIs(b), JSON.stringify([await lobbyState(a), await lobbyState(b)]));
+        check('two online at the title: the lobby opens for both', await lobbyIs(a) && await lobbyIs(b), JSON.stringify([await lobbyState(a), await lobbyState(b)]));
         await clickCard(a, 'hostpick', 663);
         await clickCard(b, 'pick', 664);
-        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled over tunnel');
+        await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled online');
         check('everyone has chosen: Start', !(await lobbyState(a)).startDisabled, JSON.stringify(await lobbyState(a)));
         await clickLobby(a, '[data-do=start]');
         for (const p of pages) await waitFor(p, () => SceneManager._scene instanceof Scene_Map, 30000, p.label + '\'s game to start').catch(() => {});
@@ -69,7 +77,7 @@ async function tunnelRun(check) {
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map, 30000, 'Bo in the opening');
         const inB = await playIn([b], 300000, true);
         const wb2 = await who(b);
-        check('Join brings them in over the tunnel, on a controller', inB[0] && wb2.is.join() === '664' && (await a.evaluate(() => Coop.world.runId)) === (await b.evaluate(() => Coop.world.runId)), JSON.stringify(wb2));
+        check('Join brings them in online, on a controller', inB[0] && wb2.is.join() === '664' && (await a.evaluate(() => Coop.world.runId)) === (await b.evaluate(() => Coop.world.runId)), JSON.stringify(wb2));
         const errs = await errorsOf(pages);
         check('no script errors', errs.length === 0, errs.join(' || ').slice(0, 600));
     } catch (e) {
@@ -84,7 +92,7 @@ async function tunnelRun(check) {
 
 (async () => {
     const check = checker();
-    if (process.env.FH_TEST_TUNNEL === '1') process.exit(await tunnelRun(check));
+    if (internet) process.exit(await internetRun(check));
     let server, joiner, browser, pages = [];
     try {
         server = await startServer(PORT, { FH_MIND: 'none' });

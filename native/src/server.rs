@@ -35,7 +35,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
@@ -360,11 +360,47 @@ enum LocalSockCmd {
     Close(u16, String),
 }
 
+#[derive(PartialEq, Eq)]
+enum HostMode {
+    DefaultRelay,
+    CustomRelay,
+    Cloudflare,
+}
+
+fn relay_config(setting: &str) -> (String, HostMode) {
+    let read = |name| env::var(name).unwrap_or_default().trim().to_string();
+    let override_url = read("FH_RELAY_URL");
+    let test_url = read("FH_TEST_DEFAULT_RELAY");
+    let setting = if override_url.is_empty() { setting.trim() } else { &override_url };
+    let cloudflare = setting.eq_ignore_ascii_case("cloudflare");
+    let test_tunnel = override_url.is_empty()
+        && test_url.is_empty()
+        && (!read("FH_TUNNEL_FAKE").is_empty() || !read("FH_QUICK_SERVICE").is_empty());
+    // Choosing Cloudflare for hosting does not disable joining a friend's code.
+    let (url, mode) = if setting.is_empty() || cloudflare {
+        let default = if test_url.is_empty() {
+            include_str!("../../relay/default.txt").trim()
+        } else {
+            &test_url
+        };
+        (default, HostMode::DefaultRelay)
+    } else {
+        (setting, HostMode::CustomRelay)
+    };
+    let mode = if cloudflare || test_tunnel { HostMode::Cloudflare } else { mode };
+    (url.trim_end_matches('/').to_string(), mode)
+}
+
+enum Hosting {
+    Relay(RelayHost),
+    Cloudflare { fallback: bool },
+}
+
 struct DynamicState {
     key: String,
     join: Option<JoinTarget>,
-    online: bool,
-    relay_host: Option<Arc<RelayHost>>,
+    hosting: Option<Hosting>,
+    host_stop: watch::Sender<()>,
     offer: String,
     offer_at: u64,
     dropped_at: u64,
@@ -375,6 +411,8 @@ struct ServerState {
     data_dir: PathBuf,
     saves_dir: PathBuf,
     relay_url: String,
+    host_mode: HostMode,
+    host_start: tokio::sync::Mutex<()>,
     env_key: String,
     fp: String,
     build_id: String,
@@ -442,59 +480,140 @@ impl ServerState {
         cookie.split(';').any(|p| p.trim() == want)
     }
 
-    fn use_relay(&self) -> bool {
-        !self.relay_url.is_empty()
-            && env::var("FH_TUNNEL_FAKE")
-                .map(|v| v.trim().is_empty())
-                .unwrap_or(true)
+    fn stop_host(&self, ds: &mut DynamicState) {
+        // Invalidate pending starts and their callbacks before closing either transport.
+        ds.host_stop = watch::channel(()).0;
+        ds.hosting = None;
+        ds.key = self.env_key.clone();
+        self.tunnel.stop();
+    }
+
+    fn host_dropped(&self, stopped: &watch::Receiver<()>, transport: &str) {
+        {
+            let mut ds = self.dyn_state.lock().unwrap();
+            if stopped.has_changed().unwrap_or(true) {
+                return;
+            }
+            self.stop_host(&mut ds);
+            ds.dropped_at = now_ms();
+        }
+        self.logger.log(&format!("the {} dropped; not online any more", transport));
+        self.broadcast_app_state();
+    }
+
+    async fn start_host(
+        self: &Arc<Self>,
+        mut stopped: watch::Receiver<()>,
+        cloudflare: bool,
+        private: bool,
+    ) -> Result<(), String> {
+        // Wait for a cancelled attempt to finish cleaning up the shared tunnel.
+        let _starting = self.host_start.lock().await;
+        if stopped.has_changed().unwrap_or(true) {
+            return Ok(());
+        }
+        let suffix = if private { " (private)" } else { "" };
+        let try_relay = !cloudflare && self.host_mode != HostMode::Cloudflare;
+        if try_relay {
+            let st_client = self.clone();
+            let client_stop = stopped.clone();
+            let on_client: OnRelayClient = Arc::new(move |vs, rx, q| {
+                if !client_stop.has_changed().unwrap_or(true) {
+                    accept_virtual_socket(st_client.clone(), vs, rx, q);
+                }
+            });
+            let st_drop = self.clone();
+            let drop_stop = stopped.clone();
+            let on_drop = Arc::new(move || st_drop.host_dropped(&drop_stop, "relay"));
+            let result = tokio::select! {
+                biased;
+                _ = stopped.changed() => return Ok(()),
+                result = RelayHost::connect(&self.relay_url, on_client, on_drop) => result,
+            };
+            match result {
+                Ok(host) => {
+                    let mut ds = self.dyn_state.lock().unwrap();
+                    if !stopped.has_changed().unwrap_or(true) {
+                        ds.hosting = Some(Hosting::Relay(host));
+                        self.logger.log(&format!("online with room code{}", suffix));
+                    }
+                    return Ok(());
+                }
+                Err(e) if self.host_mode == HostMode::CustomRelay => {
+                    return Err(format!("Could not go online: {}", e));
+                }
+                Err(_) => self.logger.log("could not create a room code; trying Cloudflare"),
+            }
+        }
+
+        {
+            let mut ds = self.dyn_state.lock().unwrap();
+            if stopped.has_changed().unwrap_or(true) {
+                return Ok(());
+            }
+            ds.key = rand_key_hex();
+        }
+        let st_ready = self.clone();
+        let st_drop = self.clone();
+        let st_log = self.clone();
+        let drop_stop = stopped.clone();
+        let result = tokio::select! {
+            biased;
+            _ = stopped.changed() => {
+                self.tunnel.stop();
+                return Ok(());
+            }
+            result = self.tunnel.start(
+                Arc::new(move |l| st_log.logger.log(&l)),
+                Arc::new(move || st_ready.broadcast_app_state()),
+                Arc::new(move || st_drop.host_dropped(&drop_stop, "tunnel")),
+            ) => result,
+        };
+        {
+            let mut ds = self.dyn_state.lock().unwrap();
+            if stopped.has_changed().unwrap_or(true) {
+                self.tunnel.stop();
+                return Ok(());
+            }
+            match result {
+                Ok(_) => {
+                    ds.hosting = Some(Hosting::Cloudflare { fallback: try_relay });
+                    self.logger.log(&format!("online through Cloudflare{}", suffix));
+                }
+                Err(e) => {
+                    self.stop_host(&mut ds);
+                    return Err(if try_relay {
+                        format!("Could not create a room code or start Cloudflare. {}", e)
+                    } else {
+                        format!("Could not go online: {}", e)
+                    });
+                }
+            }
+        }
+        if !self.tunnel.when_ready(8000).await && !stopped.has_changed().unwrap_or(true) {
+            self.logger.log("the link is not published yet; waiting for Cloudflare");
+        }
+        Ok(())
     }
 
     fn app_state(&self) -> Value {
         let saved_players = list_saved_players(&self.saves_dir);
         let ds = self.dyn_state.lock().unwrap();
-        let relay_code = ds
-            .relay_host
-            .as_ref()
-            .map(|r| r.code.lock().unwrap().clone())
-            .unwrap_or_default();
-        let relay_formatted = ds
-            .relay_host
-            .as_ref()
-            .map(|r| r.formatted.lock().unwrap().clone())
-            .unwrap_or_default();
-        let is_relay = !relay_code.is_empty();
-        let ready = ds.online
-            && if is_relay {
-                ds.relay_host
-                    .as_ref()
-                    .map(|r| r.ready.load(Ordering::Relaxed))
-                    .unwrap_or(false)
-            } else {
-                self.tunnel.is_ready()
-            };
-        let turl = self.tunnel.get_url();
-        let link = if ds.online {
-            if is_relay {
-                relay_formatted.clone()
-            } else if !turl.is_empty() {
-                format!("{}/?k={}", turl, ds.key)
-            } else {
-                String::new()
+        let (link, code, ready, fallback) = match &ds.hosting {
+            Some(Hosting::Relay(host)) => (host.formatted.clone(), host.formatted.as_str(), true, false),
+            Some(Hosting::Cloudflare { fallback }) => {
+                let url = self.tunnel.get_url();
+                let link = if url.is_empty() { String::new() } else { format!("{}/?k={}", url, ds.key) };
+                (link, "", self.tunnel.is_ready(), *fallback)
             }
-        } else {
-            String::new()
+            None => (String::new(), "", false, false),
         };
         let mode = if ds.join.is_some() {
             "joined"
-        } else if ds.online {
+        } else if ds.hosting.is_some() {
             "online"
         } else {
             "local"
-        };
-        let code = if is_relay {
-            relay_formatted
-        } else {
-            String::new()
         };
         let joined = ds
             .join
@@ -505,7 +624,8 @@ impl ServerState {
             "mode": mode,
             "link": link,
             "code": code,
-            "relay": is_relay,
+            "relay": !code.is_empty(),
+            "cloudflareFallback": fallback,
             "ready": ready,
             "joined": joined,
             "private": self.room.is_relay_only(),
@@ -609,7 +729,12 @@ impl ServerState {
         } else {
             self.data_dir.clone()
         };
+        // A previous launcher's log can contain displayed or compact room codes.
         let launcher_log = tail(&base_data.join("launcher.log"), 40);
+        let launcher_log = Regex::new(r"\b(online with room code |(?:joined|left) (?:room )?|could not join )[A-Z2-9]{3}-?[A-Z2-9]{3}\b")
+            .unwrap()
+            .replace_all(&launcher_log, "${1}(code)")
+            .into_owned();
         let st = self.app_state();
         let mode = st.get("mode").and_then(|x| x.as_str()).unwrap_or("local");
         let priv_s = if self.room.is_relay_only() {
@@ -1284,6 +1409,13 @@ async fn handle_store(method: Method, file: PathBuf, body: Body, logger: &Logger
     }
 }
 
+fn join_log_target(target: &JoinTarget) -> &str {
+    match target {
+        JoinTarget::Code { .. } => "relay room",
+        JoinTarget::Url { .. } => target.display_target(),
+    }
+}
+
 fn join_headers_map(j: &JoinTarget) -> Vec<(&'static str, String)> {
     let mut out = vec![("x-fh-join", "1".to_string())];
     if let JoinTarget::Url { key, .. } = j {
@@ -1295,10 +1427,13 @@ fn join_headers_map(j: &JoinTarget) -> Vec<(&'static str, String)> {
 }
 
 async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    if matches!(target, JoinTarget::Code { .. }) {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    let Ok(client) = builder.build() else {
+        return "Cannot connect. Check your internet connection.".to_string();
+    };
 
     match target {
         JoinTarget::Code {
@@ -1316,7 +1451,12 @@ async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
                 return "Nobody is hosting with that code. Check the code or ask your friend."
                     .to_string();
             }
-            if !resp.status().is_success() {
+            let probe = if resp.status().is_success() {
+                resp.json::<Value>().await.ok()
+            } else {
+                None
+            };
+            if !probe.is_some_and(|p| p["ok"] == true && p["code"] == code.as_str()) {
                 return "Cannot reach that room code right now.".to_string();
             }
             String::new()
@@ -1557,140 +1697,43 @@ async fn handle_app(
     let msg: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
 
     if pathname == "/coop/app/online" {
-        if st.dyn_state.lock().unwrap().join.is_some() {
-            return text_resp(
-                StatusCode::OK,
-                json!({"error": "You are in a friend's game. Leave it first."}).to_string(),
-                mime_for(".json"),
-                "no-store",
-            );
-        }
+        let on = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
+        let start = {
+            let mut ds = st.dyn_state.lock().unwrap();
+            let pending = on && ds.hosting.is_none();
+            let error = if ds.join.is_some() {
+                Some("You are in a friend's game. Leave it first.")
+            } else if pending && ds.host_stop.receiver_count() != 0 {
+                Some("Already connecting. Please wait.")
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                return text_resp(
+                    StatusCode::OK,
+                    json!({"error": error}).to_string(),
+                    mime_for(".json"),
+                    "no-store",
+                );
+            }
+            if !on {
+                st.stop_host(&mut ds);
+            }
+            pending.then(|| ds.host_stop.subscribe())
+        };
         let priv_mode = msg.get("private").and_then(|x| x.as_bool()).unwrap_or(false);
         st.room.set_relay_only(priv_mode);
         st.room.broadcast_raw(&json!({"t": "relay", "on": priv_mode}));
 
-        let on = msg.get("on").and_then(|x| x.as_bool()).unwrap_or(false);
-        if !on {
-            st.tunnel.stop();
-            let old_rh = st.dyn_state.lock().unwrap().relay_host.take();
-            if let Some(rh) = old_rh {
-                rh.stop();
-            }
-            {
-                let mut ds = st.dyn_state.lock().unwrap();
-                ds.online = false;
-                ds.key = st.env_key.clone();
-            }
-            st.broadcast_app_state();
-            return text_resp(
-                StatusCode::OK,
-                st.app_state().to_string(),
-                mime_for(".json"),
-                "no-store",
-            );
-        }
-
-        let already_online = st.dyn_state.lock().unwrap().online;
-        if !already_online {
-            if st.use_relay() {
-                match RelayHost::new(&st.relay_url) {
-                    Ok(rh) => {
-                        let st_client = st.clone();
-                        let on_client: OnRelayClient =
-                            Arc::new(move |vs, rx, q| accept_virtual_socket(st_client.clone(), vs, rx, q));
-                        let st_drop = st.clone();
-                        let on_drop = Arc::new(move || {
-                            {
-                                let mut ds = st_drop.dyn_state.lock().unwrap();
-                                ds.online = false;
-                                ds.relay_host = None;
-                                ds.dropped_at = now_ms();
-                            }
-                            st_drop
-                                .logger
-                                .log("the relay disconnected; not online any more");
-                            st_drop.broadcast_app_state();
-                        });
-                        match rh.start(on_client, on_drop).await {
-                            Ok(code) => {
-                                let mut ds = st.dyn_state.lock().unwrap();
-                                ds.relay_host = Some(Arc::new(rh));
-                                ds.online = true;
-                                st.logger.log(&format!(
-                                    "online with room code {}{}",
-                                    code,
-                                    if priv_mode { " (private)" } else { "" }
-                                ));
-                            }
-                            Err(e) => {
-                                return text_resp(
-                                    StatusCode::OK,
-                                    json!({"error": format!("Could not go online: {}", e)})
-                                        .to_string(),
-                                    mime_for(".json"),
-                                    "no-store",
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        return text_resp(
-                            StatusCode::OK,
-                            json!({"error": format!("Could not go online: {}", e)}).to_string(),
-                            mime_for(".json"),
-                            "no-store",
-                        );
-                    }
-                }
-            } else {
-                let new_key = rand_key_hex();
-                st.dyn_state.lock().unwrap().key = new_key.clone();
-                let st_ready = st.clone();
-                let st_drop = st.clone();
-                let st_log = st.clone();
-                let res = st
-                    .tunnel
-                    .start(
-                        Arc::new(move |l| st_log.logger.log(&l)),
-                        Arc::new(move || st_ready.broadcast_app_state()),
-                        Arc::new(move || {
-                            {
-                                let mut ds = st_drop.dyn_state.lock().unwrap();
-                                ds.online = false;
-                                ds.key = st_drop.env_key.clone();
-                                ds.dropped_at = now_ms();
-                            }
-                            st_drop
-                                .logger
-                                .log("the tunnel dropped; not online any more");
-                            st_drop.broadcast_app_state();
-                        }),
-                    )
-                    .await;
-                match res {
-                    Ok(turl) => {
-                        st.dyn_state.lock().unwrap().online = true;
-                        st.logger.log(&format!(
-                            "online at {}/?k={}{}",
-                            turl,
-                            new_key,
-                            if priv_mode { " (private)" } else { "" }
-                        ));
-                        if !st.tunnel.when_ready(8000).await {
-                            st.logger
-                                .log("the link is not published yet; waiting for Cloudflare");
-                        }
-                    }
-                    Err(e) => {
-                        st.dyn_state.lock().unwrap().key = st.env_key.clone();
-                        return text_resp(
-                            StatusCode::OK,
-                            json!({"error": format!("Could not go online: {}", e)}).to_string(),
-                            mime_for(".json"),
-                            "no-store",
-                        );
-                    }
-                }
+        if let Some(stopped) = start {
+            let cloudflare = msg.get("cloudflare").and_then(Value::as_bool) == Some(true);
+            if let Err(e) = st.start_host(stopped, cloudflare, priv_mode).await {
+                return text_resp(
+                    StatusCode::OK,
+                    json!({"error": e}).to_string(),
+                    mime_for(".json"),
+                    "no-store",
+                );
             }
         }
         st.broadcast_app_state();
@@ -1726,7 +1769,7 @@ async fn handle_app(
         let why = probe_host(&st, &target).await;
         if !why.is_empty() {
             st.logger
-                .log(&format!("could not join {}: {}", target.link(), why));
+                .log(&format!("could not join {}: {}", join_log_target(&target), why));
             return text_resp(
                 StatusCode::OK,
                 json!({"error": why}).to_string(),
@@ -1734,20 +1777,14 @@ async fn handle_app(
                 "no-store",
             );
         }
-        st.tunnel.stop();
-        let old_rh = st.dyn_state.lock().unwrap().relay_host.take();
-        if let Some(rh) = old_rh {
-            rh.stop();
-        }
         {
             let mut ds = st.dyn_state.lock().unwrap();
-            ds.online = false;
-            ds.key = st.env_key.clone();
+            st.stop_host(&mut ds);
             ds.offer.clear();
             ds.join = Some(target.clone());
         }
         st.logger
-            .log(&format!("joined {}", target.display_target()));
+            .log(&format!("joined {}", join_log_target(&target)));
         st.reconnect_pages();
         st.broadcast_app_state();
         return text_resp(
@@ -1808,7 +1845,7 @@ async fn handle_app(
         }
         let had = st.dyn_state.lock().unwrap().join.take();
         if let Some(j) = had {
-            st.logger.log(&format!("left {}", j.display_target()));
+            st.logger.log(&format!("left {}", join_log_target(&j)));
             st.reconnect_pages();
         }
         st.broadcast_app_state();
@@ -2626,11 +2663,7 @@ fn say_already_running(port: u16) {
 
 fn shutdown_all(st: &ServerState) {
     st.partners.stop_all();
-    st.tunnel.stop();
-    let rh = st.dyn_state.lock().unwrap().relay_host.take();
-    if let Some(r) = rh {
-        r.stop();
-    }
+    st.stop_host(&mut st.dyn_state.lock().unwrap());
     st.room.persist_now();
 }
 
@@ -2669,13 +2702,7 @@ pub async fn run_server() -> i32 {
         .unwrap_or_default();
     let census_stale = census_fp != fp_info.fp;
 
-    let relay_url = env::var("FH_RELAY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| settings.relay.clone())
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
+    let (relay_url, host_mode) = relay_config(&settings.relay);
 
     let join_initial = match env::var("FH_JOIN") {
         Ok(raw) if !raw.trim().is_empty() => match parse_target(&raw, &relay_url) {
@@ -2727,6 +2754,8 @@ pub async fn run_server() -> i32 {
         data_dir: data_dir.clone(),
         saves_dir: saves_dir.clone(),
         relay_url,
+        host_mode,
+        host_start: tokio::sync::Mutex::new(()),
         env_key: env_key.clone(),
         fp: fp_info.fp,
         build_id: fp_info.build,
@@ -2742,8 +2771,8 @@ pub async fn run_server() -> i32 {
         dyn_state: Mutex::new(DynamicState {
             key: env_key,
             join: join_initial,
-            online: false,
-            relay_host: None,
+            hosting: None,
+            host_stop: watch::channel(()).0,
             offer: String::new(),
             offer_at: 0,
             dropped_at: 0,

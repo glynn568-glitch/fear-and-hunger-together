@@ -240,6 +240,8 @@ impl Tunnel {
             }
         }
         let round = self.round.fetch_add(1, Ordering::SeqCst) + 1;
+        self.registered.store(false, Ordering::SeqCst);
+        self.ready.store(false, Ordering::SeqCst);
 
         if let Ok(fake) = env::var("FH_TUNNEL_FAKE") {
             if !fake.is_empty() {
@@ -260,9 +262,11 @@ impl Tunnel {
                                 while round_ref.load(Ordering::Relaxed) == round {
                                     if ready_ref.load(Ordering::Relaxed) {
                                         tokio::time::sleep(Duration::from_millis(drop_ms)).await;
-                                        if round_ref.load(Ordering::Relaxed) == round && !url_ref.lock().unwrap().is_empty() {
-                                            *url_ref.lock().unwrap() = String::new();
+                                        if let Some(mut current) = current_url(&round_ref, &url_ref, round) {
+                                            if current.is_empty() { return; }
+                                            current.clear();
                                             ready_ref.store(false, Ordering::SeqCst);
+                                            drop(current);
                                             on_drop();
                                         }
                                         return;
@@ -278,6 +282,7 @@ impl Tunnel {
         }
 
         let exe = fetch_cloudflared().await?;
+        if self.round.load(Ordering::SeqCst) != round { return Err("stopped".to_string()); }
         let port = self.port.load(Ordering::Relaxed);
         let mut cmd = Command::new(&exe);
         cmd.arg("tunnel").arg("--no-autoupdate");
@@ -295,7 +300,13 @@ impl Tunnel {
         }
         let mut child = cmd.spawn().map_err(|e| format!("cloudflared could not start: {}", e))?;
         let stderr = child.stderr.take().ok_or_else(|| "cloudflared stderr unavailable".to_string())?;
-        *self.child.lock().unwrap() = Some(child);
+        {
+            let Some(_current) = current_url(&self.round, &self.url, round) else {
+                let _ = child.start_kill();
+                return Err("stopped".to_string());
+            };
+            *self.child.lock().unwrap() = Some(child);
+        }
 
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
         let url_ref = self.url.clone();
@@ -319,7 +330,8 @@ impl Tunnel {
                 said.push_str(&line);
                 said.push('\n');
                 if said.len() > 4000 {
-                    let cut = said.len() - 4000;
+                    let mut cut = said.len() - 4000;
+                    while !said.is_char_boundary(cut) { cut += 1; }
                     said.drain(..cut);
                 }
                 if !url_ref.lock().unwrap().is_empty() && (line.contains("ERR") || line.contains("WRN")) {
@@ -332,12 +344,13 @@ impl Tunnel {
                         log_fn(format!("cloudflared: {}", line.trim().chars().take(300).collect::<String>()));
                     }
                 }
+                let Some(mut current) = current_url(&round_ref, &url_ref, round) else { return };
                 if line.contains("Registered tunnel connection") {
                     reg_ref.store(true, Ordering::SeqCst);
                 }
-                if url_ref.lock().unwrap().is_empty() {
+                if current.is_empty() {
                     if let Some(addr) = address_in(&said) {
-                        *url_ref.lock().unwrap() = addr.clone();
+                        *current = addr.clone();
                         ready_ref.store(false, Ordering::SeqCst);
                         let (rr, ur, rdr, rgr, lfn, cb) = doh_watch_args.clone();
                         spawn_publish_watch(rr, ur, rdr, rgr, round, addr.clone(), lfn, cb);
@@ -347,13 +360,12 @@ impl Tunnel {
                     }
                 }
             }
-            if round_ref.load(Ordering::Relaxed) != round {
-                return;
-            }
+            let Some(mut current) = current_url(&round_ref, &url_ref, round) else { return };
             let code = child_ref.lock().unwrap().take().and_then(|mut c| c.try_wait().ok().flatten().and_then(|s| s.code()));
-            let was = url_ref.lock().unwrap().clone();
-            *url_ref.lock().unwrap() = String::new();
+            let was = std::mem::take(&mut *current);
+            reg_ref.store(false, Ordering::SeqCst);
             ready_ref.store(false, Ordering::SeqCst);
+            drop(current);
             if was.is_empty() {
                 let why = why_stopped(code, &said);
                 log_fn(why.clone());
@@ -378,14 +390,24 @@ impl Tunnel {
     }
 
     pub fn stop(&self) {
+        let mut current = self.url.lock().unwrap();
         self.round.fetch_add(1, Ordering::SeqCst);
-        *self.url.lock().unwrap() = String::new();
+        current.clear();
         self.ready.store(false, Ordering::SeqCst);
         self.registered.store(false, Ordering::SeqCst);
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.start_kill();
         }
     }
+}
+
+// Stop and the worker must agree on the round under the same lock. A line
+// read before Stop, or the old helper's exit, cannot touch its replacement.
+fn current_url<'a>(
+    rounds: &AtomicU32, url: &'a Mutex<String>, round: u32,
+) -> Option<std::sync::MutexGuard<'a, String>> {
+    let current = url.lock().unwrap();
+    (rounds.load(Ordering::SeqCst) == round).then_some(current)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,22 +434,85 @@ fn encode_dns_a_query(host: &str, txid: u16) -> Vec<u8> {
     pkt
 }
 
-fn parse_dns_a_response(resp: &[u8], txid: u16) -> DnsAnswer {
-    if resp.len() < 12 {
+// Expand a DNS name to wire labels. A compression pointer terminates the name
+// here and continues at an earlier name. Requiring backward progress bounds loops.
+fn dns_name(packet: &[u8], cursor: &mut usize) -> Option<Vec<u8>> {
+    let mut pos = *cursor;
+    let mut limit = pos;
+    let mut end = None;
+    let mut name = Vec::new();
+    loop {
+        let len = *packet.get(pos)? as usize;
+        match len {
+            0 => {
+                *cursor = end.unwrap_or(pos + 1);
+                name.push(0);
+                return Some(name);
+            }
+            1..=63 if name.len() + len + 2 <= 255 => {
+                let next = pos + 1 + len;
+                name.extend_from_slice(packet.get(pos..next)?);
+                pos = next;
+            }
+            192..=255 => {
+                let offset = ((len & 63) << 8) | *packet.get(pos + 1)? as usize;
+                if offset < 12 || offset >= limit { return None; }
+                end.get_or_insert(pos + 2);
+                pos = offset;
+                limit = offset;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_dns_a_response(resp: &[u8], query: &[u8]) -> DnsAnswer {
+    // Match the transaction and the one IN A question. Ignore truncated or
+    // malformed replies so the resolver fallback remains available.
+    if query.len() < 17 || resp.len() < query.len() || resp[..2] != query[..2]
+        || resp[2] & 0xfa != 0x80 || resp[4..6] != [0, 1]
+        || !resp[12..query.len()].eq_ignore_ascii_case(&query[12..])
+    {
         return DnsAnswer::None;
     }
-    if u16::from_be_bytes([resp[0], resp[1]]) != txid {
-        return DnsAnswer::None;
+    match resp[3] & 0x0f {
+        0 => {}
+        3 => return DnsAnswer::No,
+        _ => return DnsAnswer::None,
     }
-    let rcode = resp[3] & 0x0f;
-    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-    if rcode == 0 && ancount > 0 {
-        DnsAnswer::Yes
-    } else if rcode == 3 || (rcode == 0 && ancount == 0) {
-        DnsAnswer::No
-    } else {
-        DnsAnswer::None
+
+    // A CNAME alone is not an address. Accept an A record for this name or
+    // the end of its alias chain, regardless of the order of the answers.
+    let mut pos = query.len();
+    let mut aliases = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..u16::from_be_bytes([resp[6], resp[7]]) {
+        let Some(owner) = dns_name(resp, &mut pos) else { return DnsAnswer::None };
+        let Some(header) = resp.get(pos..pos + 10) else { return DnsAnswer::None };
+        let len = u16::from_be_bytes([header[8], header[9]]) as usize;
+        pos += 10;
+        let end = pos + len;
+        if end > resp.len() { return DnsAnswer::None; }
+        match header[..4] {
+            [0, 1, 0, 1] if len == 4 => addresses.push(owner),
+            [0, 1, 0, 1] => return DnsAnswer::None,
+            [0, 5, 0, 1] => {
+                let Some(target) = dns_name(resp, &mut pos) else { return DnsAnswer::None };
+                if pos != end { return DnsAnswer::None; }
+                aliases.push((owner, target));
+            }
+            _ => {}
+        }
+        pos = end;
     }
+    let mut wanted = &query[12..query.len() - 4];
+    for _ in 0..=aliases.len() {
+        if addresses.iter().any(|a| a.eq_ignore_ascii_case(wanted)) { return DnsAnswer::Yes; }
+        let Some((_, next)) = aliases.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            else { return DnsAnswer::No };
+        wanted = next;
+    }
+    DnsAnswer::None
 }
 
 async fn resolve_zone_servers() -> Vec<SocketAddr> {
@@ -472,15 +557,24 @@ async fn query_udp_dns(server: SocketAddr, host: &str) -> DnsAnswer {
     }
     let mut buf = [0u8; 512];
     match tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => parse_dns_a_response(&buf[..n], txid),
+        Ok(Ok((n, from))) if from == server => parse_dns_a_response(&buf[..n], &req),
         _ => DnsAnswer::None,
     }
 }
 
-async fn probe_tunnel_hello(target_url: &str) -> bool {
+// Registration connects the host to the edge. An explicit DNS miss still
+// keeps friends out. When a signal is unavailable, check the game without a key.
+async fn publication_confirmed(dns: DnsAnswer, registered: bool, slow: bool, target_url: &str) -> bool {
+    match dns {
+        DnsAnswer::No => return false,
+        DnsAnswer::Yes if registered => return true,
+        DnsAnswer::Yes if !slow => return false,
+        _ => {}
+    }
     let url = format!("{}/coop/hello", target_url.trim_end_matches('/'));
     let Ok(client) = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
         return false;
@@ -489,14 +583,27 @@ async fn probe_tunnel_hello(target_url: &str) -> bool {
         return false;
     };
     if resp.status().is_success() {
-        return true;
+        return resp.json::<serde_json::Value>().await.is_ok_and(|j| {
+            j["fh"] == "together" && j["hosting"] == true
+        });
     }
     if resp.status().as_u16() == 403 {
         if let Ok(body) = resp.text().await {
-            return body.contains("Ask the host for the full link");
+            return body.trim() == "Ask the host for the full link.";
         }
     }
     false
+}
+
+// A probe can finish after a stop, restart or spontaneous exit. Release the
+// URL lock before notifying the server, which reads the URL again.
+fn mark_ready(
+    round_ref: &AtomicU32, url_ref: &Mutex<String>, ready_ref: &AtomicBool,
+    round: u32, target_url: &str,
+) -> bool {
+    let current = url_ref.lock().unwrap();
+    round_ref.load(Ordering::SeqCst) == round && *current == target_url
+        && !ready_ref.swap(true, Ordering::SeqCst)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,40 +626,29 @@ async fn run_doh_watch(
             return;
         }
         let timed_out = since.elapsed() > Duration::from_secs(90);
-        if timed_out
-            && (reg_ref.load(Ordering::Relaxed) || probe_tunnel_hello(&target_url).await)
-        {
-            if round_ref.load(Ordering::Relaxed) == round && !ready_ref.swap(true, Ordering::SeqCst) {
-                on_ready();
-            }
-            return;
-        }
-        let ok_dns = if let Some(c) = &client {
+        let answer = if let Some(c) = &client {
             match c
                 .get(format!("{}?name={}&type=A", doh, host))
                 .header("accept", "application/dns-json")
                 .send()
                 .await
             {
-                Ok(r) => r
-                    .json::<serde_json::Value>()
-                    .await
-                    .ok()
-                    .map(|j| {
-                        j.get("Status").and_then(|x| x.as_i64()) == Some(0)
-                            && j.get("Answer").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
-                    })
-                    .unwrap_or(false),
-                Err(_) => {
-                    failures += 1;
-                    failures >= 4
-                }
+                Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+                    Ok(j) if j["Status"] == 0 && j["Answer"].as_array()
+                        .is_some_and(|a| a.iter().any(|rr| rr["type"] == 1)) => DnsAnswer::Yes,
+                    Ok(j) if j["Status"] == 3 || j["Status"] == 0 => DnsAnswer::No,
+                    _ => DnsAnswer::None,
+                },
+                _ => DnsAnswer::None,
             }
         } else {
-            true
+            DnsAnswer::None
         };
-        if ok_dns && reg_ref.load(Ordering::Relaxed) {
-            if round_ref.load(Ordering::Relaxed) == round && !ready_ref.swap(true, Ordering::SeqCst) {
+        failures = if answer == DnsAnswer::None { failures + 1 } else { 0 };
+        if (answer != DnsAnswer::None || failures >= 4)
+            && publication_confirmed(answer, reg_ref.load(Ordering::Relaxed), timed_out, &target_url).await
+        {
+            if mark_ready(&round_ref, &url_ref, &ready_ref, round, &target_url) {
                 on_ready();
             }
             return;
@@ -594,16 +690,6 @@ fn spawn_publish_watch(
                 return;
             }
             let timed_out = since.elapsed() > Duration::from_secs(90);
-            if timed_out
-                && (reg_ref.load(Ordering::Relaxed) || probe_tunnel_hello(&target_url).await)
-            {
-                if round_ref.load(Ordering::Relaxed) == round
-                    && !ready_ref.swap(true, Ordering::SeqCst)
-                {
-                    on_ready();
-                }
-                return;
-            }
             let mut set = tokio::task::JoinSet::new();
             for &srv in &servers {
                 let h = host.clone();
@@ -629,14 +715,15 @@ fn spawn_publish_watch(
                 }
             } else {
                 unanswered = 0;
-                if !answers.contains(&DnsAnswer::No) && reg_ref.load(Ordering::Relaxed) {
-                    if !ready_ref.swap(true, Ordering::SeqCst) {
+                let answer = if answers.contains(&DnsAnswer::No) { DnsAnswer::No } else { DnsAnswer::Yes };
+                if publication_confirmed(answer, reg_ref.load(Ordering::Relaxed), timed_out, &target_url).await {
+                    if mark_ready(&round_ref, &url_ref, &ready_ref, round, &target_url) {
                         on_ready();
                     }
                     return;
                 }
             }
-            let wait = if timed_out { Duration::from_secs(5) } else { Duration::from_secs(1) };
+            let wait = if timed_out && unanswered == 0 { Duration::from_secs(5) } else { Duration::from_secs(1) };
             tokio::time::sleep(wait).await;
         }
     });
@@ -646,6 +733,26 @@ fn spawn_publish_watch(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn late_publication_needs_dns_and_the_same_live_tunnel() {
+        let url = "https://delayed.invalid";
+        assert!(!publication_confirmed(DnsAnswer::No, true, true, url).await);
+        assert!(publication_confirmed(DnsAnswer::Yes, true, true, url).await);
+        let t = Tunnel::new(0);
+        let finish = || mark_ready(&t.round, &t.url, &t.ready, 1, url);
+        t.round.store(1, Ordering::SeqCst);
+        assert!(!finish()); // process exited during the probe
+        *t.url.lock().unwrap() = url.to_string();
+        assert!(finish());
+        assert!(!finish()); // only one copy
+        t.stop();
+        *t.url.lock().unwrap() = url.to_string();
+        assert!(!finish()); // address reused by the next host
+        assert!(current_url(&t.round, &t.url, 1).is_none()); // old worker cannot clear the replacement
+        assert_eq!(*current_url(&t.round, &t.url, 2).unwrap(), url);
+        assert!(!t.is_ready());
+    }
+
     #[test]
     fn udp_dns_query_encoding_and_response_parsing() {
         let q = encode_dns_a_query("test-one.trycloudflare.com", 0x1234);
@@ -653,20 +760,45 @@ mod tests {
         assert_eq!(q[12], 8);
         assert_eq!(&q[13..21], b"test-one");
 
-        let mut yes_pkt = vec![0u8; 12];
-        yes_pkt[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
-        yes_pkt[3] = 0x00;
-        yes_pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
-        assert_eq!(parse_dns_a_response(&yes_pkt, 0x1234), DnsAnswer::Yes);
-        assert_eq!(parse_dns_a_response(&yes_pkt, 0x9999), DnsAnswer::None);
+        let mut reply = q.clone();
+        reply[2] = 0x84;
+        reply[3] = 3;
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::No);
+        reply[3] = 0;
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::No);
 
-        let mut nx_pkt = vec![0u8; 12];
-        nx_pkt[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
-        nx_pkt[3] = 0x03;
-        assert_eq!(parse_dns_a_response(&nx_pkt, 0x1234), DnsAnswer::No);
+        reply[7] = 1;
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::None);
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::Yes);
+        assert_eq!(parse_dns_a_response(&reply[..reply.len() - 1], &q), DnsAnswer::None);
+        for offset in [0, 13] { // wrong transaction or question
+            reply[offset] ^= 1;
+            assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::None);
+            reply[offset] ^= 1;
+        }
+        reply[2] |= 2; // truncated
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::None);
+    }
 
-        let mut empty_pkt = vec![0u8; 12];
-        empty_pkt[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
-        assert_eq!(parse_dns_a_response(&empty_pkt, 0x1234), DnsAnswer::No);
+    #[test]
+    fn udp_publication_needs_an_address_for_the_queried_name() {
+        let q = encode_dns_a_query("example.invalid", 0x1234);
+        let mut reply = q.clone();
+        reply[2] = 0x84;
+        reply[7] = 1;
+        // example.invalid -> a.example.invalid
+        reply.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4]);
+        let target = reply.len() as u8;
+        reply.extend_from_slice(&[1, b'a', 0xc0, 12]);
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::No);
+        reply[7] = 2;
+        let record = reply.len();
+        reply.extend_from_slice(&[0xc0, target, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::Yes);
+        reply[record + 1] = 20; // unrelated address for invalid
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::No);
+        reply[record + 1] = record as u8; // pointer loop
+        assert_eq!(parse_dns_a_response(&reply, &q), DnsAnswer::None);
     }
 }

@@ -3,6 +3,8 @@
 // anyone but this PC, and private hosting keeps the browsers apart.
 // The tunnel is faked: its "public" address is the host's own port.
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { startServer, launch, openPlayer, waitFor, sleep, shot } = require('./lib');
 const install = require('./helpers');
 const { checker } = require('./common');
@@ -29,7 +31,8 @@ const panel = (page) => page.evaluate(() => {
 
 (async () => {
     const check = checker();
-    const host = await startServer(HOST, { FH_TUNNEL_FAKE: `http://localhost:${HOST}` });
+    const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'fh-app-report-'));
+    const host = await startServer(HOST, { FH_TUNNEL_FAKE: `http://localhost:${HOST}`, FH_SAVES: path.join(dir, 'saves') });
     const friend = await startServer(FRIEND);
     const other = await startServer(OTHER);
     const browser = await launch();
@@ -98,13 +101,15 @@ const panel = (page) => page.evaluate(() => {
         check('the host sees the friend arrive', await waitFor(a, () => Array.from(Coop.peers.values()).some((p) => p.name === 'Bo'), 15000, 'the host sees Bo').then(() => true, () => false));
 
         // A bug report: versions, the logs, what the game is doing; never the key.
+        // An upgrade can leave a keyed invite from an older build in the launcher log.
+        fs.writeFileSync(path.join(dir, 'launcher.log'), 'online at ' + link + '\n');
         await a.evaluate(() => { navigator.clipboard.writeText = (t) => { window.__copied = t; return Promise.resolve(); }; });
         await a.evaluate(() => document.querySelector('#coop-together [data-do=report]').click());
         await waitFor(a, () => window.__copied && /copied/.test(document.querySelector('#coop-together .why').textContent), 8000, 'a report copied');
         const report = await a.evaluate(() => window.__copied);
         const key = link.split('k=')[1];
         check('a bug report holds the versions, the server log and the game\'s own notes', /^Fear & Hunger Together \S+ \(mod \w+\), game build/.test(report)
-            && /--- server log \(end\) ---[\s\S]*online at/.test(report) && /--- this game \(end\) ---/.test(report) && /scene: Scene_Title/.test(report), report.slice(0, 300));
+            && /--- server log \(end\) ---[\s\S]*online through Cloudflare/.test(report) && /--- this game \(end\) ---/.test(report) && /scene: Scene_Title/.test(report), report.slice(0, 300));
         check('...and never the link\'s key or the Windows user folder', !report.includes(key) && /k=\(key\)/.test(report) && !report.includes(require('os').homedir()));
         const remoteReport = await new Promise((resolve) => require('http').get({ host: 'localhost', port: HOST, path: '/coop/app/report', headers: { 'x-fh-app': '1', 'cf-connecting-ip': '203.0.113.9' } }, (r) => { r.resume(); resolve(r.statusCode); }));
         check('...and nobody else can ask for it', remoteReport === 403, remoteReport);
@@ -166,6 +171,7 @@ const panel = (page) => page.evaluate(() => {
     } finally {
         await browser.close();
         for (const s of [host, friend, other]) s.kill();
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     }
     process.exit(check.finish([a, b, c].filter(Boolean)));
 })();
