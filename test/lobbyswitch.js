@@ -49,7 +49,7 @@ const ENKI = 8560, PHO = 8660;
         await lobbyIs(e);
         await clickLobby(e, '[data-save-slot="1"]');
         await lobbyIs(p);
-        await waitFor(p, () => !!document.querySelector('#coop-lobby [data-card-act="other"][data-char="661"]'), 15000, 'pho sees Cahara Bring save');
+        await waitFor(p, () => !!document.querySelector('#coop-lobby [data-card-act="other"][data-char="661"]'), 15000, 'pho sees Cahara other-run save');
         const stP = await lobbyState(p);
         const cahara = stP.cards.find((c) => c.char === 661);
         const enki = stP.cards.find((c) => c.char === 663);
@@ -72,7 +72,7 @@ const ENKI = 8560, PHO = 8660;
         await sleep(2500);
         let log = '';
         try { log = require('fs').readFileSync(require('path').join(require('path').dirname(own.saves), 'server-' + PHO + '.log'), 'utf8'); } catch (err) { /* none */ }
-        check('pho\'s own PC kept the lobby after the switch', /joined http/.test(log) && /note pho: lobby modal: .*Bring save/.test(log), log.split('\n').filter((l) => / note pho/.test(l)).slice(-6).join(' || '));
+        check('pho\'s own PC kept the lobby after the switch', /joined http/.test(log) && /note pho: lobby modal: .*Other run · Slot 1/.test(log), log.split('\n').filter((l) => / note pho/.test(l)).slice(-6).join(' || '));
         await errors('a switched link');
     } catch (err) {
         console.error(err);

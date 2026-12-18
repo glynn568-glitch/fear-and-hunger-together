@@ -206,34 +206,46 @@
         '  font: inherit; font-size: 1.2em; letter-spacing: 0.22em; text-transform: uppercase; color: #f2d28a; }',
         '#coop-help dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.5em 1.3em; margin: 0; }',
         '#coop-help dt { text-align: right; color: #f2d28a; white-space: nowrap; }',
-        '#coop-help dd { margin: 0; text-wrap: balance; }',
+        '#coop-help dd { margin: 0; text-wrap: pretty; }',
         '#coop-help footer { margin-top: 1em; padding-top: 0.7em; border-top: 1px solid #3d3228; text-align: center;',
-        '  font-size: 0.86em; color: #8d8370; }',
-        '#coop-help footer b { font-weight: normal; color: #b9ad98; }',
+        '  font-size: 0.86em; color: #b9ad98; }',
+        '#coop-help footer b { font-weight: normal; color: #d5c7ad; }',
+        '#coop-help footer.pad + footer { margin-top: 0.45em; }',
+        '@media (max-height: 700px) {',
+        '  #coop-help { padding: 0.85em 1.25em; line-height: 1.25; }',
+        '  #coop-help dl { gap: 0.25em 1em; }',
+        '  #coop-help h1 { margin-bottom: 0.55em; padding-bottom: 0.4em; }',
+        '  #coop-help footer { padding-top: 0.45em; }',
+        '}',
     ].join('\n');
     document.head.appendChild(helpStyle);
     const help = document.createElement('div');
     help.id = 'coop-help';
     help.style.display = 'none';
     const HELP = [
-        ['Enter', 'Facing a partner: hand them something, use or cast on them, or join their fight or party.'],
-        ['F', 'Follow a partner who has just left the room.'],
-        ['Y', 'Talk. AI partners take orders.'],
-        ['F8', 'Host: call an AI partner in, or send it home. Together on the title does this too.'],
-        ['Fights', 'Whoever touches the enemy starts it and keeps what it drops. Anyone near joins. You command your own.'],
+        ['Enter', 'Face a partner to give an item, use a spell or item on them, or join their fight or party.'],
+        ['F', 'Follow a partner into the next room.'],
+        ['Y', 'Chat or give orders to an AI partner.'],
+        ['F8', 'Hosts can call in a partner or send them home here or in Together on the title screen.'],
+        ['Fights', 'Nearby players join automatically. You control your own party. Whoever starts the fight gets the loot.'],
         ['Bags', ''], // the run's loot rule, filled in as the panel opens
-        ['Party', 'Four characters between you.'],
-        ['Death', 'You watch. A partner can call you back at a ritual circle. Hold Esc to let the character go.'],
-        ['Beds', 'Sleeping saves everyone. Another day, pick the run and your save at the title.'],
-        ['Crash', 'Restart and press R at the title.'],
+        ['Party', 'Up to four characters between you.'],
+        ['Death', ''],
+        ['Beds', 'Sleeping saves everyone. To continue, the host chooses the run and each friend picks their save.'],
+        ['Crash', ''],
     ];
     help.innerHTML = '<h1>Playing together</h1><dl>' + HELP.map((row) => '<dt data-key="' + row[0] + '">' + row[0] + '</dt><dd data-row="' + row[0] + '">' + row[1] + '</dd>').join('') + '</dl>'
-        + '<footer class="pad"><b>RT</b> torch &nbsp;&middot;&nbsp; <b>L3</b> phase &nbsp;&middot;&nbsp; <b>LT</b> everyone&rsquo;s gear &nbsp;&middot;&nbsp; <b>R3</b> follow &nbsp;&middot;&nbsp; <b>Start</b> talk &nbsp;&middot;&nbsp; <b>View</b> this &nbsp;&middot;&nbsp; <b>View+Start</b> held: unstuck</footer>'
-        + '<footer><b>F9</b> lag meter &nbsp;&middot;&nbsp; <b>F4</b> full screen &nbsp;&middot;&nbsp; <b>Ctrl+Shift+U</b> unstuck &nbsp;&middot;&nbsp; <b>Ctrl+Shift+B</b> bug report &nbsp;&middot;&nbsp; <b>Tab</b> everyone&rsquo;s gear &nbsp;&middot;&nbsp; <b>G</b> bear trap, also from the bag &nbsp;&middot;&nbsp; <b>F1</b> close</footer>';
-    help.insertAdjacentHTML('beforeend', '<div data-row="hexen" style="display:none;margin-top:6px"><b>H</b> or pause menu (Soul Stone icon): Hexen table anywhere</div>');
+        + '<div data-row="hexen" style="display:none;margin-top:6px"><b>H</b> or the Soul Stone in the pause menu opens the Hexen table.</div>'
+        + '<footer class="pad"><b>RT</b> torch · <b>L3</b> phase · <b>LT</b> gear · Hold <b>View+Start</b> to get unstuck · <b>View</b> close</footer>'
+        + '<footer><span class="keyboard"><b>Tab</b> gear · <b>Ctrl+Shift+U</b> unstuck · <b>F1</b> close<br></span>'
+        + '<b>F9</b> lag meter · <b>F4</b> full screen · <b>Ctrl+Shift+B</b> bug report · <b>G</b> bear trap (also from the bag)</footer>';
     // The key column follows the last device, the way prompts do. F8 and G have no pad button (11/22).
     function fillKeys() {
         for (const dt of help.querySelectorAll('dt[data-key]')) dt.textContent = Coop.keyName(dt.getAttribute('data-key'));
+        help.querySelector('[data-row=Death]').textContent = 'Watch until a partner revives you at a ritual circle. Hold ' + Coop.keyName('Esc') + ' to give up this character.';
+        help.querySelector('[data-row=Crash]').textContent = 'Restart and press ' + Coop.keyName('R') + ' at the title screen.';
+        help.querySelector('footer.pad').style.display = Coop.padUsed ? '' : 'none';
+        help.querySelector('.keyboard').hidden = Coop.padUsed;
     }
     (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(help));
     // The loot row follows the run's rule, an open panel too.
@@ -245,16 +257,20 @@
         if (hx) hx.style.display = Coop.rules.hexen ? '' : 'none';
     }
     Coop.on('rules', function () { if (help.isConnected) fillBags(); });
+    function sizeHelp() {
+        const baseScale = Math.max(1, Math.min(2, (Graphics._realScale || 1) * 0.7, innerHeight / 670));
+        const scale = innerWidth < 766 ? Math.max(0.76, Math.min(baseScale, innerWidth / 766)) : baseScale;
+        help.style.fontSize = Math.round(17 * scale) + 'px';
+        help.style.width = Math.round(720 * scale) + 'px';
+        help.style.maxWidth = '94vw';
+    }
+    window.addEventListener('resize', function () {
+        if (help.style.display !== 'none') sizeHelp();
+    });
     document.addEventListener('keydown', function (e) {
         if (e.code !== 'F1' || e.repeat) return;
         e.preventDefault();
-        const scale = Math.max(1, Math.min(2, (Graphics._realScale || 1) * 0.7));
-        help.style.fontSize = Math.round(17 * scale) + 'px';
-        help.style.width = Math.round(640 * scale) + 'px';
-        help.style.maxWidth = '94vw';
-        // The controller's buttons, when one is plugged in (a Steam Deck has one).
-        const pads = navigator.getGamepads ? Array.from(navigator.getGamepads()).filter(Boolean) : [];
-        help.querySelector('footer.pad').style.display = pads.length ? '' : 'none';
+        sizeHelp();
         fillBags();
         fillKeys();
         help.style.display = help.style.display === 'none' ? '' : 'none';

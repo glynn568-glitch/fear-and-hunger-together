@@ -625,6 +625,7 @@ impl ServerState {
             "link": link,
             "code": code,
             "relay": !code.is_empty(),
+            "cloudflareDefault": self.host_mode == HostMode::Cloudflare,
             "cloudflareFallback": fallback,
             "ready": ready,
             "joined": joined,
@@ -1478,7 +1479,7 @@ async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
                         || s.contains("enotfound")
                         || s.contains("eai_again")
                     {
-                        return "That link is not live yet, or no longer: a new one can take a minute to work. Try again in a minute; if it still fails, ask your friend for a new link.".to_string();
+                        return "That link is not live yet or has expired. Try again in a minute. If it still fails, ask the host for a room code.".to_string();
                     }
                     return "Cannot reach that link. Is your friend still hosting?".to_string();
                 }
@@ -1489,7 +1490,7 @@ async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
                     .to_string();
             }
             if code == 404 || code == 530 || code == 502 {
-                return "Nobody is hosting at that link any more. Ask for a new one.".to_string();
+                return "Nobody is hosting at that link any more. Ask the host for a room code or a new link.".to_string();
             }
             let Ok(hello) = resp.json::<Value>().await else {
                 return "That link is not a Fear & Hunger Together game.".to_string();

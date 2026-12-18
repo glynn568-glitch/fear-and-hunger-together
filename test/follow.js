@@ -12,7 +12,7 @@ const onMap = (id) => $gameMap.mapId() === id && SceneManager._scene instanceof 
     try {
         s = await twoPlayers(8456);
         const { a, b } = s;
-        check('joining a world someone else is already in is announced', (await b.evaluate(() => document.getElementById('coop-toast').textContent)).includes('already in progress with Ann'));
+        check('joining a world someone else is already in is announced', (await b.evaluate(() => document.getElementById('coop-toast').textContent)) === 'Joined Ann.');
 
         // B drops to another map right beside A.
         await b.evaluate(() => { $gamePlayer.reserveTransfer(74, 15, 22, 8, 0); });

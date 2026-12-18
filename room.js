@@ -128,7 +128,7 @@ class Room {
         console.log('player ' + id + ' connected' + (host ? ' (this PC)' : ''));
         // now is this machine's clock. A friend receives this same hello through their own server,
         // and a bed is numbered from it, so a page whose clock is wrong still sorts (11/22).
-        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()) });
+        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });
         this.broadcast({ t: 'join', id, name: peer.name, host: peer.host }, id);
         ws.on('message', (raw, isBinary) => {
             peer.heard = Date.now();
@@ -304,6 +304,27 @@ class Room {
 
     onBinary(peer, raw) {
         if (raw.length < 2) return;
+        if (raw[0] === 3) {
+            const count = raw[1];
+            if (raw.length < 4 || count < 1 || count > 8 || raw.length <= 2 + count) return;
+            const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+            const payload = buf.subarray(2 + count);
+            const out = Buffer.allocUnsafe(2 + payload.length);
+            out[0] = 2;
+            out[1] = peer.id;
+            payload.copy(out, 2);
+            const seen = new Set();
+            for (let i = 0; i < count; i++) {
+                const tid = buf[2 + i];
+                if (tid === peer.id || seen.has(tid)) continue;
+                seen.add(tid);
+                const target = this.peers.get(tid);
+                if (!target || target.ws.readyState !== 1) continue;
+                if (target.ws.bufferedAmount > 3000000) continue; // receiver is behind; drop
+                this.deliver(target, out, true);
+            }
+            return;
+        }
         const target = this.peers.get(raw[1]);
         if (!target || target.ws.readyState !== 1) return;
         if (target.ws.bufferedAmount > 3000000) return; // receiver is behind; drop

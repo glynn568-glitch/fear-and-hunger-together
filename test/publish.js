@@ -203,7 +203,17 @@ const panel = (p) => p.evaluate(() => {
         await c.evaluate(() => { Coop.together.open(); Coop.together.act('online'); });
         await waitFor(c, () => /Could not go online/.test(document.querySelector('#coop-together .why').textContent), 60000, 'refused host is answered');
         const no = await panel(c);
-        check('a host Cloudflare gives no address is told to try again, not left waiting', /Try again in a minute/.test(no.why) && /Just you/.test(no.status) && !no.linkShown, JSON.stringify(no));
+        const hostErrorBelowHost = (page) => page.evaluate(() => {
+            const box = document.querySelector('#coop-together.open');
+            const host = box.querySelector('[data-part=host]').getBoundingClientRect();
+            const join = box.querySelector('[data-part=join]').getBoundingClientRect();
+            const error = box.querySelector('.why').getBoundingClientRect();
+            const panel = box.getBoundingClientRect();
+            return error.height > 0 && host.height > 0 && join.height > 0 &&
+                error.top >= host.bottom - 2 && error.bottom <= join.top + 2 && error.bottom <= panel.bottom;
+        });
+        check('a host Cloudflare gives no address is told to try again, not left waiting',
+            /Try again in a minute/.test(no.why) && /Just you/.test(no.status) && !no.linkShown && await hostErrorBelowHost(c), JSON.stringify(no));
 
         a = await openPlayer(browser, `http://localhost:${HOST}/?name=Ann`, 'host');
         b = await openPlayer(browser, `http://localhost:${FRIEND}/?name=Bo`, 'friend');
@@ -234,7 +244,7 @@ const panel = (p) => p.evaluate(() => {
             'CNAME replies ' + aliasReplies);
         published.add('localhost');
         const t0 = Date.now();
-        const copied = await waitFor(a, () => /works now and is copied/.test(document.querySelector('#coop-together .why').textContent), 20000, 'the link is copied once it works').then(() => true, () => false);
+        const copied = await waitFor(a, () => /Link copied/.test(document.querySelector('#coop-together .why').textContent), 20000, 'the link is copied once it works').then(() => true, () => false);
         const secs = (Date.now() - t0) / 1000;
         check('it is copied within seconds of Cloudflare publishing it, not a minute later', copied && secs < 6, copied ? secs.toFixed(1) + ' s' : 'not within 20 s');
         check('...and the public resolver was never asked (it would have remembered "no such name" for a minute)', !dohAsked.localhost, 'asked ' + (dohAsked.localhost || 0) + 'x');
@@ -243,16 +253,26 @@ const panel = (p) => p.evaluate(() => {
         check('once it works it is shown and copied', later.linkShown && /^Online\. Send/.test(later.status) && clip === later.link && /\?k=[0-9a-f]{16}$/.test(clip), JSON.stringify(later) + ' clipboard ' + clip);
 
         // A friend pastes a quick-tunnel link that does not exist (yet).
+        await b.setViewport({ width: 1024, height: 540 });
         await b.evaluate(() => { Coop.together.open(); document.querySelector('#coop-together [data-field=join]').value = 'https://not-published-yet-zz9q.trycloudflare.com/?k=0123456789abcdef'; Coop.together.act('join'); });
         await waitFor(b, () => document.querySelector('#coop-together .why').textContent && !/Joining/.test(document.querySelector('#coop-together .why').textContent), 20000, 'the friend is answered');
         const said = (await panel(b)).why;
         check('a friend who pastes it too soon is told to try again in a minute', /not live yet.*Try again in a minute/.test(said), said);
 
+        check('the whole link error and the room code alternative fit beside the invite', /ask the host for a room code/i.test(said) &&
+            await b.evaluate(() => {
+                const box = document.querySelector('#coop-together.open');
+                const input = box.querySelector('[data-field=join]').getBoundingClientRect();
+                const error = box.querySelector('.why').getBoundingClientRect();
+                const panel = box.getBoundingClientRect();
+                return input.top >= panel.top && error.height > 0 && error.top >= input.bottom && error.bottom <= panel.bottom;
+            }));
+
         // The host's tunnel drops by itself (FH_TUNNEL_FAKE_DROP): friends hold a dead link now.
         await waitFor(a, () => /stopped working/.test(document.querySelector('#coop-together .why').textContent), 30000, 'the host is told the link died');
         const dead = await panel(a);
-        check('a host whose tunnel dropped is told to host again and send the new link', /Host online again/.test(dead.why) && /Just you/.test(dead.status) && !dead.linkShown
-            && await a.evaluate(() => /stopped working/.test(document.getElementById('coop-toast').textContent)), JSON.stringify(dead));
+        check('a host whose tunnel dropped is told to host again and send the new link', /Create a new invite/.test(dead.why) && /Just you/.test(dead.status) && !dead.linkShown
+            && await hostErrorBelowHost(a) && await a.evaluate(() => /stopped working/.test(document.getElementById('coop-toast').textContent)), JSON.stringify(dead));
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish([a, b, c].filter(Boolean));
     await browser.close();

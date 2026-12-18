@@ -149,8 +149,8 @@ async function press(page, code) {
             await waitFor(bo, () => !Coop.others().some((p) => p.name === 'Ann'), 8000, 'Bo sees Ann gone');
             await bo.evaluate(() => T.begin());
             await waitFor(bo, () => Coop.world.live, 15000, 'Bo joins the run the partner is still in');
-            const toast = await bo.evaluate(() => (window.toasts || []).find((t) => /already in progress/.test(t)) || '');
-            check('joining a run whose only other player is a partner says it is that same run', toast.includes(partnerName) && toast.includes('already in progress with') && toast.includes('It is the same run.') && !toast.includes('\n') && !toast.includes('Ann'), JSON.stringify(toast));
+            const toast = await bo.evaluate(() => (window.toasts || []).find((t) => /^Joined /.test(t)) || '');
+            check('a guest joining a partner sees only that partner’s name', toast === 'Joined ' + partnerName + '.', JSON.stringify(toast));
             await a.evaluate(() => { Coop.refused = false; Coop.connect(); });
             await waitFor(bo, () => Coop.others().some((p) => p.bot && p.st && p.st !== 'title'), 8000, 'the partner stayed while Ann was gone');
             await waitFor(a, () => Coop.connected && Coop.world.live, 15000, 'Ann back before Bo leaves');

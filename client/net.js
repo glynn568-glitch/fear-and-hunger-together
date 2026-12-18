@@ -90,6 +90,22 @@ Coop.sendBinary = function (kind, targetId, buffer) {
     return true;
 };
 
+// Multicast binary payload: [kind, count, id1..idN, ...buffer].
+// The host's room fans it out server-side as [2, senderId, ...buffer].
+Coop.sendBinaryMulti = function (kind, targetIds, buffer) {
+    const ws = Coop._ws;
+    if (!ws || ws.readyState !== 1 || !targetIds || !targetIds.length) return false;
+    if (ws.bufferedAmount > 1500000) return false;
+    const n = Math.min(8, targetIds.length);
+    const out = new Uint8Array(buffer.byteLength + 2 + n);
+    out[0] = kind;
+    out[1] = n;
+    for (let i = 0; i < n; i++) out[2 + i] = targetIds[i];
+    out.set(new Uint8Array(buffer), 2 + n);
+    ws.send(out);
+    return true;
+};
+
 Coop.onBinary = function (kind, fn) {
     Coop._binaryHandlers[kind] = fn;
 };
@@ -231,6 +247,7 @@ Coop._receive = function (msg) {
         break;
     case 'hello':
         Coop.relayOnly = !!msg.relayOnly;
+        Coop.mcast = !!msg.mcast;
         // How far this page's clock sits from the host's. The hello is the host's room even for a
         // friend (their server only passes it on). Missing on an older host: beds stay on this clock (11/22).
         Coop.clockOffset = typeof msg.now === 'number' ? msg.now - Date.now() : 0;

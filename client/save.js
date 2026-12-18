@@ -439,7 +439,7 @@
         quiet = false;
         if (ok) {
             StorageManager.cleanBackup(slot);
-            Coop.toast(pending.by + ' saved. ' + (Coop.dead ? 'You were saved with them as you are, in your slot ' : 'Your game was saved with theirs, in your slot ') + slot + '.', 5000);
+            Coop.toast(pending.by + ' saved. ' + (Coop.dead ? 'You were saved with them as you are, in your slot ' : 'Your progress is in slot ') + slot + '.', Coop.dead ? 5000 : 3500);
         } else failSave(true);
         pending = null;
     }

@@ -200,8 +200,29 @@ test('tools/brain.js Anthropic native fetch handling, fallbacks, refusal, and ke
             assert.equal(await brainMod.checkMind({ brain: 'anthropic', key: 'good-key-123456' }), '');
             assert.equal(await brainMod.checkMind({ brain: 'anthropic', key: 'bad-key-123456' }), 'That key was refused.');
             b.close();
+
+            const settingsPath = path.join(tmp, 'settings.json');
+            const emptyMind = path.join(tmp, 'empty-mind.json');
+            for (const [partner, wantCurrent, wantModel] of [
+                [{ brain: 'ollama', model: 'qwen-test' }, 'ollama', 'qwen-test'],
+                [{ brain: 'openai', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' }, 'openai', 'gpt-4o-mini'],
+                [{ brain: 'openai', url: 'http://127.0.0.1:19999/v1', model: 'local-7b' }, 'openai-url', 'local-7b'],
+            ]) {
+                fs.writeFileSync(settingsPath, JSON.stringify({ partner }));
+                await withEnv({ FH_DATA: tmp, FH_SETTINGS: settingsPath, FH_MIND_FILE: emptyMind, FH_MIND: null }, async () => {
+                    freshRequire('tools/paths.js');
+                    freshRequire('tools/find-game.js');
+                    const isolatedBrain = freshRequire('tools/brain.js');
+                    const m = await isolatedBrain.minds();
+                    assert.equal(m.current, wantCurrent);
+                    assert.equal(m.model, wantModel);
+                });
+            }
         });
     } finally {
+        for (const rel of ['tools/paths.js', 'tools/find-game.js', 'tools/brain.js']) {
+            try { delete require.cache[require.resolve(path.join(ROOT, rel))]; } catch (e) { /* uncached */ }
+        }
         global.fetch = origFetch;
         fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -475,5 +496,48 @@ test('relay/server.js and tools/relay-client.js parse targets, relay text+binary
     } finally {
         host.stop();
         await relay.close();
+    }
+});
+
+test('room.js hello advertises mcast and onBinary fans out kind=3 multicast frames cleanly', () => {
+    const tmp = makeTempDir('mcast');
+    const { Room } = require('../room');
+    try {
+        const room = new Room(tmp);
+        const ws1 = createMockSocket();
+        const ws2 = createMockSocket();
+        const ws3 = createMockSocket();
+        room.accept(ws1, true);
+        room.accept(ws2, false);
+        room.accept(ws3, false);
+
+        assert.equal(ws1.last('hello').mcast, true);
+        assert.equal(ws2.last('hello').mcast, true);
+
+        const before1 = ws1.sent.length;
+        const before2 = ws2.sent.length;
+        const before3 = ws3.sent.length;
+
+        // Peer 1 multicasts to peers [2, 3, 2 (dup), 1 (self), 99 (missing)]
+        room.onBinary(room.peers.get(1), Buffer.from([3, 5, 2, 3, 2, 1, 99, 0xaa, 0xbb, 0xcc]));
+        assert.equal(ws1.sent.length, before1);
+        assert.equal(ws2.sent.length, before2 + 1);
+        assert.equal(ws3.sent.length, before3 + 1);
+        assert.deepEqual(Array.from(ws2.sent[ws2.sent.length - 1]), [2, 1, 0xaa, 0xbb, 0xcc]);
+        assert.deepEqual(Array.from(ws3.sent[ws3.sent.length - 1]), [2, 1, 0xaa, 0xbb, 0xcc]);
+
+        // Malformed multicast frames (count=0, count=9, truncated payload) are dropped silently.
+        room.onBinary(room.peers.get(1), Buffer.from([3, 0, 0x01, 0x02]));
+        room.onBinary(room.peers.get(1), Buffer.from([3, 9, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x01]));
+        room.onBinary(room.peers.get(1), Buffer.from([3, 2, 2, 3]));
+        assert.equal(ws2.sent.length, before2 + 1);
+        assert.equal(ws3.sent.length, before3 + 1);
+
+        // Unicast kind=2 still works unchanged for 0.2.4 mixed sessions.
+        room.onBinary(room.peers.get(2), Buffer.from([2, 3, 0x11, 0x22]));
+        assert.equal(ws3.sent.length, before3 + 2);
+        assert.deepEqual(Array.from(ws3.sent[ws3.sent.length - 1]), [2, 2, 0x11, 0x22]);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
     }
 });

@@ -11,7 +11,7 @@ const { startRelay } = require('../relay/server');
 const { startServer, launch, openPlayer, waitFor, sleep } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
-const { titleReady, watch, playIn, toTitle, errorsOf } = require('./lobbylib');
+const { choose, lobbyInFront, clickLobby, watch, playIn, toTitle, errorsOf } = require('./lobbylib');
 
 const census = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'client', 'census.json'), 'utf8'));
 const onceSet = new Set(census.once || []);
@@ -38,41 +38,88 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
         joiner = await startServer(0, { FH_RELAY_URL: relayHttp, FH_SAVES: path.join(guestDir, 'saves') });
 
         browser = await launch();
-        const a = await openPlayer(browser, `http://localhost:${host.port}/?name=Ann`, 'Ann');
-        const b = await openPlayer(browser, `http://localhost:${joiner.port}/?name=Bo`, 'Bo');
+        const a = await openPlayer(browser, `http://localhost:${host.port}/`, 'Ann');
+        const b = await openPlayer(browser, `http://localhost:${joiner.port}/`, 'Bo');
         pages = [a, b];
         for (const p of pages) {
-            await waitFor(p, titleReady, 90000, p.label + ' at title');
+            await waitFor(p, () => window.SceneManager && SceneManager._scene instanceof Scene_Title &&
+                SceneManager.isCurrentSceneStarted() && !SceneManager.isSceneChanging() && window.Coop && Coop.connected, 90000, p.label + ' at title');
             await p.evaluate(install);
             await p.evaluate(watch);
         }
 
         // 1. 6-character room code hosting & joining through Together modal
-        await a.evaluate(() => { Coop.together.open(); Coop.together.act('online'); });
+        await choose(a, 'Together');
+        await a.click('#coop-together [data-do=online]');
         await waitFor(a, () => /^[A-Z2-9]{3}-[A-Z2-9]{3}$/.test(document.querySelector('#coop-together [data-field=code]').textContent.trim()), 15000, 'host room code');
         const code = await a.evaluate(() => document.querySelector('#coop-together [data-field=code]').textContent.trim());
         check('host publishes 6-char room code', /^[A-Z2-9]{3}-[A-Z2-9]{3}$/.test(code));
 
+        const nameFocused = () => document.activeElement === document.querySelector('#coop-together.open [data-field=name]');
+        const enterName = async (p, name) => {
+            await p.keyboard.type(name);
+            await p.keyboard.press('Enter');
+        };
+        check('the unnamed host keeps the code and can type a name', await a.evaluate(nameFocused));
+        await enterName(a, 'Ann');
+        await waitFor(a, () => Coop.name === 'Ann' && Coop.decides === true, 5000, 'host name accepted');
         const missing = code === 'ABC-234' ? 'DEF-567' : 'ABC-234';
-        await b.evaluate(() => Coop.together.open());
-        const join = (value) => b.evaluate((c) => {
-            document.querySelector('#coop-together [data-field=join]').value = c;
-            Coop.together.act('join');
-        }, value);
+        await choose(b, 'Together');
+        check('hosting offers a code first and Join waits for an invite', await b.evaluate(() => {
+            const box = document.querySelector('#coop-together.open');
+            return box.querySelector('[data-do=online]').textContent === 'Create room code' &&
+                !box.querySelector('[data-do=cloudflare]').offsetWidth && box.querySelector('[data-do=join]').disabled;
+        }));
+        const guestViewport = b.viewport();
+        await b.setViewport({ width: 1024, height: 540 });
+        const join = async (value) => {
+            await b.click('#coop-together.open [data-field=join]');
+            await b.keyboard.down('Control');
+            await b.keyboard.press('a');
+            await b.keyboard.up('Control');
+            await b.keyboard.type(value);
+            if (!await b.evaluate((want) => document.activeElement.value === want, value)) throw new Error('Code did not replace the previous entry');
+            await b.click('#coop-together.open [data-do=join]');
+        };
         await join(missing);
         await waitFor(b, () => /Nobody is hosting/.test(document.querySelector('#coop-together .why').textContent), 15000, 'unused code refused');
-        await join(code);
-        await waitFor(b, () => /Joined/.test(document.querySelector('#coop-together .why').textContent), 15000, 'joiner joined');
+        check('refused code leaves the panel open', await b.evaluate(() => Coop.together.isOpen()));
+        for (const height of [540, 600]) {
+            await b.setViewport({ width: 1024, height });
+            check('the wrong code and the whole error are visible at ' + height + 'px', await b.evaluate((value) => {
+                const box = document.querySelector('#coop-together.open'), field = box.querySelector('[data-field=join]');
+                const panel = box.getBoundingClientRect(), error = box.querySelector('.why').getBoundingClientRect();
+                const input = field.getBoundingClientRect();
+                return field.value === value && input.top >= panel.top && error.height > 0 && error.top >= input.bottom &&
+                    error.top - input.bottom < 48 && error.bottom <= Math.min(innerHeight, panel.bottom);
+            }, missing));
+        }
+        await b.setViewport(guestViewport);
+        await join(code.replace('-', ''));
         await waitFor(b, () => Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === 'Ann'), 15000, 'joiner sees host');
+        await waitFor(b, nameFocused, 5000, 'guest can enter a name');
+        await b.evaluate(() => Coop.on('nametaken', () => { window.__taken = true; }));
+        await enterName(b, 'Ann');
+        await waitFor(b, () => window.__taken, 5000, 'duplicate name rejected');
+        check('a duplicate name leaves both panels open for correction', await b.evaluate(nameFocused) &&
+            await a.evaluate(() => Coop.together.isOpen() && !Coop.lobby.on));
+        await enterName(b, 'Bo');
         await waitFor(a, () => Array.from(Coop.peers.values()).some((p) => p.name === 'Bo'), 15000, 'host sees joiner');
         check('friend joins via 6-char room code', true);
 
         // Read what each player would paste, including the refused invite from before joining.
         for (const p of pages) {
+            check(p.label + ' reaches the lobby after correcting the name', await lobbyInFront(p));
             await p.evaluate(() => {
                 navigator.clipboard.writeText = async (text) => { window.__report = text; };
-                document.querySelector('#coop-together [data-do=report]').click();
             });
+            if (p === a) {
+                await clickLobby(a, '[data-do=copy]');
+                check('the host can still copy the same room code', await a.evaluate(() => window.__report) === code);
+                await a.evaluate(() => { window.__report = ''; });
+            }
+            await clickLobby(p, '[data-do=together]');
+            await p.click('#coop-together.open [data-do=report]');
             await waitFor(p, () => !!window.__report, 8000, 'copy relay report');
             const report = await p.evaluate(() => window.__report);
             const events = p === a ? /online with room code/.test(report) : /could not join .*Nobody is hosting/.test(report) && /:\d\d joined /.test(report) && /left \(code\)/.test(report);
@@ -80,7 +127,7 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
                 [code, missing, 'K7M-2P9'].every((c) => !report.includes(c) && !report.includes(c.replace('-', ''))));
         }
 
-        for (const p of pages) await p.evaluate(() => Coop.together.close());
+        for (const p of pages) await p.click('#coop-together.open [data-do=close]');
 
         // 2. #coop-lobby opens cleanly and hides Window_TitleCommand
         for (const p of pages) {

@@ -6,7 +6,7 @@
 const { startServer, launch, openPlayer, waitFor, sleep } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
-const { titleReady, choose } = require('./lobbylib');
+const { titleReady, choose, lobbyInFront } = require('./lobbylib');
 const { chaosLink } = require('./chaos');
 
 const HOST = 8505, LINE = 8506;
@@ -43,10 +43,10 @@ const DROP = 120000;
         // Left open: the drop is written into the panel as well as the toast.
         await choose(a, 'Together');
         await choose(b, 'Together');
-        await b.evaluate((l) => { document.querySelector('[data-field=join]').value = l; }, app.link);
+        await b.type('#coop-together [data-field=join]', app.link);
         await b.click('#coop-together [data-do=join]');
-        await waitFor(b, () => /Joined/.test(document.querySelector('#coop-together .why').textContent), 20000, 'Bo joined');
-        await b.evaluate(() => Coop.together.close());
+        await waitFor(b, () => Coop.lobby.on, 20000, 'Bo joined');
+        check('the guest reaches the lobby and the host can still inspect the link', await lobbyInFront(b) && await a.evaluate(() => Coop.together.isOpen()));
         await b.evaluate(() => T.quickStart(3, 28, 67));
         await waitFor(b, () => T.onMap(), 60000, 'Bo on the map');
         await b.evaluate(() => { T.settle(); T.begin(); });
@@ -65,11 +65,11 @@ const DROP = 120000;
         check('the tunnel drops', dropped.droppedAt > 0, 'droppedAt ' + dropped.droppedAt);
         line.cut();
         let hostText = '';
-        for (let i = 0; i < 20 && !/Host online again/.test(hostText); i++) {
+        for (let i = 0; i < 20 && !/Create a new invite/.test(hostText); i++) {
             await sleep(500);
             hostText = await a.evaluate(() => window.__toasts.join(' | ') + ' | ' + ((document.querySelector('#coop-together .why') || {}).textContent || '') + ' | ' + ((document.getElementById('coop-toast') || {}).textContent || ''));
         }
-        check('the host is told to host again', /Host online again/.test(hostText), hostText.slice(0, 300));
+        check('the host is told to host again', /Create a new invite/.test(hostText), hostText.slice(0, 300));
         const heard = await waitFor(b, () => window.__downs >= 1, 25000, 'Bo to hear the host is down').then(() => true, () => false);
         const since = Date.now();
         await waitFor(b, () => window.__downs >= 2, 20000, 'Bo to try again').catch(() => {});

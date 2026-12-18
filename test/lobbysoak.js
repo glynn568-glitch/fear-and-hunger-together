@@ -96,7 +96,7 @@ async function step(p) {
             const pick = one(pref.length ? pref : news.length ? news : others);
             if (pick) sel = pick.sel;
         } else if (s.hasRun && !s.ready) {
-            const confirming = s.acts.find((a) => a.act === 'other' && a.text === 'Confirm bring');
+            const confirming = s.acts.find((a) => a.act === 'other' && a.text === 'Confirm import');
             const pick = confirming || one(s.acts.filter((a) => ['own', 'pick', 'other'].includes(a.act)));
             if (pick) sel = pick.sel;
         }

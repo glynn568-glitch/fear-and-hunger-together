@@ -51,11 +51,25 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
         check('LT held shows everyone\'s gear, let go hides it', sheetOn && sheetOff);
         await tap(a, BTN.R3);
         check('R3 is follow (F)', await a.evaluate(() => KEYS.includes('KeyF')));
+        const viewport = a.viewport();
+        await a.setViewport({ width: 1024, height: 540 });
         await tap(a, BTN.VIEW);
         const help = await a.evaluate(() => { const h = document.getElementById('coop-help'); return { shown: h.style.display !== 'none', pad: h.querySelector('footer.pad').style.display !== 'none', text: h.innerText }; });
         check('View opens how playing together works, with the controller\'s buttons', help.shown && help.pad && /RT/.test(help.text), JSON.stringify({ shown: help.shown, pad: help.pad }));
+        check('controller help fits a short screen including keyboard-only shortcuts', await a.evaluate(() => {
+            const el = document.getElementById('coop-help'), r = el.getBoundingClientRect();
+            return r.top >= 5 && r.bottom <= innerHeight - 5 && el.scrollHeight <= el.clientHeight && /Ctrl\+Shift\+B/.test(el.innerText);
+        }));
         await tap(a, BTN.VIEW);
         check('View again closes it', await a.evaluate(() => document.getElementById('coop-help').style.display === 'none'));
+        await a.setViewport({ width: 640, height: 480 });
+        await tap(a, BTN.VIEW);
+        check('controller help also fits a narrow short screen', await a.evaluate(() => {
+            const el = document.getElementById('coop-help'), r = el.getBoundingClientRect();
+            return el.style.display !== 'none' && r.top >= 2 && r.bottom <= innerHeight - 2 && el.scrollHeight <= el.clientHeight;
+        }));
+        await tap(a, BTN.VIEW);
+        await a.setViewport(viewport);
 
         // Talking: Start opens the line, B closes it, and the game does not move meanwhile.
         await tap(a, BTN.START);

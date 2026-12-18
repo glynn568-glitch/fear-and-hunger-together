@@ -113,7 +113,7 @@ const resumeOffer = (page) => page.evaluate(() => { const b = document.getElemen
             return { shown: h.style.display !== 'none', text: pad.style.display === 'none' ? h.textContent.replace(pad.textContent, '') : h.textContent,
                 fits: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, size: [Math.round(r.width), Math.round(r.height)] };
         });
-        check('F1 explains how playing together works, and fits an 816x624 window', help.shown && /Facing a partner: hand them something/.test(help.text) && /ritual circle/.test(help.text) && help.fits, help.text.length + ' chars, ' + help.size.join('x'));
+        check('F1 explains how playing together works, and fits an 816x624 window', help.shown && /Face a partner to give an item/.test(help.text) && /ritual circle/.test(help.text) && help.fits, help.text.length + ' chars, ' + help.size.join('x'));
         await b.keyboard.press('F1');
         await b.setViewport({ width: 900, height: 700 });
 

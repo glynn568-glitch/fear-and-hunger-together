@@ -330,14 +330,18 @@ function envKey(brain) {
 // service's key.
 function keyFor(pick, saved) {
     if (pick.key) return pick.key;
-    const kept = (saved || savedMind()).keys[keySlot(pick)];
+    const s = saved || savedMind();
+    const ownUrl = SERVICES.openai.url;
+    // 0.2.4 Node saved https://api.openai.com/v1 picks under keys['openai-url']; keep reading it safely on upgrade.
+    const legacyOpenAiKey = pick.brain === 'openai' && s.url && s.url.replace(/\/+$/, '') === ownUrl && (!pick.url || pick.url.replace(/\/+$/, '') === ownUrl) ? s.keys['openai-url'] : '';
+    const kept = s.keys[keySlot(pick)] || legacyOpenAiKey;
     if (kept) return kept;
     return byHand(pick) ? '' : envKey(pick.brain);
 }
 // An address given by hand (not the service's own) is some other service.
 function byHand(pick) {
     const own = SERVICES[pick.brain] && SERVICES[pick.brain].url;
-    return !!pick.url && (pick.brain === 'openai' || pick.url.replace(/\/+$/, '') !== own);
+    return !!pick.url && (!own || pick.url.replace(/\/+$/, '') !== own);
 }
 
 // The chat models a service offers, best pick first.
@@ -946,7 +950,10 @@ async function reachable(brain) {
 // sent: only whether one is there and how it ends.
 async function minds() {
     const saved = savedMind();
-    const now = process.env.FH_MIND ? { brain: process.env.FH_MIND } : await detect({}).catch(() => ({ brain: 'none' })); // FH_MIND: the tests
+    const partner = (require('./find-game').SETTINGS && require('./find-game').SETTINGS.partner) || {};
+    const now = (saved.brain || !process.env.FH_MIND)
+        ? await detect(partner).catch(() => ({ brain: 'none' }))
+        : { brain: process.env.FH_MIND }; // FH_MIND: the tests
     const keyOf = (b) => keyFor({ brain: b }, saved) || (b === 'anthropic' ? process.env.ANTHROPIC_API_KEY || '' : '');
     const tail = (k) => (k ? '...' + k.slice(-4) : '');
     const list = [
@@ -963,7 +970,7 @@ async function minds() {
     }
     list.push({ id: 'openai-url', label: 'Other (OpenAI-style)', needsKey: true, needsUrl: true, key: tail(saved.keys['openai-url']), url: saved.url || '', note: 'Any service that speaks the OpenAI chat API.' });
     list.push({ id: 'none', label: 'No model', found: true, note: 'Free. Follows, fights, takes orders in plain words; no voice.' });
-    return { current: now.brain === 'openai' && now.url ? 'openai-url' : now.brain, model: now.model || '', list };
+    return { current: keySlot(now), model: now.model || '', list };
 }
 
 // Whether a pick works, before it is saved: '' when it does, else why not.

@@ -9,7 +9,7 @@ const { once } = require('events');
 const { startRelay } = require('../relay/server');
 const { startServer, launch, openPlayer, waitFor, sleep, OUT } = require('./lib');
 const { checker } = require('./common');
-const { titleReady } = require('./lobbylib');
+const { titleReady, lobbyInFront, clickLobby } = require('./lobbylib');
 
 const check = checker();
 const apps = [], pages = [];
@@ -130,16 +130,22 @@ async function run() {
     if (friend.mode !== 'joined') return;
     const b = await openPlayer(browser, fresh.origin + '/?name=Bo', 'guest');
     pages.push(b);
+    // A named socket can join while the guest is still loading the title scene.
+    await waitFor(b, titleReady, 90000, 'guest title');
     for (const [page, name] of [[a, 'Bo'], [b, 'Ann']]) {
         await waitFor(page, (n) => window.Coop && Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === n), 20000, 'peer ' + name, name);
     }
     check('both players see each other through the default relay', relay.rooms.get(online.code.replace('-', '')).joiners.size === 1);
+    check('a guest arriving reveals the host lobby', await lobbyInFront(a));
+    check('the guest reaches the lobby after startup', await lobbyInFront(b));
+    await clickLobby(a, '[data-do=together]');
+    await waitFor(a, () => Coop.together.isOpen(), 5000, 'host reopens Together');
     await b.close();
     check('the guest can leave the room', (await fresh.api('/leave', { fromTitle: true })).mode === 'local');
 
     const manual = await app(primary, ' CloUdFlare ');
     const link = await manual.api('/online', host);
-    check('the Cloudflare preference applies only to hosting', linkReady(link) && !link.cloudflareFallback &&
+    check('the Cloudflare preference applies only to hosting', linkReady(link) && link.cloudflareDefault && !link.cloudflareFallback &&
         (await manual.api('/join', join(online.code))).mode === 'joined');
     check('the Cloudflare guest can leave the room', (await manual.api('/leave', { fromTitle: true })).mode === 'local');
 
@@ -221,6 +227,7 @@ async function run() {
         check('a custom relay guest stays local after ' + reason, probes === count + 1 && !!refused.error && (await custom.api()).mode === 'local');
     }
     await stop();
+    await a.click('#coop-together [data-do=more]');
     const explicit = await click('cloudflare');
     check('the Cloudflare button works even with a healthy primary', linkReady(explicit) && !explicit.cloudflareFallback);
 }

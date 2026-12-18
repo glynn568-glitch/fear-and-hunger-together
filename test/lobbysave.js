@@ -74,13 +74,18 @@ const PORT = 8542;
         check('the friend sees Continue and their own save on D\'arce', !!(await lobbyState(b)).cards.find((c) => c.char === 662 && c.acts.some((x) => x.act === 'own')) && (await lobbyState(b)).cards.find((c) => c.char === 663).taken, JSON.stringify(await lobbyState(b)));
         await sleep(400);
         check('the corner list says which run, on the host\'s row', /^Ann continuing.*, Enki \| Bo choosing/.test(await hud(b)), await hud(b));
-        check('the matching save comes before Pick New in D-pad and Tab order',
+        const offered = (await lobbyState(b)).cards.find((c) => c.char === 662);
+        check('a suggested save is not ready while the host is waiting', !/Ready/.test(offered.badge) &&
+            offered.acts.every((a) => !/Ready/.test(a.text)) && (await lobbyState(a)).startDisabled, JSON.stringify(offered));
+        check('the matching save comes before Start fresh in D-pad and Tab order',
             await b.evaluate(() => document.querySelector('#coop-lobby .coop-card[data-char="662"] button')?.dataset.cardAct === 'own'));
         await b.click('#coop-lobby .coop-card[data-char="662"] .card-name');
         await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled');
         check('the card itself defaults to the matching save instead of starting over',
             await b.evaluate(() => !Coop.lobby.rows[Coop.id].pick && Coop.lobby.mine.slot === 1));
         if (await b.evaluate(() => !!Coop.lobby.rows[Coop.id].pick)) await clickCard(b, 'own', 662);
+        const confirmed = (await lobbyState(b)).cards.find((c) => c.char === 662);
+        check('Ready appears on the confirmed save with its slot', /Ready/.test(confirmed.badge) && /Slot 1/.test(confirmed.badge), confirmed.badge);
         check('chosen', !(await lobbyState(a)).startDisabled && await hudIs(a, /Bo D'arce/), await hud(a));
         await clickLobby(a, '[data-do=start]');
         const live = () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring() && SceneManager._scene.isActive();
@@ -105,8 +110,8 @@ const PORT = 8542;
         await lobbyIs(a);
         await clickCard(a, 'hostpick', 661);
         await lobbyIs(b);
-        await waitFor(b, () => !!document.querySelector('#coop-lobby [data-card-act=other][data-char="662"]'), 10000, 'Bo sees Bring save for other run');
-        check('a new run: the friend\'s save is of another run, offered as Bring save', !!(await lobbyState(b)).cards.find((c) => c.char === 662 && c.acts.some((x) => x.act === 'other' && /Bring save/.test(x.text))), JSON.stringify(await lobbyState(b)));
+        await waitFor(b, () => !!document.querySelector('#coop-lobby [data-card-act=other][data-char="662"]'), 10000, 'Bo sees a save from another run for other run');
+        check('a new run: the friend\'s save is of another run, offered as a save from another run', !!(await lobbyState(b)).cards.find((c) => c.char === 662 && c.acts.some((x) => x.act === 'other' && /Other run · Slot/.test(x.text))), JSON.stringify(await lobbyState(b)));
         await clickCard(b, 'pick', 664);
         await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start ready');
         await clickLobby(a, '[data-do=start]');
@@ -187,7 +192,7 @@ const PORT = 8542;
         await sleep(200);
         const st4Confirm = await lobbyState(b);
         check('a save of another run asks first, and says what it means',
-            st4Confirm.cards.find((c) => c.char === 662).acts.some((x) => x.act === 'other' && x.text === 'Confirm bring')
+            st4Confirm.cards.find((c) => c.char === 662).acts.some((x) => x.act === 'other' && x.text === 'Confirm import')
             && /progress stays behind/.test(st4Confirm.why),
             JSON.stringify(st4Confirm));
         await clickCard(b, 'other', 662);

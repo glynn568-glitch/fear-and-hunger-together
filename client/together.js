@@ -11,32 +11,59 @@
     box.innerHTML = '<div class="tog-head"><h2>Together</h2>'
         + '<label data-part="name">Your name <input type="text" maxlength="16" spellcheck="false" autocomplete="off" placeholder="Pick a name" data-field="name"></label></div>'
         + '<div class="status"></div>'
-        + '<div data-part="host"><h3>Play with friends</h3>'
-        + '<div class="row"><button class="big" data-do="online">Host online</button><button data-do="offline" hidden>Stop hosting</button>'
-        + '<button data-do="cloudflare">Cloudflare link</button>'
-        + '<label><input type="checkbox" data-do="private"> Hide my IP address</label></div>'
+        + '<div data-part="host"><h3>Host a game</h3>'
+        + '<div class="row"><button class="big" data-do="online">Create room code</button><button data-do="offline" hidden>Stop hosting</button>'
+        + '<label><input type="checkbox" data-do="private"> Hide my IP address</label>'
+        + '<button class="backup" data-do="more" aria-controls="backup-link" aria-expanded="false">Other ways to host</button></div>'
+        + '<div class="row backup-pane" id="backup-link" hidden><button data-do="cloudflare">Cloudflare link</button>Use a link if your friends can\'t join by code.</div>'
         + '<div data-part="link" hidden><div class="row"><div class="code-banner" data-field="code" hidden></div>'
         + '<input type="text" readonly data-field="link"><button data-do="copy">Copy</button></div></div></div>'
         + '<div data-part="join"><h3>Join a friend</h3>'
-        + '<div class="row"><input type="text" spellcheck="false" autocomplete="off" placeholder="Room code (e.g. K7M-2P9) or host link" data-field="join"></div>'
-        + '<div class="row"><button class="big" data-do="join">Join</button></div></div>'
+        + '<div class="row"><input type="text" spellcheck="false" autocomplete="off" placeholder="Enter a friend\'s room code or link" aria-label="Friend\'s room code or link" aria-describedby="invite-feedback" data-field="join">'
+        + '<button class="big" data-do="join">Join</button></div></div>'
         + '<div data-part="leave" hidden><div class="row"><button data-do="leave">Leave their game</button></div></div>'
+        + '<div class="why" role="status" id="invite-feedback"></div>'
         + '<div data-part="rules"><h3>Run options<small data-field="rulesby"></small></h3>'
-        + '<label class="rule"><input type="checkbox" data-rule="loot"> Instanced loot<span>Each of you finds your own loot in every chest, crate, body and coin.</span></label>'
-        + '<label class="rule"><input type="checkbox" data-rule="balance"> Balance changes<span>Weapons do what their text says, and two soul stones can call a partner back.</span></label>'
-        + '<label class="rule"><input type="checkbox" data-rule="hexen"> Hexen anywhere<span>Press H on the map to open the Hexen table from anywhere.</span></label></div>'
-        + '<div data-part="import"><h3>Single-player saves</h3><div class="row"><button data-do="import">Bring mine in</button></div></div>'
-        + '<div data-part="partner"><h3>AI partner</h3><div class="row"><button data-do="partner">Call one in</button><button data-do="home">Send one home</button><button data-do="mind">How it thinks</button></div></div>'
-        + '<div class="why"></div>'
-        + '<div class="row" style="justify-content: space-between"><button data-do="report">Copy a bug report</button><button data-do="close">Close</button></div>';
+        + '<label class="rule"><input type="checkbox" data-rule="loot"> Instanced loot<span>Each player gets their own loot from chests, crates, bodies and coins.</span></label>'
+        + '<label class="rule"><input type="checkbox" data-rule="balance"> Balance changes<span>Weapons match their descriptions. Two soul stones can revive a partner.</span></label>'
+        + '<label class="rule"><input type="checkbox" data-rule="hexen"> Hexen anywhere<span>Press H on the map to open the Hexen table.</span></label></div>'
+        + '<div data-part="import"><h3>Single-player saves</h3><button data-do="import">Import saves</button></div>'
+        + '<div data-part="partner"><h3>AI partner</h3><button data-do="partner">Call in</button><button data-do="home">Send home</button><button data-do="mind">Partner settings</button></div>'
+        + '<div data-part="tools" class="row" style="justify-content: space-between"><button data-do="report">Copy a bug report</button><button data-do="close">Close</button></div>';
     (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(box));
     const $ = (sel) => box.querySelector(sel);
     const why = $('.why');
+    const joinField = $('[data-field=join]');
+    function syncJoin() {
+        $('[data-do=join]').disabled = !joinField.value.trim() || busy === 'join';
+    }
+    joinField.addEventListener('input', function () {
+        syncJoin();
+        if (!busy) why.textContent = '';
+    });
+    function backup(open) {
+        $('#backup-link').hidden = !open;
+        $('[data-do=more]').setAttribute('aria-expanded', String(open));
+    }
+    function feedback(part) {
+        why.classList.remove('bad');
+        $('[data-part=' + part + ']').before(why);
+    }
     let state = { mode: 'local' };
     let busy = false;
     let requestId = 0;
     const connecting = () => busy === 'online' || busy === 'cloudflare';
     let copyWhenReady = false;
+    // Only the panel that started this connection may give way to the lobby.
+    // Join replaces the socket, so the lobby can arrive before or after the HTTP reply.
+    let entering = '';
+    function lobbyReady() {
+        if (!entering || busy || entering !== state.mode || !Coop.connected || !Coop.name || Coop.refused) return;
+        if (entering === 'online' && !state.ready) return;
+        if (box.matches(':active') || document.activeElement === $('[data-field=name]') || document.querySelector('#coop-setup.open')) return;
+        close();
+    }
+    Coop.on('refused', () => { entering = ''; });
 
     function api(pathname, body) {
         return fetch('coop/app' + pathname, {
@@ -63,7 +90,10 @@
         $('[data-part=leave]').hidden = !joined;
         $('[data-part=partner]').hidden = joined;
         $('[data-do=online]').hidden = online || connecting();
-        $('[data-do=cloudflare]').hidden = online || connecting();
+        $('[data-do=online]').textContent = s.cloudflareDefault ? 'Create Cloudflare link' : 'Create room code';
+        $('[data-do=more]').hidden = joined || online || connecting() || !!s.cloudflareDefault;
+        if ($('[data-do=more]').hidden) backup(false);
+        syncJoin();
         $('[data-do=offline]').hidden = !online && !connecting();
         $('[data-part=link]').hidden = !online || !s.ready;
         $('[data-field=code]').textContent = s.code || '';
@@ -84,6 +114,8 @@
         for (const input of box.querySelectorAll('[data-rule]')) {
             const name = input.getAttribute('data-rule');
             input.checked = mine ? !!ConfigManager[RULE_SYMBOL[name]] : !!(Coop.rules && Coop.rules[name]);
+            input.hidden = !mine;
+            input.parentNode.dataset.value = input.checked ? 'On' : 'Off';
             input.tabIndex = mine ? 0 : -1;
             input.parentNode.classList.toggle('theirs', !mine);
         }
@@ -113,6 +145,8 @@
         if (type === 'nameok' || type === 'nametaken') {
             const nameEl = $('[data-field=name]');
             if (nameEl && document.activeElement !== nameEl) nameEl.value = Coop.name || '';
+            if (entering && type === 'nametaken' && !Coop.name) nameEl.focus();
+            if (entering === 'joined' && !busy) joinHint();
         }
         if (box.classList.contains('open')) showRules();
     });
@@ -121,7 +155,7 @@
     // slots here, once each. Loading one starts a co-op run from that moment.
     async function importSaves() {
         if (!onTitle()) throw new Error('Go back to the title screen first.');
-        if (!Coop.name) throw new Error('Type your name first (bottom left): your saves are kept under it.');
+        if (!Coop.name) throw new Error('Enter your name above to find your saves.');
         const get = (file) => fetch('coop/solo/' + file, { cache: 'no-store' }).then((r) => (r.ok ? r.text() : ''), () => '');
         let theirs = null;
         try { theirs = JSON.parse(LZString.decompressFromBase64(await get('global'))); } catch (e) { /* none */ }
@@ -152,12 +186,27 @@
         return 'Brought in ' + brought + ' save' + (brought > 1 ? 's' : '') + '. Continue lists ' + (brought > 1 ? 'them' : 'it') + '.' + (full ? ' ' + full + ' did not fit.' : '');
     }
 
+    function joinHint() {
+        feedback('rules');
+        why.textContent = Coop.name ? 'Waiting for the lobby.' : 'Enter your name above to join the lobby.';
+    }
+
     function act(what) {
         if (busy && !(what === 'offline' && connecting())) return;
+        if (what === 'more') { backup($('#backup-link').hidden); return; }
+        if (what === 'mind') { Coop.openPartnerSetup(); return; }
+        if (what === 'close') { close(); return; }
+        feedback(['online', 'cloudflare', 'offline', 'copy'].includes(what) ? 'join'
+            : ['report', 'import', 'partner', 'home'].includes(what) ? 'tools' : 'rules');
         const run = (text, p, after) => {
             const id = ++requestId;
+            entering = '';
+            if (box.classList.contains('open') && !(Coop.lobby && Coop.lobby.isOpen())) {
+                if (what === 'join') entering = 'joined';
+                if (what === 'online' || what === 'cloudflare') entering = 'online';
+            }
             busy = what;
-            why.classList.remove('bad');
+            syncJoin();
             why.textContent = text;
             if (connecting()) show({ ...state, private: $('[data-do=private]').checked });
             p.then((s) => {
@@ -166,12 +215,16 @@
                 why.textContent = '';
                 show(s);
                 if (after) after(s);
+                if ((entering || what === 'join') && !Coop.name && box.classList.contains('open')) $('[data-field=name]').focus();
             }).catch((e) => {
                 if (id !== requestId) return;
+                entering = '';
                 busy = false;
                 show(state);
                 why.textContent = e.message;
                 why.classList.add('bad');
+                if (box.classList.contains('open')) why.scrollIntoView({ block: 'nearest' });
+                if (what === 'leave' && !box.classList.contains('open')) Coop.toast(e.message, 6000);
                 Coop.note('Together: ' + e.message);
             });
         };
@@ -196,8 +249,7 @@
             Coop.refused = null;
             run('Joining...', api('/join', { link, fromTitle: onTitle() }), () => {
                 if (Coop.reconnectNow) Coop.reconnectNow();
-                why.textContent = Coop.name ? 'Joined. Start a new game or continue, as your friend did.' : 'Joined. Type your name above (or bottom left) to enter the lobby.';
-                if (!Coop.name) { const nameEl = $('[data-field=name]'); if (nameEl) nameEl.focus(); }
+                if (box.classList.contains('open')) joinHint();
             });
         } else if (what === 'leave') {
             Coop.refused = null;
@@ -206,8 +258,6 @@
             Coop.send({ t: 'partner', on: true });
         } else if (what === 'home') {
             Coop.send({ t: 'partner', on: false });
-        } else if (what === 'mind') {
-            Coop.openPartnerSetup();
         } else if (what === 'import') {
             busy = true;
             why.classList.remove('bad');
@@ -215,7 +265,7 @@
             importSaves().then((said) => { busy = false; why.textContent = said; }, (e) => { busy = false; why.textContent = e.message; why.classList.add('bad'); });
         } else if (what === 'report') {
             bugReport().then((said) => { why.classList.remove('bad'); why.textContent = said; });
-        } else if (what === 'close') close();
+        }
     }
 
     // The four protagonists, by the switch the opening sets (the same list as the lobby).
@@ -320,12 +370,15 @@
         if (s.mode === 'joined') {
             if (s.joined === s.offer) return;
             open(false);
+            feedback('rules');
             why.textContent = 'A new invite arrived. Leave your current game first, then paste it to join.';
             return;
         }
-        // Focus Join, not Host online: A or Enter would otherwise start hosting (11/22).
+        // Focus Join, not the hosting button: A or Enter would otherwise start hosting (11/22).
         open(true);
-        $('[data-field=join]').value = s.offer;
+        joinField.value = s.offer;
+        syncJoin();
+        feedback('rules');
         why.textContent = 'Press Join to play in your friend\'s game.';
     }
     function applyAppState(s) {
@@ -336,17 +389,23 @@
         // The tunnel or code was slow to publish, and works now.
         if (copyWhenReady && s.mode === 'online' && s.ready) {
             copyWhenReady = false;
-            writeClipboard(s.link || s.code).then(() => { why.textContent = 'Your link works now and is copied: send it to your friends.'; Coop.toast('Your link works now and is copied: send it to your friends.', 8000); },
-                () => { why.textContent = 'Your link works now. Press Copy, then send it to your friends.'; Coop.toast('Your link works now. Open Together and press Copy.', 10000); });
+            const copied = s.code ? 'Room code copied. Send it to your friends.' : 'Link copied. Send it to your friends.';
+            const ready = s.code ? 'Your room code is ready. Select Copy code.' : 'Your link is ready. Select Copy link.';
+            const readyToast = s.code ? 'Your room code is ready. Open Together and select Copy code.' : 'Your link is ready. Open Together and select Copy link.';
+            writeClipboard(s.link || s.code).then(
+                () => { feedback('join'); why.textContent = copied; Coop.toast(copied, 8000); },
+                () => { feedback('join'); why.textContent = ready; Coop.toast(readyToast, 10000); }
+            );
         }
         if (s.mode !== 'online') copyWhenReady = false;
         // The tunnel dropped: the link friends have is dead, and only the host can make a new one.
         if (s.droppedAt !== dropSeen) {
             if (dropSeen !== null && s.droppedAt && s.mode === 'local') {
-                const said = wasRelay ? 'Your room disconnected. Host online again and send the new code or link.' :
-                    'Your link stopped working. Host online again and send the new link.';
+                entering = '';
+                const said = wasRelay ? 'Your room disconnected. Create a new room code and send it to your friends.' :
+                    'Your link stopped working. Create a new invite and send it to your friends.';
                 Coop.toast(said, 15000);
-                if (box.classList.contains('open')) { why.classList.add('bad'); why.textContent = said; }
+                if (box.classList.contains('open')) { feedback('join'); why.classList.add('bad'); why.textContent = said; }
             }
             dropSeen = s.droppedAt;
         }
@@ -363,22 +422,27 @@
     }
 
     function open(focusJoin) {
+        entering = '';
         why.textContent = '';
+        feedback('rules');
+        backup(false);
         box.classList.add('open');
+        box.scrollTop = 0;
         Input.clear();
         show(state); // the last known state at once, then the server's answer
         api('').then(applyAppState).catch(() => {});
-        // A link that just arrived asks them to Join. The first big button is Host online (11/22).
+        // A link that just arrived asks them to Join. The first big button starts hosting (11/22).
         setTimeout(() => { const joinBtn = $('[data-do=join]'); const b = focusJoin && joinBtn && !joinBtn.closest('[hidden]') ? joinBtn : box.querySelector('button.big:not([hidden])'); if (b) b.focus(); }, 0);
     }
     function close() {
+        entering = '';
         box.classList.remove('open');
         if (document.activeElement) document.activeElement.blur();
         Input.clear();
         const scene = SceneManager._scene;
         if (scene instanceof Scene_Title && scene._commandWindow && !(Coop.lobby && Coop.lobby.isOpen && Coop.lobby.isOpen())) scene._commandWindow.activate();
     }
-    Coop.together = { open, close, isOpen: () => box.classList.contains('open'), act };
+    Coop.together = { open, close, isOpen: () => box.classList.contains('open'), act, lobbyReady, writeClipboard };
 
     box.addEventListener('click', function (e) {
         const b = e.target.closest('button');
@@ -391,6 +455,7 @@
             if (type !== 'keydown') return;
             const el = document.activeElement;
             if (e.key === 'Escape') close();
+            else if (e.key === 'Enter' && !e.isComposing && el === $('[data-field=name]')) el.blur();
             else if (e.key === 'Enter' && el && el.getAttribute('data-field') === 'join') act('join');
         });
     }

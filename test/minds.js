@@ -116,6 +116,43 @@ process.env.FH_HERMES_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'fh-hermes-'))
             ['claude', 'codex-cli', 'grok-cli', 'anthropic', 'xai', 'openai', 'gemini', 'openrouter', 'ollama', 'lmstudio', 'hermes', 'openai-url', 'none'].every((id) => ids.includes(id))
             && !JSON.stringify(m).includes('xai-test') && m.list.find((x) => x.id === 'xai').key === '...test', ids.join(','));
 
+        // Settings partner.brain feeds minds(), and 0.2.4 openai-url keys for official OpenAI upgrade safely.
+        const settings = require('../tools/find-game').SETTINGS;
+        const prevPartner = settings.partner;
+        const prevXai = process.env.XAI_API_KEY;
+        const prevMind = process.env.FH_MIND;
+        try {
+            delete process.env.FH_MIND;
+            settings.partner = { brain: 'ollama', model: 'qwen-test' };
+            const sm = await brain.minds();
+            check('minds() uses SETTINGS.partner when no F8 choice is saved', sm.current === 'ollama' && sm.model === 'qwen-test', JSON.stringify({ current: sm.current, model: sm.model }));
+
+            settings.partner = prevPartner;
+            delete process.env.XAI_API_KEY;
+            fs.writeFileSync(process.env.FH_MIND_FILE, JSON.stringify({
+                brain: 'openai', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
+                keys: { 'openai-url': 'legacy-openai-key' },
+            }));
+            const up = await brain.detect({});
+            const upMinds = await brain.minds();
+            const upItem = upMinds.list.find((x) => x.id === 'openai');
+            check('0.2.4 OpenAI pick with official URL recovers its key from keys[openai-url]',
+                up.brain === 'openai' && up.key === 'legacy-openai-key' && upMinds.current === 'openai' && upItem && upItem.key === '...-key',
+                JSON.stringify({ brain: up.brain, key: up.key, current: upMinds.current, itemKey: upItem && upItem.key }));
+
+            fs.writeFileSync(process.env.FH_MIND_FILE, JSON.stringify({
+                brain: '', url: 'https://other.example/v1', model: 'm',
+                keys: { 'openai-url': 'other-host-key' },
+            }));
+            const noLeak = await brain.detect({ brain: 'openai', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' });
+            check('a saved key for another OpenAI-style host is never sent to official OpenAI', noLeak.key === '', noLeak.key ? 'leaked key' : 'clean');
+        } finally {
+            settings.partner = prevPartner;
+            if (prevXai === undefined) delete process.env.XAI_API_KEY; else process.env.XAI_API_KEY = prevXai;
+            if (prevMind === undefined) delete process.env.FH_MIND; else process.env.FH_MIND = prevMind;
+            try { fs.unlinkSync(process.env.FH_MIND_FILE); } catch (e) { /* gone */ }
+        }
+
         // Hermes (Grok review 6, #2): another program answering on its port is not taken for it.
         const other = await brain.listModels({ brain: 'hermes' }).then((l) => 'used: ' + l.join(','), (e) => e.message);
         check('another program on Hermes\'s port is named, not used as the partner', /Something other than Hermes is using port/.test(other), other);

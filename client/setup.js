@@ -10,7 +10,7 @@
         '#coop-setup { width: min(92vw, 620px); }',
         '#coop-setup p { margin: 0 0 10px; }',
         '#coop-setup input { width: 100%; margin-top: 6px; }',
-        '#coop-setup .minds { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px; }',
+        '#coop-setup .minds { margin-top: 8px; display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px; }',
         '#coop-setup .minds button { text-align: left; }',
         '#coop-setup .minds button.on { background: #4a3324; border-color: #f2d28a; }',
         '#coop-setup .minds small { color: #a8957a; }',
@@ -18,24 +18,26 @@
         '#coop-setup .plays button.on { background: #4a3324; border-color: #f2d28a; }',
         '#coop-setup .note { margin-top: 10px; color: #c9b998; }',
         '#coop-setup .row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }',
-        '#coop-setup .why { min-height: 1.4em; margin-top: 8px; color: #e7a07a; }',
+        '#coop-setup .why:empty { display: none; }',
+        '#coop-setup .why { margin-top: 8px; color: #e7a07a; }',
     ].join('\n');
     document.head.appendChild(style);
 
     const box = document.createElement('div');
     box.id = 'coop-setup';
     box.className = 'coop-modal';
-    box.innerHTML = '<h2>How your AI partner thinks</h2>'
-        + '<p class="lead"></p>'
-        + '<div class="minds"></div>'
+    box.innerHTML = '<h2>Partner settings</h2>'
+        + '<h3>Character</h3><div class="plays"></div>'
+        + '<h3>Dialogue</h3><p class="lead"></p>'
+        + '<button data-do="configure" aria-controls="partner-services" aria-expanded="false">Set up AI dialogue</button>'
+        + '<div id="partner-services" hidden><div class="minds"></div>'
         + '<div class="note"></div>'
-        + '<h3>Plays as</h3><div class="plays"></div>'
-        + '<input data-field="url" spellcheck="false" autocomplete="off" placeholder="Address, like https://api.example.com/v1">'
+        + '<input type="text" data-field="url" spellcheck="false" autocomplete="off" placeholder="Address, like https://api.example.com/v1">'
         + '<input data-field="key" type="password" spellcheck="false" autocomplete="off">'
-        + '<input data-field="model" spellcheck="false" autocomplete="off" list="fh-setup-models">'
-        + '<datalist id="fh-setup-models"></datalist>'
+        + '<input type="text" data-field="model" spellcheck="false" autocomplete="off" list="fh-setup-models">'
+        + '<datalist id="fh-setup-models"></datalist></div>'
         + '<div class="why"></div>'
-        + '<div class="row"><button data-do="save">Save and call it in</button><button data-do="anyway">Call it in without AI</button><button data-do="close">Close</button></div>';
+        + '<div class="row"><button data-do="save" hidden>Save and call in</button><button data-do="anyway" hidden>Call in without AI</button><button data-do="close">Close</button></div>';
     (document.body ? Promise.resolve() : new Promise((r) => window.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(box));
     const $ = (sel) => box.querySelector(sel);
     const why = $('.why');
@@ -43,11 +45,12 @@
 
     let list = [], chosen = null, models = {}, plays = '';
     // Taken by someone already playing: the next free one instead.
-    const PLAYS = [['', 'Any free'], ['knight', "D'arce"], ['mercenary', 'Cahara'], ['priest', 'Enki'], ['outlander', 'Ragnvaldr']];
+    const PLAYS = [['', 'Any available'], ['knight', "D'arce"], ['mercenary', 'Cahara'], ['priest', 'Enki'], ['outlander', 'Ragnvaldr']];
     function showPlays() {
         for (const b of box.querySelectorAll('.plays button')) b.classList.toggle('on', b.getAttribute('data-plays') === plays);
     }
     function pickPlays(id) {
+        if (plays === id) return;
         plays = id;
         showPlays();
         Coop.send({ t: 'partnerplays', plays });
@@ -56,13 +59,14 @@
     function show() {
         const m = list.find((x) => x.id === chosen) || {};
         for (const b of box.querySelectorAll('.minds button')) b.classList.toggle('on', b.getAttribute('data-mind') === chosen);
-        $('.note').textContent = m.note || '';
+        $('.note').textContent = chosen === 'none' ? 'Your partner follows, fights and takes orders without dialogue.' : m.note || '';
+        $('[data-do=save]').disabled = !chosen;
         field.url.hidden = !m.needsUrl;
         field.key.hidden = !m.needsKey;
-        field.key.placeholder = m.key ? 'Key kept (' + m.key + '). Leave empty to keep it.' : 'Paste a key. It is checked, then kept on this PC only.';
+        field.key.placeholder = m.key ? 'Key kept (' + m.key + '). Leave empty to keep it.' : 'API key (stored on this PC)';
         // Claude Code and Grok Build have a model of their own; the rest need one named.
         field.model.hidden = !m.id || m.id === 'none';
-        field.model.placeholder = m.id === 'claude' ? 'Model: sonnet (or opus, haiku)' : m.id === 'grok-cli' ? 'Model: Grok Build\'s own choice' : 'Model (the list fills from the service)';
+        field.model.placeholder = m.id === 'claude' ? 'Model: sonnet (or opus, haiku)' : m.id === 'grok-cli' ? 'Model: Grok Build\'s own choice' : 'Choose a model or enter its name';
         $('#fh-setup-models').innerHTML = '';
         for (const id of models[chosen] || []) { const o = document.createElement('option'); o.value = id; $('#fh-setup-models').appendChild(o); }
     }
@@ -75,7 +79,7 @@
         const m = list.find((x) => x.id === id) || {};
         if (m.needsUrl) field.url.value = m.url || '';
         show();
-        askModels();
+        if (!$('#partner-services').hidden) askModels();
     }
 
     // The service's own list, once there is a key (or none is needed) to ask with.
@@ -94,9 +98,9 @@
         for (const m of list) {
             const b = document.createElement('button');
             b.setAttribute('data-mind', m.id);
-            const mark = m.found === true ? 'found here' : m.found === false ? 'not found' : m.key ? 'key kept' : 'needs a key';
+            const mark = m.id === 'none' ? 'No dialogue' : m.found === true ? 'found here' : m.found === false ? 'not found' : m.key ? 'key kept' : 'needs a key';
             b.innerHTML = '<span></span><br><small></small>';
-            b.firstChild.textContent = m.label;
+            b.firstChild.textContent = m.id === 'none' ? 'Without AI' : m.label;
             b.lastChild.textContent = mark;
             minds.appendChild(b);
         }
@@ -110,14 +114,34 @@
         }
         plays = msg.plays || '';
         showPlays();
-        const start = list.some((x) => x.id === msg.current && x.id !== 'none') ? msg.current : 'anthropic';
-        pick(start, start === msg.current ? msg.model : '');
-        (field.key.hidden ? box.querySelector('.minds button.on') : field.key).focus();
+        const current = list.find((m) => m.id === msg.current && m.id !== 'none');
+        pick(current ? current.id : 'none', current ? msg.model : '');
+        $('.lead').textContent = current ? current.label + '. ' + current.note
+            : 'Your partner can follow, fight and take orders without AI. Add a model for dialogue.';
+        $('[data-do=anyway]').textContent = current ? 'Call in with ' + current.label : 'Call in without AI';
+        configure(false);
+        $('[data-do=configure]').disabled = false;
+        if (document.activeElement === document.body || !box.contains(document.activeElement)) $('.plays button.on').focus();
     }
 
-    function open(lead) {
-        why.textContent = '';
-        $('.lead').textContent = lead || 'Pick what drives your AI partner. Keys stay on this PC.';
+    function configure(on) {
+        $('#partner-services').hidden = !on;
+        $('[data-do=configure]').setAttribute('aria-expanded', String(on));
+        $('[data-do=configure]').textContent = on ? 'Hide AI dialogue' : 'Set up AI dialogue';
+        $('[data-do=save]').hidden = !on;
+        $('[data-do=anyway]').hidden = on;
+        if (on) askModels();
+        else why.textContent = '';
+    }
+
+    function open() {
+        chosen = null;
+        configure(false);
+        $('[data-do=configure]').disabled = true;
+        $('[data-do=anyway]').hidden = true;
+        $('.plays').textContent = '';
+        $('.minds').textContent = '';
+        $('.lead').textContent = 'Checking partner settings...';
         box.classList.add('open');
         Input.clear();
         Coop.send({ t: 'partnerminds' });
@@ -129,8 +153,10 @@
     }
 
     function act(what) {
-        if (what === 'save') {
-            if (!chosen) return;
+        if (what === 'configure') {
+            configure($('#partner-services').hidden);
+        } else if (what === 'save') {
+            if (!chosen || $('#partner-services').hidden) return;
             why.textContent = chosen === 'none' ? '' : 'Checking...';
             Coop.send({ t: 'partnermind', brain: chosen, key: field.key.value.trim(), model: field.model.value.trim(), url: field.url.value.trim() });
         } else if (what === 'anyway') {
@@ -167,12 +193,12 @@
     }
 
     Coop.openPartnerSetup = open;
-    Coop.on('partnersetup', () => open('Nothing to think with was found on this PC. Pick one, or call the partner in without AI.'));
+    Coop.on('partnersetup', open);
     Coop.on('partnerminds', function (msg) { if (box.classList.contains('open')) render(msg); });
     Coop.on('partnermodels', function (msg) {
         if (msg.brain !== chosen) return;
         models[msg.brain] = msg.models || [];
-        if (msg.why) why.textContent = msg.why;
+        if (msg.why && !$('#partner-services').hidden) why.textContent = msg.why;
         if (!field.model.value && models[msg.brain][0]) field.model.value = models[msg.brain][0];
         show();
     });

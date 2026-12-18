@@ -5,9 +5,14 @@
 // whenever WebRTC is unavailable.
 //=============================================================================
 (function () {
-    const CLIP = 2; // binary message kind: encoded VP9 video chunk
-    const CLIP_CODEC = 'vp09.00.10.08';
+    const CLIP = 2; // binary message kind: encoded video chunk
+    const CLIP_MCAST = 3; // binary message kind: multicast video chunk to multiple watchers
+    const CLIP_VP9 = 'vp09.00.10.08';
+    const CLIP_AV1 = 'av01.1.04M.08'; // AV1 High 4:4:4 8-bit: crisp pixel-art text/HP/sprites
+    const CLIP_FLAG_KEY = 1;
+    const CLIP_FLAG_AV1 = 2;
     const CLIP_BITRATE = 1500000;
+    const CLIP_MIN_RATE = 200000;
 
     const Stream = Coop.stream = {
         watchers: new Set(),
@@ -25,9 +30,13 @@
     const Clip = Stream.clip = {
         want: new Set(),
         need: new Set(),
+        caps: new Map(),
         enc: null,
         w: 0,
         h: 0,
+        codec: '',
+        qmode: false,
+        qp: 0,
         seq: 0,
         ts: 0,
         key: false,
@@ -48,30 +57,54 @@
         frames: 0,
         lastFrameAt: 0,
         clip: false,
+        codec: '',
         video: false,
         videoSize: null,
         _savedBgm: null,
         _savedBgs: null,
+        _keyKind: '',
     };
 
-    const clipConfig = (w, h) => ({
-        codec: CLIP_CODEC,
-        width: w,
-        height: h,
-        bitrate: Clip.rate,
-        framerate: 60,
-        latencyMode: 'realtime',
-    });
+    const clipConfig = (w, h, codec, qmode) => {
+        const cfg = {
+            codec: codec || CLIP_VP9,
+            width: w,
+            height: h,
+            framerate: 60,
+            latencyMode: 'realtime',
+        };
+        if (qmode) cfg.bitrateMode = 'quantizer';
+        else cfg.bitrate = Clip.rate;
+        return cfg;
+    };
+    let encChecked = false, encAv1Q = false, encVp9Q = false, encVp9Vbr = false;
+    let directFailed = false;
     if (!Clip.failed) {
-        VideoEncoder.isConfigSupported(clipConfig(816, 624)).then(
-            (r) => { if (!r.supported) Clip.failed = true; },
-            () => { Clip.failed = true; }
-        );
+        Promise.all([
+            VideoEncoder.isConfigSupported(clipConfig(816, 624, CLIP_AV1, true)).then((r) => !!r.supported, () => false),
+            VideoEncoder.isConfigSupported(clipConfig(816, 624, CLIP_VP9, true)).then((r) => !!r.supported, () => false),
+            VideoEncoder.isConfigSupported(clipConfig(816, 624, CLIP_VP9, false)).then((r) => !!r.supported, () => false),
+        ]).then(([a1, vq, vv]) => {
+            encAv1Q = a1;
+            encVp9Q = vq;
+            encVp9Vbr = vv;
+            encChecked = true;
+            if (!a1 && !vq && !vv) Clip.failed = true;
+            else if (Clip.want.size) Clip.key = true;
+        });
     }
 
-    let canDecode = false;
+    let canDecode = false, canDecodeAv1 = false, canDecodeVp9 = false;
     const decReadyPromise = window.VideoDecoder
-        ? VideoDecoder.isConfigSupported({ codec: CLIP_CODEC, optimizeForLatency: true }).then((r) => { canDecode = !!r.supported; return canDecode; }, () => false)
+        ? Promise.all([
+            VideoDecoder.isConfigSupported({ codec: CLIP_AV1, optimizeForLatency: true }).then((r) => !!r.supported, () => false),
+            VideoDecoder.isConfigSupported({ codec: CLIP_VP9, optimizeForLatency: true }).then((r) => !!r.supported, () => false),
+        ]).then(([a1, vp9]) => {
+            canDecodeAv1 = a1;
+            canDecodeVp9 = vp9;
+            canDecode = a1 || vp9;
+            return canDecode;
+        })
         : Promise.resolve(false);
 
     // What the watchers should see, copied once per drawn frame. A battle
@@ -96,20 +129,30 @@
         return c;
     }
 
-    //--- Clip (WebCodecs VP9 over WS binary CLIP=2) ----------------------------
+    //--- Clip (WebCodecs AV1 4:4:4 / VP9 over WS binary) ----------------------
     function outOf(id) {
         let out = Stream._out.get(id);
         if (!out) Stream._out.set(id, out = { bytes: 0, q: [], at: 0, min: Infinity, minAt: 0, made: performance.now(), ackAt: 0 });
         return out;
     }
 
+    function clipQp(codec, key) {
+        const t = Math.max(0, Math.min(1, (CLIP_BITRATE - Clip.rate) / (CLIP_BITRATE - CLIP_MIN_RATE)));
+        if (codec === CLIP_AV1) {
+            const delta = Math.round(72 + t * 138);
+            return key ? Math.min(220, delta + 48) : delta;
+        }
+        const delta = Math.round(52 + t * 148);
+        return key ? Math.min(210, delta + 36) : delta;
+    }
+
     function clipRate(rate, now) {
-        rate = Math.round(Math.max(200000, Math.min(CLIP_BITRATE, rate)));
+        rate = Math.round(Math.max(CLIP_MIN_RATE, Math.min(CLIP_BITRATE, rate)));
         Clip.pacedAt = now;
         if (rate === Clip.rate) return;
         Clip.rate = rate;
-        if (!Clip.enc) return;
-        try { Clip.enc.configure(clipConfig(Clip.w, Clip.h)); } catch (e) { clipFail(e); }
+        if (!Clip.enc || Clip.qmode) return;
+        try { Clip.enc.configure(clipConfig(Clip.w, Clip.h, Clip.codec, false)); } catch (e) { clipFail(e); }
     }
 
     // The video's bitrate follows the slowest watcher's link: pictures that take
@@ -119,11 +162,11 @@
         out.minAt = now;
         if (!Clip.enc) return;
         const late = took - out.min;
-        if (late > 150 && now - Clip.pacedAt > 400) clipRate(Clip.rate * 0.7, now);
-        else if (late < 40 && now - Clip.pacedAt > 2000) clipRate(Clip.rate * 1.15, now);
+        if (late > 110 && now - Clip.pacedAt > 400) clipRate(Clip.rate * 0.7, now);
+        else if (late < 35 && now - Clip.pacedAt > 1500) clipRate(Clip.rate * 1.15, now);
     }
 
-    const clipAhead = () => Math.max(24000, Clip.rate / 8 * 0.3);
+    const clipAhead = () => Math.max(18000, Clip.rate / 8 * 0.16);
 
     function roomFor(id, now, limit) {
         const out = outOf(id);
@@ -136,12 +179,16 @@
         return out.bytes < limit;
     }
 
-    function send(kind, id, buf, now, mark, pace) {
-        if (!Coop.sendBinary(kind, id, buf)) return false;
+    function recordSend(id, size, now, mark, pace) {
         const out = outOf(id);
         if (!out.bytes) out.at = now;
-        out.bytes += buf.byteLength;
-        out.q.push({ size: buf.byteLength, at: now, mark, pace: !!pace });
+        out.bytes += size;
+        out.q.push({ size, at: now, mark, pace: !!pace });
+    }
+
+    function send(kind, id, buf, now, mark, pace) {
+        if (!Coop.sendBinary(kind, id, buf)) return false;
+        recordSend(id, buf.byteLength, now, mark, pace);
         return true;
     }
 
@@ -158,58 +205,137 @@
         if (done[i].pace) clipPace(now - done[i].at, out, now);
     });
 
+    function pickCodec(ids) {
+        if (!encChecked || Clip.failed) return null;
+        if (encAv1Q && ids.length && ids.every((id) => Clip.caps.get(id) && Clip.caps.get(id).has(CLIP_AV1))) {
+            return { codec: CLIP_AV1, qmode: true };
+        }
+        if (encVp9Q) return { codec: CLIP_VP9, qmode: true };
+        if (encVp9Vbr) return { codec: CLIP_VP9, qmode: false };
+        return null;
+    }
+
     function clipStop() {
         if (Clip.enc) { try { Clip.enc.close(); } catch (e) {} }
         Clip.enc = null;
+        Clip.codec = '';
+        Clip.qmode = false;
+        Clip.qp = 0;
     }
 
     function clipFail(e) {
-        Coop.note('video encoder failed: ' + (e && e.message || e));
+        const wasAv1 = Clip.codec === CLIP_AV1;
+        const wasQ = Clip.qmode;
         clipStop();
+        if (wasAv1 && (encVp9Q || encVp9Vbr)) {
+            Coop.note('AV1 encoder fell back to VP9: ' + (e && e.message || e));
+            encAv1Q = false;
+            for (const id of Clip.want) Clip.need.add(id);
+            Clip.key = true;
+            return;
+        }
+        if (wasQ && encVp9Vbr) {
+            Coop.note('VP9 quantizer encoder fell back to bitrate mode: ' + (e && e.message || e));
+            encVp9Q = false;
+            for (const id of Clip.want) Clip.need.add(id);
+            Clip.key = true;
+            return;
+        }
+        Coop.note('video encoder failed: ' + (e && e.message || e));
         Clip.failed = true;
     }
 
-    function clipStart() {
-        const w = (Viewer.active && Viewer.el ? Viewer.el.width : Graphics.width) || 816;
-        const h = (Viewer.active && Viewer.el ? Viewer.el.height : Graphics.height) || 624;
-        if (Clip.enc && (Clip.w !== w || Clip.h !== h)) clipStop();
+    function clipStart(want) {
+        const src = Viewer.active && Viewer.el ? Viewer.el : Graphics._canvas;
+        const w = (src && src.width) || Graphics.width || 816;
+        const h = (src && src.height) || Graphics.height || 624;
+        if (Clip.enc && (Clip.w !== w || Clip.h !== h || Clip.codec !== want.codec || Clip.qmode !== want.qmode)) {
+            clipStop();
+            for (const id of Clip.want) Clip.need.add(id);
+        }
         if (Clip.enc || Clip.failed) return !!Clip.enc;
+        const codec = want.codec;
+        const qmode = want.qmode;
         try {
-            Clip.enc = new VideoEncoder({ output: clipOut, error: clipFail });
-            Clip.enc.configure(clipConfig(Clip.w = w, Clip.h = h));
+            const enc = Clip.enc = new VideoEncoder({
+                output: (chunk) => { if (Clip.enc === enc) clipOut(chunk, codec); },
+                error: (e) => { if (Clip.enc === enc) clipFail(e); },
+            });
+            Clip.codec = codec;
+            Clip.qmode = qmode;
+            enc.configure(clipConfig(Clip.w = w, Clip.h = h, codec, qmode));
         } catch (e) { clipFail(e); }
         Clip.key = true;
         return !!Clip.enc;
     }
 
-    function clipOut(chunk) {
+    function clipOut(chunk, codec) {
         const key = chunk.type === 'key';
         if (key) Clip.keys = (Clip.keys || 0) + 1;
         const buf = new ArrayBuffer(chunk.byteLength + 13);
         const view = new DataView(buf);
-        view.setUint8(0, key ? 1 : 0);
+        view.setUint8(0, (key ? CLIP_FLAG_KEY : 0) | (codec === CLIP_AV1 ? CLIP_FLAG_AV1 : 0));
         view.setUint32(1, ++Clip.seq);
         view.setFloat64(5, chunk.timestamp / 1000);
         chunk.copyTo(new Uint8Array(buf, 13));
         const now = performance.now();
+        const eligible = [];
         for (const id of Clip.want) {
             if (!Stream.watchers.has(id) || (Stream.onVideo && Stream.onVideo.has(id))) continue;
             if (Clip.need.has(id) && !key) continue;
-            if (send(CLIP, id, buf, now, 'c' + Clip.seq, !key)) Clip.need.delete(id);
+            eligible.push(id);
+        }
+        if (!eligible.length) return;
+        const mark = 'c' + Clip.seq;
+        if (Coop.mcast && eligible.length > 1) {
+            for (let i = 0; i < eligible.length; i += 8) {
+                const batch = eligible.slice(i, i + 8);
+                const ok = batch.length > 1
+                    ? Coop.sendBinaryMulti(CLIP_MCAST, batch, buf)
+                    : Coop.sendBinary(CLIP, batch[0], buf);
+                if (ok) {
+                    for (const id of batch) {
+                        recordSend(id, buf.byteLength, now, mark, !key);
+                        Clip.need.delete(id);
+                    }
+                } else {
+                    for (const id of batch) Clip.need.add(id);
+                }
+            }
+            return;
+        }
+        for (const id of eligible) {
+            if (send(CLIP, id, buf, now, mark, !key)) Clip.need.delete(id);
             else Clip.need.add(id);
         }
     }
 
     function clipFrame(ids, now) {
-        if (!clipStart() || Clip.enc.encodeQueueSize > 1) return;
-        const room = ids.filter((id) => roomFor(id, now, clipAhead()));
+        const want = pickCodec(ids);
+        if (!want || !clipStart(want) || Clip.enc.encodeQueueSize > 1) return;
+        const limit = Stream._urgent ? clipAhead() * 1.5 : clipAhead();
+        const room = ids.filter((id) => roomFor(id, now, limit));
         if (!room.length) return;
         if (room.length < ids.length && ids.some((id) => room.indexOf(id) < 0 && now - (outOf(id).ackAt || outOf(id).made) < 1000)) return;
+        Stream._urgent = false;
         let key = Clip.key || (room.some((id) => Clip.need.has(id)) && now - Clip.keyAt > 1000);
         if (key) { Clip.key = false; Clip.keyAt = now; }
         const ts = Clip.ts = Math.max(Date.now() * 1000, Clip.ts + 1);
-        const frame = new VideoFrame(grab(now), { timestamp: ts });
-        try { Clip.enc.encode(frame, { keyFrame: key }); } catch (e) { clipFail(e); } finally { frame.close(); }
+        const src = Viewer.active && Viewer.el ? (Viewer.pictureSource ? Viewer.pictureSource() : Viewer.el) : Graphics._canvas;
+        let frame;
+        if (src === Graphics._canvas && !directFailed) {
+            try { frame = new VideoFrame(src, { timestamp: ts }); } catch (e) { directFailed = true; }
+        }
+        if (!frame) frame = new VideoFrame(grab(now), { timestamp: ts });
+        const opts = { keyFrame: key };
+        if (Clip.qmode) {
+            const q = Clip.qp = clipQp(Clip.codec, key);
+            if (Clip.codec === CLIP_AV1) opts.av1 = { quantizer: q };
+            else opts.vp9 = { quantizer: q };
+        } else {
+            Clip.qp = 0;
+        }
+        try { Clip.enc.encode(frame, opts); } catch (e) { clipFail(e); } finally { frame.close(); }
     }
 
     Stream.capture = function () {
@@ -223,11 +349,16 @@
     };
 
     Coop.on('to:vcan', function (msg) {
-        if (msg.c === CLIP_CODEC && !Clip.failed) {
+        const pref = Array.isArray(msg.pref)
+            ? msg.pref.filter((c) => c === CLIP_AV1 || c === CLIP_VP9)
+            : (msg.c === CLIP_VP9 ? [CLIP_VP9] : []);
+        if (pref.length && !Clip.failed) {
+            Clip.caps.set(msg.from, new Set(pref));
             Clip.want.add(msg.from);
             Clip.need.add(msg.from);
             Clip.key = true;
         } else {
+            Clip.caps.delete(msg.from);
             Clip.want.delete(msg.from);
             Clip.need.delete(msg.from);
         }
@@ -282,25 +413,49 @@
     });
 
     //--- WebCodecs Decoder -----------------------------------------------------
-    const Dec = { from: 0, dec: null, waiting: true, seq: 0, askedAt: 0 };
+    const Dec = { from: 0, codec: '', dec: null, waiting: true, seq: 0, askedAt: 0, ackCount: 0, ackAt: 0, ackSeq: 0, ackTimer: 0 };
+
+    function flushAck(fromId) {
+        if (Dec.ackTimer) { clearTimeout(Dec.ackTimer); Dec.ackTimer = 0; }
+        if (!Dec.ackCount || !fromId || !Viewer.active || Viewer.from !== fromId) return;
+        const seq = Dec.ackSeq;
+        Dec.ackCount = 0;
+        Dec.ackAt = performance.now();
+        Coop.sendTo(fromId, 'fseen', { s: seq });
+    }
 
     function decStop() {
+        if (Dec.ackTimer) { clearTimeout(Dec.ackTimer); Dec.ackTimer = 0; }
         if (Dec.dec) { try { Dec.dec.close(); } catch (e) {} }
         Dec.dec = null;
         Dec.from = 0;
+        Dec.codec = '';
+        Dec.ackCount = 0;
+        Dec.ackAt = 0;
+        Dec.ackSeq = 0;
     }
 
     function decFail(fromId, e) {
-        Coop.note('video decoder failed: ' + (e && e.message || e));
+        const wasAv1 = Dec.codec === CLIP_AV1;
         decStop();
+        if (wasAv1 && canDecodeVp9) {
+            Coop.note('AV1 decoder fell back to VP9: ' + (e && e.message || e));
+            canDecodeAv1 = false;
+            canDecode = canDecodeVp9;
+            if (Viewer.active && Viewer.from === fromId) Coop.sendTo(fromId, 'vcan', { c: CLIP_VP9, pref: [CLIP_VP9] });
+            return;
+        }
+        Coop.note('video decoder failed: ' + (e && e.message || e));
         canDecode = false;
-        if (Viewer.active && Viewer.from === fromId) Coop.sendTo(fromId, 'vcan', { c: '' });
+        if (Viewer.active && Viewer.from === fromId) Coop.sendTo(fromId, 'vcan', { c: '', pref: [] });
     }
 
-    function decStart(fromId) {
+    function decStart(fromId, codec) {
         decStop();
-        if (!canDecode) return false;
+        const use = codec || CLIP_VP9;
+        if (use === CLIP_AV1 ? !canDecodeAv1 : !canDecodeVp9) return false;
         Dec.from = fromId;
+        Dec.codec = use;
         Dec.waiting = true;
         const dec = Dec.dec = new VideoDecoder({
             output: function (frame) {
@@ -308,6 +463,7 @@
                     if (Dec.dec !== dec || !Viewer.active || Viewer.from !== fromId || !Viewer.ctx || Viewer.video) return;
                     Viewer.ctx.drawImage(frame, 0, 0, Viewer.el.width, Viewer.el.height);
                     Viewer.clip = true;
+                    Viewer.codec = use;
                     Viewer.frames++;
                     Viewer.lastFrameAt = Date.now();
                     if (Viewer.ages) Viewer.ages.push(Date.now() - frame.timestamp / 1000);
@@ -317,24 +473,35 @@
             },
             error: function (e) { if (Dec.dec === dec) decFail(fromId, e); },
         });
-        dec.configure({ codec: CLIP_CODEC, optimizeForLatency: true });
+        dec.configure({ codec: use, optimizeForLatency: true });
         return true;
     }
 
     Coop.onBinary(CLIP, function (fromId, buffer) {
         if (buffer.byteLength < 14) return;
+        if (!Viewer.active || fromId !== Viewer.from || Viewer.video || !canDecode) return;
         const view = new DataView(buffer);
-        const key = view.getUint8(0) === 1;
+        const flags = view.getUint8(0);
+        const key = (flags & CLIP_FLAG_KEY) === CLIP_FLAG_KEY;
+        const codec = (flags & CLIP_FLAG_AV1) ? CLIP_AV1 : CLIP_VP9;
         const seq = view.getUint32(1);
         const grabbedAt = view.getFloat64(5);
-        Coop.sendTo(fromId, 'fseen', { s: seq });
-        if (!Viewer.active || fromId !== Viewer.from || Viewer.video || !canDecode) return;
-        if (!Dec.dec || Dec.from !== fromId) {
-            try { if (!decStart(fromId)) return; } catch (e) { decFail(fromId, e); return; }
+        const now = performance.now();
+        Dec.ackSeq = seq;
+        Dec.ackCount++;
+        if (key || Dec.waiting || Dec.codec !== codec || Dec.ackCount >= 3 || now - Dec.ackAt >= 50) {
+            flushAck(fromId);
+        } else if (!Dec.ackTimer) {
+            Dec.ackTimer = setTimeout(() => {
+                Dec.ackTimer = 0;
+                flushAck(fromId);
+            }, 35);
+        }
+        if (!Dec.dec || Dec.from !== fromId || Dec.codec !== codec) {
+            try { if (!decStart(fromId, codec)) return; } catch (e) { decFail(fromId, e); return; }
         }
         if (!key && (Dec.waiting || seq !== Dec.seq + 1)) {
             Dec.waiting = true;
-            const now = performance.now();
             if (now - Dec.askedAt > 500) { Dec.askedAt = now; Coop.sendTo(fromId, 'vkey', {}); }
             return;
         }
@@ -584,15 +751,25 @@
         forget(peer.id);
         pendingRtc.delete(peer.id);
         Clip.want.delete(peer.id);
+        Clip.caps.delete(peer.id);
         if (!Stream.watchers.size) clipStop();
     });
     Coop.on('offline', function () {
         for (const id of Array.from(Stream.watchers)) forget(id);
         pendingRtc.clear();
         Clip.want.clear();
+        Clip.caps.clear();
         clipStop();
         if (Viewer.active) Viewer.hide();
     });
+
+    function sendVcan(fromId) {
+        if (!canDecode) return;
+        const pref = [];
+        if (canDecodeAv1) pref.push(CLIP_AV1);
+        if (canDecodeVp9) pref.push(CLIP_VP9);
+        Coop.sendTo(fromId, 'vcan', { c: canDecodeVp9 ? CLIP_VP9 : (pref[0] || ''), pref });
+    }
 
     Viewer.pictureSource = function () {
         return Viewer.el;
@@ -626,16 +803,18 @@
         Viewer.frames = 0;
         Viewer.lastFrameAt = Date.now();
         Viewer.clip = false;
+        Viewer.codec = '';
         Viewer.video = false;
         Viewer.videoSize = null;
+        Viewer._keyKind = '';
         lastKeys = '';
         lastKeysAt = 0;
         decStop();
         const pend = pendingRtc.get(fromId);
         pendingRtc.delete(fromId);
         if (pend && Date.now() - pend.at < 15000) for (const m of pend.msgs) onRtco(m);
-        if (canDecode) Coop.sendTo(fromId, 'vcan', { c: CLIP_CODEC });
-        else decReadyPromise.then((ok) => { if (ok && Viewer.active && Viewer.from === fromId) Coop.sendTo(fromId, 'vcan', { c: CLIP_CODEC }); });
+        if (canDecode) sendVcan(fromId);
+        else decReadyPromise.then((ok) => { if (ok && Viewer.active && Viewer.from === fromId) sendVcan(fromId); });
     };
 
     Viewer.hide = function () {
@@ -643,8 +822,10 @@
         Viewer.active = false;
         Viewer.from = 0;
         Viewer.clip = false;
+        Viewer.codec = '';
         Viewer.video = false;
         Viewer.videoSize = null;
+        Viewer._keyKind = '';
         stopIn();
         decStop();
         if (Viewer.el) Viewer.el.style.display = 'none';
@@ -669,8 +850,8 @@
 
     let lastKeys = '';
     let lastKeysAt = 0;
-    Viewer.sendKeys = function (kind) {
-        if (!Viewer.active || !Viewer.from) return;
+    function flushKeys() {
+        if (!Viewer.active || !Viewer.from || !Viewer._keyKind) return;
         const state = {};
         for (const name in Input._currentState) if (Input._currentState[name]) state[name] = 1;
         const text = JSON.stringify(state);
@@ -678,6 +859,25 @@
         if (text === lastKeys && now - lastKeysAt < 500) return;
         lastKeys = text;
         lastKeysAt = now;
-        Coop.sendTo(Viewer.from, kind, { s: state });
+        Coop.sendTo(Viewer.from, Viewer._keyKind, { s: state });
+    }
+    Viewer.sendKeys = function (kind) {
+        Viewer._keyKind = kind;
+        flushKeys();
+    };
+    const _onKeyDown = Input._onKeyDown;
+    Input._onKeyDown = function () {
+        _onKeyDown.apply(this, arguments);
+        if (Viewer.active && Viewer._keyKind) flushKeys();
+    };
+    const _onKeyUp = Input._onKeyUp;
+    Input._onKeyUp = function () {
+        _onKeyUp.apply(this, arguments);
+        if (Viewer.active && Viewer._keyKind) flushKeys();
+    };
+    const _inputClear = Input.clear;
+    Input.clear = function () {
+        _inputClear.apply(this, arguments);
+        if (Viewer.active && Viewer._keyKind) flushKeys();
     };
 })();

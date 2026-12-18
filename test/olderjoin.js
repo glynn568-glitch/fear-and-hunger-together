@@ -49,7 +49,7 @@ const FRIEND = HOST + 100;
         const link = await a.evaluate(() => document.querySelector('[data-field=link]').value);
         check('the host is handing out a link', /^http:\/\/localhost:\d+\/\?k=[0-9a-f]{16}$/.test(link), link);
         await choose(b, 'Together');
-        await b.evaluate((l) => { document.querySelector('[data-field=join]').value = l; }, link);
+        await b.type('#coop-together [data-field=join]', link);
         await b.click('#coop-together [data-do=join]');
         let why = '';
         for (let i = 0; i < 30 && !/Use the same download/.test(why); i++) {

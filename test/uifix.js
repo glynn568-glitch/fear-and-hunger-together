@@ -262,16 +262,18 @@ async function click(page, sel) {
         const afterLoot = await page.evaluate(() => document.querySelector('#coop-together [data-rule=loot]').checked);
         check('a click flips a run option', !lootErr && beforeLoot !== afterLoot, lootErr || (beforeLoot + ' -> ' + afterLoot));
 
-        await page.evaluate(() => { document.querySelector('#coop-together [data-field=join]').value = ''; });
-        const joinErr = await click(page, '#coop-together [data-do=join]');
-        const joinWhy = await page.evaluate(() => document.querySelector('#coop-together .why').textContent);
-        check('Join with no link says so', !joinErr && joinWhy === "Enter a room code or paste your friend's link first.", joinErr || joinWhy);
+        await page.click('#coop-together [data-field=join]');
+        await page.keyboard.down('Control');
+        await page.keyboard.press('a');
+        await page.keyboard.up('Control');
+        await page.keyboard.press('Backspace');
+        check('clearing the invite disables Join', await page.evaluate(() => document.querySelector('#coop-together [data-do=join]').disabled));
 
         const mindErr = await click(page, '#coop-together [data-do=mind]');
         const setupOpen = await until(page, () => document.getElementById('coop-setup').classList.contains('open'), 3000, 'setup open');
         const setupErr = await click(page, '#coop-setup [data-do=close]');
         const setupShut = await page.evaluate(() => !document.getElementById('coop-setup').classList.contains('open'));
-        check('How it thinks opens and a click closes it', !mindErr && setupOpen === true && !setupErr && setupShut, mindErr || setupErr || String(setupOpen));
+        check('Partner settings opens and a click closes it', !mindErr && setupOpen === true && !setupErr && setupShut, mindErr || setupErr || String(setupOpen));
 
         const closeErr = await click(page, '#coop-together [data-do=close]');
         const shut = await page.evaluate(() => !Coop.together.isOpen());

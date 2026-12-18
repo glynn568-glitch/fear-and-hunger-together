@@ -19,11 +19,11 @@ Room codes work out of the box. The first time you use a Cloudflare link, the mo
 
 1. Install through the [itch.io desktop app](https://itch.io/app) for automatic updates, or extract the Windows ZIP from the [project page](https://phosphopho.itch.io/fear-and-hunger-together).
 2. Double-click **Fear & Hunger Together.exe** (a single ~6.3 MB standalone app; your browser opens automatically, and closing the window quits).
-3. Enter your name (bottom left), then open **Together** or choose New Game / Continue:
-   - Choose **Host online** to get a six-character **room code**. Send it privately to your friends.
+3. Enter your name (bottom left, or inside **Together**), then open **Together** or choose New Game / Continue:
+   - Choose **Create room code** to get a six-character **room code**. Send it privately to your friends.
    - Friends enter the code or paste an invite link under **Join a friend**, then select **Join**.
-   - If the built-in relay can't create a room, the host tries Cloudflare automatically. If someone can't join by code, choose **Stop hosting**, then **Cloudflare link**. Wait for the link to appear before sharing it.
-   - **Lobby & Host Run Options:** pick a new run or a saved run, choose a character card (or load a save directly), toggle **Instanced loot**, **Balance changes**, or **Hexen anywhere**, and start when everyone is ready.
+   - If the built-in relay can't create a room, the host tries Cloudflare automatically. If someone can't join by code, choose **Stop hosting**, then **Other ways to host** and **Cloudflare link**. Wait for the link to appear before sharing it.
+   - The lobby opens when a friend joins. The host chooses a run and sets the rules. Each friend chooses a character or confirms their save. When everyone is ready, the host selects **Start**.
 
 The executable is unsigned. Windows may show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). Check the download source and [build details](docs/code-signing.md) before running it. If your antivirus detects a threat, stop and report the filename, version and detection name.
 
@@ -33,13 +33,13 @@ The executable is unsigned. Windows may show a [SmartScreen warning](https://lea
 2. Install **Google Chrome**, **Chromium**, **Microsoft Edge**, or **Brave** (on Steam Deck: Desktop Mode -> **Discover**).
 3. Unzip the Linux download anywhere (for example `~/Downloads`).
 4. Run `play.sh`. To launch from Steam Game Mode, add `play.sh` as a Non-Steam Game (**Games > Add a Non-Steam Game**, or add any program and point **Target** to `play.sh`) and select the **Gamepad** controller template if inputs aren't active.
-5. Open **Together** on the title screen. Choose **Host online** to get a code, or enter your friend's code or link under **Join a friend**.
+5. Open **Together** on the title screen. Choose **Create room code** to get a code, or enter your friend's code or link under **Join a friend**.
 
 ## Getting back into a run
 
 Use the same player name as before. If a friend keeps playing while you **Quit to Title**, choose **Resume** in that same window (**R** or **RT**). Closing the window from the title loses that temporary return. After a dropped connection, reconnect promptly and look for **Resume last position**. The host keeps a recent checkpoint for up to 20 minutes. If the connection cuts out during Resume, you can try again within that same window of time.
 
-To go back to a bed save together, everyone returns to the title first. The host picks the save, then each friend chooses **My save** on their character card. **Join as New** starts a fresh character.
+To go back to a bed save together, everyone returns to the title first. The host picks the save, then each friend confirms **Play as** on their character card. **Start fresh** starts a new character.
 
 When you save over a slot, your PC keeps one previous good copy, as well as a backup of your save list. If the latest file is missing or damaged, the game tells you when it switches to that older copy. Check the date and character before continuing. The same protection applies when a friend saves for everyone.
 
@@ -74,7 +74,7 @@ The AI partner takes an open character, walks with you, fights its own turns und
 
 Press **Y** for plain-language orders like `"wait here"`, `"follow me"`, `"join my party"`, `"be quiet"`, `"you can talk again"`, `"give me your torch"`, `"eat something"`, or `"go home"`.
 
-Configure **How it thinks** and **Plays as** inside **Together** (or press **F8** if nothing is set up yet). Choices and API keys stay local in `partner-mind.json` inside your user-data folder:
+Open **Together** and select **Partner settings** to choose a character. Select **Set up AI dialogue** to choose a model. Choices and API keys stay local in `partner-mind.json` inside your user-data folder:
 
 | Choice | Needs | Notes |
 |---|---|---|
@@ -84,7 +84,7 @@ Configure **How it thinks** and **Plays as** inside **Together** (or press **F8*
 | Anthropic, xAI Grok, OpenAI, Google Gemini, OpenRouter | API key pasted in **Together** (or env var) | ~1-2 s on fast models; billed per API call. |
 | Hermes Agent | Hermes signed in and configured | Connects through Hermes's local proxy. |
 | Ollama, LM Studio, Other | Local server or OpenAI-compatible URL + model | Free locally; speed and skill depend on the model. |
-| No model (`none`) | Nothing external | Offline. Follows, takes chat orders, and uses built-in fight tactics. |
+| Without AI (`none`) | Nothing external | Offline. Follows, takes chat orders, and uses built-in fight tactics. |
 
 CLI equivalent from source: `node tools/bot.js --model sonnet --char priest`. Only visible in-game context (battle state, nearby dialogue, chat, and relevant bag info) is sent to the model.
 

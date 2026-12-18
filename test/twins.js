@@ -16,6 +16,89 @@ const OUT = path.join(__dirname, 'out', 'twins');
 
 // file: relative to the repo. find must occur exactly once in it.
 const TWINS = {
+    'premature-ready': {
+        why: 'A save suggested by the lobby used to say Ready before its owner accepted it.',
+        suite: 'lobbysave', file: 'client/lobby.js',
+        find: "if (!isHost() && me.ready) badge =", put: "if (!isHost() && (me.ready || L.mine)) badge =",
+    },
+    'distant-invite-error': {
+        why: 'An unused code left the error below unrelated controls on short screens.',
+        suite: 'v2-e2e', file: 'client/together.js', rests: ['client/coop.css'],
+        find: ": ['report', 'import', 'partner', 'home'].includes(what)", put: ": ['report', 'import', 'partner', 'home', 'join'].includes(what)",
+    },
+    'clipped-help': {
+        why: 'The controller guide lost its heading and last shortcuts at 540 pixels.',
+        suite: 'pad', file: 'client/ui.js',
+        find: "'@media (max-height: 700px) {'", put: "'@media (max-height: 1px) {'",
+    },
+    'held-invite': {
+        why: 'Changing panels between mouse down and up loses a click on Copy.',
+        suite: 'app', file: 'client/together.js',
+        find: "if (box.matches(':active') || document.activeElement", put: 'if (document.activeElement',
+    },
+    'silent-lobby-copy': {
+        why: 'A failed clipboard write in the lobby used to give no feedback.',
+        suite: 'app', file: 'client/lobby.js',
+        find: "                    () => Coop.toast('Could not copy. Select the invite and copy it manually.', 6000));", put: '                    () => {});',
+    },
+    'silent-lobby-leave': {
+        why: 'A refused leave from the lobby was only visible inside the closed panel.',
+        suite: 'app', file: 'client/together.js',
+        find: "                if (what === 'leave' && !box.classList.contains('open')) Coop.toast(e.message, 6000);", put: '',
+    },
+    'covered-lobby': {
+        why: 'The title menu hid and the lobby rendered, but Together still blocked the character cards.',
+        suite: 'app', file: 'client/lobby.js', rests: ['client/together.js', 'test/lobbylib.js'],
+        find: '            if (L.rows[Coop.id] && Coop.together) Coop.together.lobbyReady();', put: '',
+    },
+    'distant-host-error': {
+        why: 'A host error used to land below Join a friend instead of under Host a game.',
+        suite: 'publish', file: 'client/together.js',
+        find: "        feedback(['online', 'cloudflare', 'offline', 'copy'].includes(what) ? 'join'",
+        put: "        feedback(['online', 'cloudflare', 'offline', 'copy'].includes(what) ? 'rules'",
+    },
+    'reopened-together': {
+        why: 'A later lobby refresh closed the panel a player reopened to copy a code or leave.',
+        suite: 'app', file: 'client/together.js', rests: ['client/lobby.js', 'test/lobbylib.js'],
+        find: "    function open(focusJoin) {\n        entering = '';",
+        put: "    function open(focusJoin) {\n        entering = state.mode;",
+    },
+    'narrow-help': {
+        why: 'Controller help clipped vertically on a narrow short screen when font scaling stopped at 1x.',
+        suite: 'pad', file: 'client/ui.js',
+        find: '        const scale = innerWidth < 766 ? Math.max(0.76, Math.min(baseScale, innerWidth / 766)) : baseScale;',
+        put: '        const scale = baseScale;',
+    },
+    'stale-setup-reopen': {
+        why: 'Reopening Partner settings left stale AI service buttons visible before the refresh arrived.',
+        suite: 'setup', file: 'client/setup.js',
+        find: "        $('.minds').textContent = '';",
+        put: '',
+    },
+    'setup-saved-label': {
+        why: 'The collapsed button must name the saved AI service rather than always saying without AI.',
+        suite: 'setup', file: 'client/setup.js',
+        find: "        $('[data-do=anyway]').textContent = current ? 'Call in with ' + current.label : 'Call in without AI';",
+        put: "        $('[data-do=anyway]').textContent = 'Call in without AI';",
+    },
+    'idempotent-plays': {
+        why: 'Clicking the already-selected character must not rewrite partner-mind.json unnecessarily.',
+        suite: 'setup', file: 'client/setup.js', rests: ['tools/brain.js'],
+        find: '    function pickPlays(id) {\n        if (plays === id) return;',
+        put: '    function pickPlays(id) {',
+    },
+    'minds-settings-partner': {
+        why: 'Partner settings panel must reflect settings.json partner.brain when no F8 pick is saved.',
+        suite: 'minds', file: 'tools/brain.js', rests: ['tools/find-game.js'],
+        find: "        ? await detect(partner).catch(() => ({ brain: 'none' }))",
+        put: "        ? await detect({}).catch(() => ({ brain: 'none' }))",
+    },
+    'openai-url-upgrade-key': {
+        why: '0.2.4 OpenAI picks with official URL must still read keys stored under keys[openai-url].',
+        suite: 'minds', file: 'tools/brain.js',
+        find: "    const legacyOpenAiKey = pick.brain === 'openai' && s.url && s.url.replace(/\\/+$/, '') === ownUrl && (!pick.url || pick.url.replace(/\\/+$/, '') === ownUrl) ? s.keys['openai-url'] : '';",
+        put: "    const legacyOpenAiKey = '';",
+    },
     'recall-host-change': {
         why: 'A local host tab left after its successor loaded, stranding the partner recall until another load.',
         suite: 'recall', file: 'room.js', rests: ['native/src/room.rs'],
@@ -267,8 +350,8 @@ const TWINS = {
     'host-now': {
         why: '11/22: hello did not carry the host clock, so a page set 15 minutes off stamped its own',
         suite: 'stamps', file: 'room.js',
-        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()) });",
-        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, mayDecide: !!(peer.host && !this.hostPerson()) });",
+        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });",
+        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });",
     },
     'clock-offset': {
         why: '11/22: the page ignored the host clock on hello, so its beds stayed on its own clock',
@@ -388,14 +471,12 @@ const TWINS = {
     'help-f8': {
         why: '11/22: F8 has no pad button and the help did not say Together does the same thing',
         suite: 'uifix', file: 'client/ui.js',
-        find: "        ['F8', 'Host: call an AI partner in, or send it home. Together on the title does this too.'],",
-        put: "        ['F8', 'Host: call an AI partner in, or send it home.'],",
+        find: " or in Together on the title screen.", put: ".",
     },
     'help-g': {
         why: '11/22: G has no pad button and the help did not say the bag lays the trap too',
         suite: 'uifix', file: 'client/ui.js',
-        find: "        + '<footer><b>F9</b> lag meter &nbsp;&middot;&nbsp; <b>F4</b> full screen &nbsp;&middot;&nbsp; <b>Ctrl+Shift+U</b> unstuck &nbsp;&middot;&nbsp; <b>Ctrl+Shift+B</b> bug report &nbsp;&middot;&nbsp; <b>Tab</b> everyone&rsquo;s gear &nbsp;&middot;&nbsp; <b>G</b> bear trap, also from the bag &nbsp;&middot;&nbsp; <b>F1</b> close</footer>';",
-        put: "        + '<footer><b>F9</b> lag meter &nbsp;&middot;&nbsp; <b>F4</b> full screen &nbsp;&middot;&nbsp; <b>Ctrl+Shift+U</b> unstuck &nbsp;&middot;&nbsp; <b>Ctrl+Shift+B</b> bug report &nbsp;&middot;&nbsp; <b>Tab</b> everyone&rsquo;s gear &nbsp;&middot;&nbsp; <b>G</b> bear trap &nbsp;&middot;&nbsp; <b>F1</b> close</footer>';",
+        find: " (also from the bag)", put: "",
     },
     'version-note': {
         why: '11/22: a version refusal was toasted on the joiner and not written down',
@@ -1678,11 +1759,59 @@ const TWINS = {
         find: '        Viewer.frames = 0;\n        Viewer.lastFrameAt = Date.now();\n        Viewer.clip = false;',
         put: '        Viewer.frames = 0;\n        Viewer.lastFrameAt = 0;\n        Viewer.clip = false;',
     },
+    'stream-av1-444': {
+        why: 'streamopt: 0.2.5 battle streaming must negotiate AV1 4:4:4 quantizer mode with compatible viewers',
+        suite: 'streamopt', file: 'client/stream.js',
+        find: '        if (encAv1Q && ids.length && ids.every((id) => Clip.caps.get(id) && Clip.caps.get(id).has(CLIP_AV1))) {',
+        put: '        if (false && encAv1Q && ids.length && ids.every((id) => Clip.caps.get(id) && Clip.caps.get(id).has(CLIP_AV1))) {',
+    },
+    'stream-input-latch': {
+        why: 'streamopt: rapid battle input transitions must queue edges rather than overwriting unpolled taps',
+        suite: 'streamopt', file: 'client/battle.js',
+        find: '                if (!g.edges) g.edges = [];\n                if (g.edges.length >= 8) g.edges.shift();\n                g.edges.push(next);',
+        put: '',
+    },
+    'stream-mcast': {
+        why: 'streamopt: host room must fan out kind=3 multicast frames across multiple watchers',
+        suite: 'streamopt', file: 'room.js', rests: ['native/src/room.rs'],
+        find: '        if (raw[0] === 3) {',
+        put: '        if (false && raw[0] === 3) {',
+    },
+    'stream-qp-fallback': {
+        why: 'streamopt: quantizer encode failure must fall back to VP9 VBR rather than disabling video',
+        suite: 'streamopt', file: 'client/stream.js',
+        find: '        if (wasQ && encVp9Vbr) {',
+        put: '        if (false && wasQ && encVp9Vbr) {',
+    },
+    'stream-dec-fallback': {
+        why: 'streamopt: AV1 decode failure must fall back to VP9 cleanly via vcan',
+        suite: 'streamopt', file: 'client/stream.js',
+        find: '        if (wasAv1 && canDecodeVp9) {',
+        put: '        if (false && wasAv1 && canDecodeVp9) {',
+    },
+    'stream-ack-coalesce': {
+        why: 'streamopt: receiver must coalesce delta fseen ACKs instead of replying 1:1 per frame',
+        suite: 'streamopt', file: 'client/stream.js',
+        find: '        if (key || Dec.waiting || Dec.codec !== codec || Dec.ackCount >= 3 || now - Dec.ackAt >= 50) {',
+        put: '        if (true || key || Dec.waiting || Dec.codec !== codec || Dec.ackCount >= 3 || now - Dec.ackAt >= 50) {',
+    },
+    'stream-out-of-turn-clear': {
+        why: 'streamopt: out-of-turn guest input edges must be cleared on owner turn so taps do not leak',
+        suite: 'streamopt', file: 'client/battle.js',
+        find: '            for (const g of b.guests.values()) if (g.edges) g.edges.length = 0;',
+        put: '            for (const g of b.guests.values()) if (false && g.edges) g.edges.length = 0;',
+    },
+    'stream-sync-keydown': {
+        why: 'streamopt: guest keydown must flush bin immediately without waiting for the next animation frame',
+        suite: 'streamopt', file: 'client/stream.js',
+        find: '    Input._onKeyDown = function () {\n        _onKeyDown.apply(this, arguments);\n        if (Viewer.active && Viewer._keyKind) flushKeys();\n    };',
+        put: '    Input._onKeyDown = function () {\n        _onKeyDown.apply(this, arguments);\n    };',
+    },
     'unnamed-host-rules-hello': {
         why: '0.2.0 live install: before entering a name on their own PC, the local host was locked out of Run options until hello carried mayDecide',
         suite: 'uifix', file: 'room.js',
-        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()) });",
-        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now() });",
+        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });",
+        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mcast: true });",
     },
     'unnamed-host-rules-ui': {
         why: '0.2.0 live install: Together treated Coop.decides === null as another player\'s run even when Coop.canEditRules() was true',

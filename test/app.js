@@ -8,7 +8,7 @@ const path = require('path');
 const { startServer, launch, openPlayer, waitFor, sleep, shot } = require('./lib');
 const install = require('./helpers');
 const { checker } = require('./common');
-const { choose } = require('./lobbylib');
+const { choose, lobbyInFront, clickLobby } = require('./lobbylib');
 
 const HOST = 8510, FRIEND = 8511, OTHER = 8512;
 
@@ -24,7 +24,7 @@ function post(port, pathname, body, headers) {
 }
 const panel = (page) => page.evaluate(() => {
     const box = document.getElementById('coop-together');
-    const vis = (sel) => { const el = box.querySelector(sel); return !!el && !el.hidden && !el.closest('[hidden]'); };
+    const vis = (sel) => !!box.querySelector(sel).getClientRects().length;
     return { open: box.classList.contains('open'), status: box.querySelector('.status').textContent, why: box.querySelector('.why').textContent,
         link: box.querySelector('[data-field=link]').value, joinShown: vis('[data-part=join]'), leaveShown: vis('[data-part=leave]') };
 });
@@ -59,7 +59,7 @@ const panel = (page) => page.evaluate(() => {
         check('only this PC, with the panel\'s header, may switch modes', noHeader.status === 403 && remote.status === 403, noHeader.status + ' ' + remote.status);
 
         // Host online.
-        await a.evaluate(() => Coop.together.act('online'));
+        await a.click('#coop-together [data-do=online]');
         await waitFor(a, () => document.querySelector('#coop-together [data-field=link]').value, 15000, 'a link');
         const pa = await panel(a);
         const link = pa.link;
@@ -74,10 +74,53 @@ const panel = (page) => page.evaluate(() => {
         await b.evaluate(() => Coop.together.open());
         await b.evaluate(() => { document.querySelector('#coop-together [data-field=join]').value = location.origin.replace(/\d+$/, '') + '8510/?k=0000000000000000'; Coop.together.act('join'); });
         await waitFor(b, () => /old or cut short/.test(document.querySelector('#coop-together .why').textContent), 10000, 'bad link explained');
-        check('a link with the wrong key is explained', true);
+        check('a link with the wrong key is explained and editable', (await panel(b)).joinShown);
+        // A friend can arrive between pressing and releasing Copy.
+        await a.evaluate(() => { navigator.clipboard.writeText = async (value) => { window.__heldCopy = value; }; });
+        await a.hover('#coop-together [data-do=copy]');
+        await a.mouse.down();
         await b.evaluate((l) => { document.querySelector('#coop-together [data-field=join]').value = l; Coop.together.act('join'); }, link);
-        await waitFor(b, () => /Joined/.test(document.querySelector('#coop-together .why').textContent), 15000, 'joined');
         await waitFor(b, () => Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === 'Ann'), 15000, 'connected to the host');
+        await waitFor(a, () => Coop.lobby.isOpen(), 15000, 'lobby behind the held button');
+        await a.mouse.up();
+        check('arriving between mouse down and up preserves the Copy click', await a.evaluate(() => window.__heldCopy) === link);
+        for (const p of [a, b]) {
+            await waitFor(p, () => Coop.lobby.on && Coop.lobby.isOpen(), 15000, 'lobby opened');
+            const front = await lobbyInFront(p);
+            check(p.label + ' can reach the lobby without closing Together', front);
+            if (!front) continue;
+            if (p === a) {
+                await p.evaluate(() => {
+                    navigator.clipboard.writeText = async () => { throw new Error('clipboard denied'); };
+                    window.__exec = document.execCommand;
+                    document.execCommand = (how) => {
+                        if (how === 'copy') window.__fallback = document.activeElement.value;
+                        return false;
+                    };
+                });
+                await clickLobby(p, '[data-do=copy]');
+                const denied = await p.evaluate(() => {
+                    document.execCommand = window.__exec;
+                    return { value: window.__fallback, toast: document.querySelector('#coop-toast').innerText };
+                });
+                check('lobby Copy tries the fallback and reports denial', denied.value === link && /Could not copy/.test(denied.toast));
+            } else {
+                await p.evaluate(() => {
+                    const send = window.fetch;
+                    window.fetch = function (path) {
+                        if (path !== 'coop/app/leave') return send.apply(this, arguments);
+                        window.fetch = send;
+                        return Promise.reject(new Error('Leave failed for this test'));
+                    };
+                });
+                await clickLobby(p, '[data-do=leave]');
+                check('a failed Leave is visible in the lobby', await p.evaluate(() =>
+                    Coop.lobby.isOpen() && document.querySelector('#coop-toast').innerText === 'Leave failed for this test'));
+            }
+            await clickLobby(p, '[data-do=together]');
+        }
+        await sleep(350);
+        check('reopening Together from the lobby keeps it open', (await panel(a)).open && (await panel(b)).open);
         const pb = await panel(b);
         check('pasting the link joins the host\'s game', pb.leaveShown && !pb.joinShown && /friend/.test(pb.status), JSON.stringify(pb));
         await sleep(800);
@@ -104,7 +147,7 @@ const panel = (page) => page.evaluate(() => {
         // An upgrade can leave a keyed invite from an older build in the launcher log.
         fs.writeFileSync(path.join(dir, 'launcher.log'), 'online at ' + link + '\n');
         await a.evaluate(() => { navigator.clipboard.writeText = (t) => { window.__copied = t; return Promise.resolve(); }; });
-        await a.evaluate(() => document.querySelector('#coop-together [data-do=report]').click());
+        await a.click('#coop-together [data-do=report]');
         await waitFor(a, () => window.__copied && /copied/.test(document.querySelector('#coop-together .why').textContent), 8000, 'a report copied');
         const report = await a.evaluate(() => window.__copied);
         const key = link.split('k=')[1];

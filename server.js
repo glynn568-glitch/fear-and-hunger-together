@@ -519,6 +519,7 @@ function appState() {
         link,
         code: isRelay ? relayHost.formatted : '',
         relay: isRelay,
+        cloudflareDefault: !!(preferTunnel || testTunnel),
         cloudflareFallback: online && cloudflareFallback,
         ready,
         joined: JOIN ? JOIN.link : '',
@@ -592,11 +593,11 @@ async function probeHost(j) {
         res = await fetch(j.origin + '/coop/hello', { headers: joinHeaders(j), signal: AbortSignal.timeout(10000) });
     } catch (e) {
         // A brand-new link Cloudflare has not published yet: not found, for now.
-        if (e && e.cause && (e.cause.code === 'ENOTFOUND' || e.cause.code === 'EAI_AGAIN')) return 'That link is not live yet, or no longer: a new one can take a minute to work. Try again in a minute; if it still fails, ask your friend for a new link.';
+        if (e && e.cause && (e.cause.code === 'ENOTFOUND' || e.cause.code === 'EAI_AGAIN')) return 'That link is not live yet or has expired. Try again in a minute. If it still fails, ask the host for a room code.';
         return 'Cannot reach that link. Is your friend still hosting?';
     }
     if (res.status === 401 || res.status === 403) return 'That link is old or cut short. Ask your friend to copy it again.';
-    if (res.status === 404 || res.status === 530 || res.status === 502) return 'Nobody is hosting at that link any more. Ask for a new one.';
+    if (res.status === 404 || res.status === 530 || res.status === 502) return 'Nobody is hosting at that link any more. Ask the host for a room code or a new link.';
     let hello = null;
     try { hello = await res.json(); } catch (e) { /* not ours */ }
     if (!hello || hello.fh !== 'together') return 'That link is not a Fear & Hunger Together game.';

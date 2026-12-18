@@ -9,7 +9,7 @@
 const { startServer, launch, openPlayer, goOnline, waitFor, sleep, internet, internetEnv, publicRelay, checkInvite } = require('./lib');
 const { checker } = require('./common');
 const install = require('./helpers');
-const { titleReady, hud, hudIs, dimRows, key, choose, menuIs, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
+const { titleReady, hud, hudIs, dimRows, key, choose, menuIs, lobbyIs, lobbyInFront, lobbyState, clickLobby, clickCard, watch, playIn, toTitle, who, errorsOf } = require('./lobbylib');
 
 const PORT = 8541;
 
@@ -46,17 +46,15 @@ async function internetRun(check) {
         } else {
             await waitFor(a, () => /trycloudflare\.com\/\?k=/.test((document.querySelector('[data-field=link]') || {}).value || ''), 15000, 'the link in Together');
             check('Together shows the tunnel link', await a.evaluate(() => document.querySelector('[data-field=link]').value) === app.link);
+            // The tunnel fixture started before Together was opened to inspect the link.
+            await a.click('#coop-together [data-do=close]');
         }
-        await a.evaluate(() => Coop.together.close());
         await choose(b, 'Together');
-        await b.evaluate((l) => { document.querySelector('[data-field=join]').value = l; }, app.link);
+        await b.type('#coop-together [data-field=join]', app.link);
         await b.click('#coop-together [data-do=join]');
-        await waitFor(b, () => /Joined/.test(document.querySelector('#coop-together .why').textContent), 20000, 'Bo joined');
         await waitFor(b, () => Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === 'Ann'), 20000, 'Bo sees Ann');
-        await b.evaluate(() => Coop.together.close());
-        await sleep(500);
         await waitFor(b, () => Coop.lobby.on, 15000, 'Bo in the lobby').catch(() => {});
-        check('two online at the title: the lobby opens for both', await lobbyIs(a) && await lobbyIs(b), JSON.stringify([await lobbyState(a), await lobbyState(b)]));
+        check('two online at the title: the lobby opens for both', await lobbyInFront(a) && await lobbyInFront(b), JSON.stringify([await lobbyState(a), await lobbyState(b)]));
         await clickCard(a, 'hostpick', 663);
         await clickCard(b, 'pick', 664);
         await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled online');
@@ -147,7 +145,9 @@ async function internetRun(check) {
         const boxSays = async (re) => { for (let end = Date.now() + 5000; Date.now() < end && !re.test(await rulesBox(b));) await sleep(100); return rulesBox(b); };
         await a.click('#coop-together [data-rule=loot]');
         const ticked = await boxSays(/^loot\+/);
-        check('the friend\'s Together ticks it as the host sees it, not greyed, set by the host', /^loot\+~ balance\+~ hexen-~ \| set by the host$/.test(ticked), ticked);
+        check('the friend\'s Together shows the host’s choices as text', /^loot\+~ balance\+~ hexen-~ \| set by the host$/.test(ticked)
+            && await b.evaluate(() => Array.from(document.querySelectorAll('#coop-together [data-rule]')).every((i) =>
+                !i.offsetWidth && i.parentNode.dataset.value === (i.checked ? 'On' : 'Off'))), ticked);
         check('and the corner list does not say it again (his playtest 11/14)', await hudIs(b, /^(?![\s\S]*Instanced loot)/), await hud(b));
         check('and the host\'s choice is kept', await a.evaluate(() => ConfigManager.coopLoot === true && Coop.rules.loot === true && ConfigManager.makeData().coopLoot === true));
         await b.click('#coop-together [data-rule=balance]').catch(() => {});
@@ -168,7 +168,7 @@ async function internetRun(check) {
         }, 10000, 'Start says waiting on Bo');
         const pickedHost = await lobbyState(a);
         check('host state says New run, who host picked, and whom Start waits on', pickedHost.saves.some((x) => x.run === 'new' && x.on) && pickedHost.cards.find((c) => c.char === 663).mine && pickedHost.startDisabled && /waiting on Bo/.test(pickedHost.startText), JSON.stringify(pickedHost));
-        await waitFor(b, () => /Host selected: New run/.test((document.querySelector('#coop-lobby [data-part=run]') || {}).textContent || ''), 10000, 'friend sees New run');
+        await waitFor(b, () => /Ann chose New run/.test((document.querySelector('#coop-lobby [data-part=run]') || {}).textContent || ''), 10000, 'friend sees New run');
         await sleep(300);
         check('the corner list says who is who, the run on the host\'s row', /^Ann new run, Enki \| Bo choosing/.test(await hud(b)), await hud(b));
         await a.evaluate(() => document.querySelector('#coop-lobby [data-do=start]').click());

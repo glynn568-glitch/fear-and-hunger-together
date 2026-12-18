@@ -46,19 +46,28 @@ async function press(page, code) {
         await waitFor(a, () => Coop.world.live, 10000, 'Ann live');
 
         await press(a, 'F8');
-        await waitFor(a, () => document.querySelector('#coop-setup.open .minds button.on'), 15000, 'the setup panel with its choices');
+        await waitFor(a, () => document.querySelector('#coop-setup.open .plays button.on'), 15000, 'the setup panel with its choices');
         const shown = await a.evaluate(() => {
             const el = document.getElementById('coop-setup');
             const r = el.getBoundingClientRect();
             const top = document.elementFromPoint(r.left + r.width / 2, r.top + 10);
-            return { onTop: el.contains(top), focused: document.activeElement === el.querySelector('[data-field=key]'),
+            return { onTop: el.contains(top), focused: document.activeElement === el.querySelector('.plays button.on') && !el.querySelector('.minds').offsetHeight && el.querySelector('[data-do=anyway]').offsetWidth > 0,
                 minds: Array.from(el.querySelectorAll('.minds button')).map((b) => b.getAttribute('data-mind')), padHeld: Coop.padHeld() };
         });
-        check('with no AI on the PC, F8 asks in the game, on top and ready to type a key', shown.onTop && shown.focused, JSON.stringify(shown));
+        check('with no AI on the PC, F8 leads with the character and the option to play without AI', shown.onTop && shown.focused, JSON.stringify(shown));
         check('it offers Claude Code, Codex, Grok Build, the API services, local models, any address and none',
             ['claude', 'codex-cli', 'grok-cli', 'anthropic', 'xai', 'openai', 'gemini', 'openrouter', 'ollama', 'lmstudio', 'hermes', 'openai-url', 'none'].every((m) => shown.minds.includes(m)), shown.minds.join(','));
         check('a controller drives the panel while it is open (pad.js looked for a class it never had)', shown.padHeld);
 
+        await press(a, 'Enter');
+        await sleep(200);
+        check('Enter on the collapsed panel does not call a partner in',
+            await a.evaluate(() => document.getElementById('coop-setup').classList.contains('open') && !Coop.others().some((p) => p.bot))
+            && !fs.existsSync(process.env.FH_MIND_FILE));
+
+        await a.click('#coop-setup [data-do=configure]');
+        await a.click('#coop-setup [data-mind=anthropic]');
+        await a.click('#coop-setup [data-field=key]');
         const x = await a.evaluate(() => $gamePlayer.x);
         await a.keyboard.type('hello');
         await press(a, 'Enter');
@@ -98,8 +107,15 @@ async function press(page, code) {
 
         // A pick is kept now, so F8 calls a partner in straight away; the panel is
         // opened from the Together panel's button instead, and this time: no AI.
-        await a.evaluate(() => Coop.openPartnerSetup());
-        await waitFor(a, () => document.querySelector('#coop-setup.open .minds button.on'), 15000, 'the panel again');
+        const cleared = await a.evaluate(() => {
+            Coop.openPartnerSetup();
+            return !document.querySelector('#coop-setup .plays button') && !document.querySelector('#coop-setup .minds button');
+        });
+        check('reopening Partner settings clears stale character and service buttons', cleared);
+        await waitFor(a, () => document.querySelector('#coop-setup.open .plays button.on'), 15000, 'the panel again');
+        const anywayLabel = await a.evaluate(() => document.querySelector('#coop-setup [data-do=anyway]').textContent);
+        check('a saved mind offers to call in with that service on the collapsed button',
+            /^Call in with (Other \(OpenAI-style\)|Any OpenAI service)$/.test(anywayLabel), anywayLabel);
         // Who it plays: picked here, kept with the rest, and the next one called in is that one
         // (Ragnvaldr: Ann plays Cahara, and a pick someone already plays falls back to a free one).
         const first = await a.evaluate(() => document.querySelector('#coop-setup .plays button.on').getAttribute('data-plays'));
@@ -125,8 +141,9 @@ async function press(page, code) {
         await waitFor(a, () => /Crow Mauler soul/.test(document.getElementById('coop-sheets').textContent), 8000, 'the partner is holding the soul');
         await a.keyboard.up('Tab');
         await a.evaluate(() => Coop.openPartnerSetup());
-        await waitFor(a, () => document.querySelector('#coop-setup.open .minds button.on'), 15000, 'the panel a third time');
-        await a.evaluate(() => document.querySelector('#coop-setup [data-mind=none]').click());
+        await waitFor(a, () => document.querySelector('#coop-setup.open .plays button.on'), 15000, 'the panel a third time');
+        await a.click('#coop-setup [data-do=configure]');
+        await a.click('#coop-setup [data-mind=none]');
         await a.evaluate(() => document.querySelector('#coop-setup [data-do=save]').click());
         await waitFor(a, () => !document.querySelector('#coop-setup.open'), 20000, 'the panel closes');
         await waitFor(a, (id) => Coop.others().some((p) => p.bot === 1 && p.st === 'map' && p.id !== id), 90000, 'the partner comes back', idBefore);

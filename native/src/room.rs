@@ -558,6 +558,7 @@ impl Room {
                 "rules": rules,
                 "now": now,
                 "mayDecide": may_decide,
+                "mcast": true,
             }),
         );
         g.broadcast(
@@ -582,6 +583,32 @@ impl Room {
             return;
         }
         if raw.len() < 2 {
+            return;
+        }
+        if raw[0] == 3 {
+            let count = raw[1] as usize;
+            if raw.len() < 4 || count < 1 || count > 8 || raw.len() <= 2 + count {
+                return;
+            }
+            let mut out = Vec::with_capacity(2 + raw.len() - 2 - count);
+            out.push(2);
+            out.push(peer_id);
+            out.extend_from_slice(&raw[2 + count..]);
+            let mut seen = [0u8; 8];
+            let mut seen_len = 0usize;
+            for i in 0..count {
+                let target_id = raw[2 + i];
+                if target_id == peer_id || seen[..seen_len].contains(&target_id) {
+                    continue;
+                }
+                seen[seen_len] = target_id;
+                seen_len += 1;
+                let Some(target) = g.peers.get(&target_id) else { continue };
+                if target.buffered.load(Ordering::Relaxed) > 3_000_000 {
+                    continue;
+                }
+                g.deliver_id(target_id, out.clone(), true, &self.inner);
+            }
             return;
         }
         let target_id = raw[1];
@@ -3579,6 +3606,50 @@ mod tests {
         assert!(room.inner.lock().unwrap().recall_pending);
         room.drop_peer(new_host, "done");
         room.drop_peer(bot_peer, "done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hello_advertises_mcast_and_on_binary_fans_out_multicast() {
+        let (room, dir) = test_room("mcast-binary");
+        let (p1, mut r1) = join(&room, true);
+        let (p2, mut r2) = join(&room, false);
+        let (p3, mut r3) = join(&room, false);
+
+        let hello1 = heard(&mut r1);
+        assert_eq!(of_type(&hello1, "hello")[0]["mcast"], json!(true));
+        heard(&mut r2);
+        heard(&mut r3);
+
+        // Duplicate target, self target, and absent target are filtered while valid targets receive [2, sender, ...payload].
+        room.on_binary(p1, vec![3, 5, p2, p3, p2, p1, 99, 0xaa, 0xbb, 0xcc]);
+        assert!(r1.try_recv().is_err());
+        match r2.try_recv().unwrap() {
+            OutMsg::Binary(b) => assert_eq!(b, vec![2, p1, 0xaa, 0xbb, 0xcc]),
+            _ => panic!("expected binary frame for p2"),
+        }
+        match r3.try_recv().unwrap() {
+            OutMsg::Binary(b) => assert_eq!(b, vec![2, p1, 0xaa, 0xbb, 0xcc]),
+            _ => panic!("expected binary frame for p3"),
+        }
+
+        // Malformed multicast headers drop cleanly.
+        room.on_binary(p1, vec![3, 0, 1, 2]);
+        room.on_binary(p1, vec![3, 9, p2, p3, 4, 5, 6, 7, 8, 9, 10, 1]);
+        room.on_binary(p1, vec![3, 2, p2, p3]);
+        assert!(r2.try_recv().is_err());
+        assert!(r3.try_recv().is_err());
+
+        // Legacy unicast kind=2 still passes through cleanly.
+        room.on_binary(p2, vec![2, p3, 0x11, 0x22]);
+        match r3.try_recv().unwrap() {
+            OutMsg::Binary(b) => assert_eq!(b, vec![2, p2, 0x11, 0x22]),
+            _ => panic!("expected unicast binary frame for p3"),
+        }
+
+        for p in [p1, p2, p3] {
+            room.drop_peer(p, "done");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

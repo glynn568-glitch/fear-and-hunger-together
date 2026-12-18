@@ -294,7 +294,13 @@
         return Coop.others().filter((p) => p.st && p.st !== 'title').map((p) => p.name);
     }
 
-    const saveWords = (save) => charName(save.char) + ', ' + (!save.other ? 'my save' : save.runId ? 'other run' : 'solo save') + (save.level ? ', Lv ' + save.level : '');
+    function saveWords(save) {
+        const source = save.other ? (save.runId ? 'Other run' : 'Solo save')
+            : L.run && save.stamp === L.run.stamp ? 'Your save from this run' : 'Earlier save from this run';
+        return source + ' · Slot ' + save.slot;
+    }
+    const playSave = (save) => 'Play as ' + charName(save.char) + (save.level ? ' · Lv ' + save.level : '');
+    const bringSave = (save) => (save.runId ? 'Other run' : 'Solo save') + ' · Slot ' + save.slot + (save.level ? ' · Lv ' + save.level : '');
 
     //--- rendering -------------------------------------------------------------
     function renderTop() {
@@ -319,12 +325,10 @@
         const lootOn = mine ? !!ConfigManager.coopLoot : !!(Coop.rules && Coop.rules.loot);
         const balOn = mine ? !!ConfigManager.coopBalance : !!(Coop.rules && Coop.rules.balance);
         const hexOn = mine ? !!ConfigManager.coopHexen : !!(Coop.rules && Coop.rules.hexen);
-        const rulesHtml = '<div class="lob-rules">'
-            + '<label' + (mine ? '' : ' class="theirs"') + '><input type="checkbox" data-rule="loot"' + (lootOn ? ' checked' : '') + (mine ? '' : ' tabindex="-1"') + '> Instanced loot</label>'
-            + '<label' + (mine ? '' : ' class="theirs"') + '><input type="checkbox" data-rule="balance"' + (balOn ? ' checked' : '') + (mine ? '' : ' tabindex="-1"') + '> Balance changes</label>'
-            + '<label' + (mine ? '' : ' class="theirs"') + '><input type="checkbox" data-rule="hexen"' + (hexOn ? ' checked' : '') + (mine ? '' : ' tabindex="-1"') + '> Hexen anywhere</label>'
-            + (!mine ? '<span>(Host rules)</span>' : '')
-            + '</div>';
+        const rules = [['loot', 'Instanced loot', lootOn], ['balance', 'Balance changes', balOn], ['hexen', 'Hexen anywhere', hexOn]];
+        const rulesHtml = '<div class="lob-rules">' + rules.map(([key, label, on]) => mine
+            ? '<label><input type="checkbox" data-rule="' + key + '"' + (on ? ' checked' : '') + '> ' + label + '</label>'
+            : '<span>' + label + ' <b>' + (on ? 'on' : 'off') + '</b></span>').join('') + '</div>';
 
         let html;
         if (!isHost() || L.founded) {
@@ -333,7 +337,7 @@
                 ? 'Waiting for ' + esc(nameOf(L.host)) + ' to choose a run...'
                 : L.founded
                     ? 'Run under way' + (active.length ? ' (' + esc(active.join(', ')) + ' still in)' : '') + (L.run.kind === 'save' ? ' \u00b7 Continue' + esc(place(L.run.map)) : '')
-                    : 'Host selected: ' + (L.run.kind === 'new' ? 'New run' : 'Continue' + esc(place(L.run.map)));
+                    : esc(nameOf(L.host)) + ' chose ' + (L.run.kind === 'new' ? 'New run' : 'Continue' + esc(place(L.run.map)));
             html = '<div>' + summary + '</div>' + (L.run ? rulesHtml : '');
         } else {
             const saves = hostSaves();
@@ -346,7 +350,7 @@
                     + esc(label)
                     + '</button>';
             }
-            html = '<div>Run mode (Host):</div><div class="lob-saves">' + savesHtml + '</div>' + rulesHtml;
+            html = '<div>Choose a run</div><div class="lob-saves">' + savesHtml + '</div>' + rulesHtml;
         }
         if (html !== lastRunHtml) {
             lastRunHtml = html;
@@ -373,11 +377,13 @@
             const isMine = myChar === ch.id;
             const fresh = L.confirm && L.confirm.fresh === ch.id ? 'Confirm new' : 'Join as New';
             const cls = 'coop-card' + (isMine ? ' mine' : taken ? ' taken' : '');
-            let badge = 'Available';
+            const own = L.own && L.own.char === ch.id ? L.own : null;
+            let badge = own ? saveWords(own) : 'Available';
             if (isMine && hostReturn) {
                 badge = 'Your character';
             } else if (isMine) {
-                badge = (me.pick ? 'Your pick (New)' : L.mine ? saveWords(L.mine) : 'Your pick') + (!isHost() && me.ready ? ' \u00b7 Ready' : '');
+                badge = me.pick ? 'New character' : L.mine ? saveWords(L.mine) : 'Your pick';
+                if (!isHost() && me.ready) badge = 'Ready · ' + badge;
             } else if (taken) {
                 badge = 'Taken by ' + taken;
             } else if (hostLockedToSave) {
@@ -393,7 +399,7 @@
                         else if (isMine) acts += '<button class="big" data-card-act="rejoin" data-char="' + ch.id + '">Rejoin</button>';
                         else if (!myChar) {
                             acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">' + fresh + '</button>';
-                            if (L.own && L.own.char === ch.id) matching = '<button data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                            if (own) matching = '<button data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc(playSave(own)) + '</button>';
                         }
                     } else if (!hostLockedToSave) {
                         acts += '<button' + (isMine ? ' class="big"' : '') + ' data-card-act="hostpick" data-char="' + ch.id + '">' + (isMine ? 'Picked' : 'Pick') + '</button>';
@@ -401,25 +407,25 @@
                 } else if (L.run) {
                     if (L.founded) {
                         acts += '<button class="big" data-card-act="join" data-char="' + ch.id + '">' + fresh + '</button>';
-                        if (L.own && L.own.char === ch.id) {
-                            matching = '<button class="big" data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc('My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                        if (own) {
+                            matching = '<button class="big" data-card-act="joinown" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc(playSave(own)) + '</button>';
                         }
                         const other = otherByChar[ch.id];
                         if (other && (!L.own || L.own.slot !== other.slot)) {
                             const confirming = L.confirm && L.confirm.slot === other.slot;
-                            acts += '<button data-card-act="joinother" data-char="' + ch.id + '" data-slot="' + other.slot + '">' + esc(confirming ? 'Confirm bring' : 'Bring save' + (other.level ? ' Lv ' + other.level : '')) + '</button>';
+                            acts += '<button data-card-act="joinother" data-char="' + ch.id + '" data-slot="' + other.slot + '">' + esc(confirming ? 'Confirm import' : bringSave(other)) + '</button>';
                         }
                     } else {
-                        const newSel = isMine && !!me.pick;
-                        acts += '<button' + (newSel ? ' class="big"' : '') + ' data-card-act="pick" data-char="' + ch.id + '">' + (newSel ? 'Ready (New)' : 'Pick New') + '</button>';
-                        if (L.own && L.own.char === ch.id) {
-                            const ownSel = isMine && !me.pick && L.mine && L.mine.slot === L.own.slot;
-                            matching = '<button' + (ownSel ? ' class="big"' : '') + ' data-card-act="own" data-char="' + ch.id + '" data-slot="' + L.own.slot + '">' + esc((ownSel ? 'Ready: ' : '') + 'My save' + (L.own.level ? ' Lv ' + L.own.level : '')) + '</button>';
+                        const ready = isMine && me.ready;
+                        acts += '<button' + (ready && me.pick ? ' class="big"' : '') + ' data-card-act="pick" data-char="' + ch.id + '">' + (ready && me.pick ? 'Picked' : (own || otherByChar[ch.id] || L.run.kind === 'save' ? 'Start fresh' : 'Pick')) + '</button>';
+                        if (own) {
+                            const confirmed = ready && !me.pick && L.mine && L.mine.slot === own.slot;
+                            matching = '<button' + (confirmed ? ' class="big"' : '') + ' data-card-act="own" data-char="' + ch.id + '" data-slot="' + own.slot + '">' + esc(playSave(own)) + '</button>';
                         }
                         const other = otherByChar[ch.id];
                         if (other && (!L.own || L.own.slot !== other.slot)) {
                             const confirming = L.confirm && L.confirm.slot === other.slot;
-                            acts += '<button data-card-act="other" data-char="' + ch.id + '" data-slot="' + other.slot + '">' + esc(confirming ? 'Confirm bring' : 'Bring save' + (other.level ? ' Lv ' + other.level : '')) + '</button>';
+                            acts += '<button data-card-act="other" data-char="' + ch.id + '" data-slot="' + other.slot + '">' + esc(confirming ? 'Confirm import' : bringSave(other)) + '</button>';
                         }
                     }
                 }
@@ -482,13 +488,13 @@
                     ? who + ' is still in the run. To load a save or start over, everyone must return to the title screen \u2014 or pick a character to rejoin.'
                     : 'Run is already in progress (' + who + ' still in). Pick an available character to join, or have everyone return to the title to load a save.';
             }
-            else if (!isHost() && !L.run) whyEl.textContent = 'Waiting for the host to pick New run or a save.';
-            else if (!isHost() && me.ready) whyEl.textContent = 'Ready! Waiting for ' + nameOf(L.host) + ' to start.';
-            else if (!isHost()) whyEl.textContent = 'Click a character card to ready up.';
-            else if (!L.run) whyEl.textContent = 'Choose New run or a save, or click a character card to start a New run.';
-            else if (!myChar) whyEl.textContent = 'Pick a character card for yourself.';
+            else if (!isHost() && !L.run) whyEl.textContent = 'You can pick a character once the host chooses a run.';
+            else if (!isHost() && me.ready) whyEl.textContent = 'Waiting for ' + nameOf(L.host) + ' to start.';
+            else if (!isHost()) whyEl.textContent = 'Choose a character to tell the host you\'re ready.';
+            else if (!L.run) whyEl.textContent = 'Pick a character for a new run or choose a save above.';
+            else if (!myChar) whyEl.textContent = 'Pick your character.';
             else if (wait.length) whyEl.textContent = 'Waiting on ' + wait.join(', ') + ' to pick.';
-            else whyEl.textContent = 'Everyone is ready. Press Start!';
+            else whyEl.textContent = 'Everyone is ready.';
         }
     }
 
@@ -628,7 +634,7 @@
                 if (!save) return;
                 if (!L.confirm || L.confirm.slot !== save.slot) {
                     L.confirm = save;
-                    setWhy(charName(save.char) + ' comes in as saved (level, gear, items and wounds); its run\'s progress stays behind. Click Confirm bring to apply.');
+                    setWhy(charName(save.char) + ' keeps their level, gear, items and wounds. The other run\'s progress stays behind.');
                     renderGrid();
                 } else {
                     claimSlot(0, save);
@@ -659,7 +665,7 @@
                 if (!save) return;
                 if (!L.confirm || L.confirm.slot !== save.slot) {
                     L.confirm = save;
-                    setWhy(charName(save.char) + ' comes in as saved (level, gear, items and wounds); its run\'s progress stays behind. Click Confirm bring to apply.');
+                    setWhy(charName(save.char) + ' keeps their level, gear, items and wounds. The other run\'s progress stays behind.');
                     renderGrid();
                 } else {
                     setWhy('');
@@ -683,8 +689,9 @@
         } else if (act === 'copy') {
             const app = Coop.lastAppState || {};
             const text = app.link || app.code || '';
-            if (text && navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(text).then(() => setWhy('Copied to clipboard.'), () => {});
+            if (text && Coop.together) {
+                Coop.together.writeClipboard(text).then(() => Coop.toast('Copied to clipboard.', 2500),
+                    () => Coop.toast('Could not copy. Select the invite and copy it manually.', 6000));
             }
         } else if (act === 'leave') {
             if (Coop.together) Coop.together.act('leave');
@@ -740,6 +747,7 @@
         if (wantLobby) {
             open();
             if (w) { w.visible = false; w.deactivate(); }
+            if (L.rows[Coop.id] && Coop.together) Coop.together.lobbyReady();
         } else {
             close();
             if (w && !L.going && !L.choosing) {

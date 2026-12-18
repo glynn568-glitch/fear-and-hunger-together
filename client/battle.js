@@ -24,7 +24,7 @@
     Scene_CoopSpectate.prototype.start = function () {
         Scene_Base.prototype.start.call(this);
         const b = Coop.battle;
-        if (b && b.role === 'guest') Viewer.show(b.owner);
+        if (b && b.role === 'guest') { Viewer.show(b.owner); Viewer._keyKind = 'bin'; }
     };
 
     Scene_CoopSpectate.prototype.update = function () {
@@ -303,6 +303,7 @@
         b.owner = msg.from;
         b.lost = 0;
         Viewer.show(msg.from);
+        Viewer._keyKind = 'bin';
         Coop.note('back in ' + peer.name + "'s fight");
         Coop.toast('Back in the fight.', 3000);
         Coop.reportPresence(true);
@@ -572,6 +573,7 @@
         g.away = 0;
         g.quit = false;
         g.input = {};
+        g.edges = [];
         g.inputAt = Date.now();
         Stream.remove(oldId);
         if (!Stream.watchers.has(newId)) Stream.add(newId);
@@ -702,7 +704,7 @@
                 $gameActors._data[id] = JsonEx.parse(json);
                 taken.push(id);
             }
-            b.guests.set(msg.from, { name: peerName(msg.from), actors: taken, prior, inv: msg.inv, input: {}, inputAt: Date.now() });
+            b.guests.set(msg.from, { name: peerName(msg.from), actors: taken, prior, inv: msg.inv, input: {}, edges: [], inputAt: Date.now() });
             b.offline = false; // a fight with someone in it is not called off
             arrangeParty(b);
             for (const id of taken) $gameActors.actor(id).onBattleStart();
@@ -785,8 +787,15 @@
         const b = Coop.battle;
         const g = b && b.role === 'owner' ? b.guests.get(msg.from) : null;
         if (g) {
-            if (JSON.stringify(g.input) !== JSON.stringify(msg.s || {})) { Stream._urgent = true; g.touchedAt = Date.now(); }
-            g.input = msg.s || {};
+            const next = msg.s || {};
+            if (JSON.stringify(g.input) !== JSON.stringify(next)) {
+                Stream._urgent = true;
+                g.touchedAt = Date.now();
+                if (!g.edges) g.edges = [];
+                if (g.edges.length >= 8) g.edges.shift();
+                g.edges.push(next);
+            }
+            g.input = next;
             g.inputAt = Date.now();
         }
     });
@@ -799,22 +808,29 @@
         const local = this._currentState;
         let state;
         const chooser = who && who !== Coop.id ? b.guests.get(who) : null;
-        if (who === Coop.id) state = local;
-        else {
+        if (who === Coop.id) {
+            for (const g of b.guests.values()) if (g.edges) g.edges.length = 0;
+            state = local;
+        } else {
             // Every key the engine has seen must be present, pressed or not,
             // or a key held when control changed hands would never register
             // as released.
             state = {};
             for (const k in this._previousState) state[k] = false;
+            if (who !== 0) for (const g of b.guests.values()) if (g !== chooser && g.edges) g.edges.length = 0;
             // A guest whose machine has gone silent does not get to stall the fight. A partner who
             // chooses by message never sends keys, so the host's keys do not stand in for its turn
             // (a back pressed there rewinds the turn and the pick arrives for one that is gone).
             const bot = chooser && Coop.peers.get(who) && Coop.peers.get(who).bot;
             if (chooser && (bot || Date.now() - chooser.inputAt < 5000)) {
-                for (const k in chooser.input) state[k] = !!chooser.input[k];
+                const step = chooser.edges && chooser.edges.length ? chooser.edges.shift() : chooser.input;
+                for (const k in step) state[k] = !!step[k];
             } else {
                 for (const k in local) state[k] = !!local[k];
-                for (const g of b.guests.values()) for (const k in g.input) if (g.input[k]) state[k] = true;
+                for (const g of b.guests.values()) {
+                    const step = g.edges && g.edges.length ? g.edges.shift() : g.input;
+                    for (const k in step) if (step[k]) state[k] = true;
+                }
             }
         }
         // The pad is read into the real state first; its press and release

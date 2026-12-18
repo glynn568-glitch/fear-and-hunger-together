@@ -32,6 +32,13 @@ async function choose(p, name) {
     await key(p, 'Enter');
 }
 const lobbyOpen = (p) => p.evaluate(() => !!(window.Coop && Coop.lobby && Coop.lobby.isOpen()));
+// A lobby behind Together also has the open class. Can a player actually reach it?
+const lobbyInFront = (p) => waitFor(p, () => {
+    const button = document.querySelector('#coop-lobby.open [data-do=together]');
+    if (!button || !Coop.connected || !Coop.name || !Coop.lobby.on || !Coop.lobby.rows[Coop.id] || Coop.together.isOpen()) return false;
+    const r = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+}, 5000, 'uncovered lobby').then(() => true, () => false);
 const lobbyIs = (p, ms) => waitFor(p, () => !!(window.Coop && Coop.lobby && Coop.lobby.isOpen() && SceneManager._scene && SceneManager._scene._commandWindow && !SceneManager._scene._commandWindow.visible), ms || 15000, 'the lobby modal to open').then(() => true, () => false);
 const lobbyState = (p) => p.evaluate(() => {
     const box = document.getElementById('coop-lobby');
@@ -201,4 +208,4 @@ const menuIs = (p, lines, ms) => waitFor(p, (want) => {
     return !!w && w._list.map((c) => c.name + (c.enabled ? '' : '~')).join('|') === want;
 }, ms || 15000, 'the menu to read ' + lines.join(' / '), lines.join('|')).then(() => true, () => false);
 
-module.exports = { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, lobbyOpen, lobbyIs, lobbyState, clickLobby, clickCard, watch, playIn, quitToTitle, toTitle, who, errorsOf, plugPad, tapPad };
+module.exports = { titleReady, menu, hud, hudIs, dimRows, key, choose, menuIs, lobbyOpen, lobbyIs, lobbyInFront, lobbyState, clickLobby, clickCard, watch, playIn, quitToTitle, toTitle, who, errorsOf, plugPad, tapPad };

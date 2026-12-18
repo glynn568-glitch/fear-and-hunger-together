@@ -874,6 +874,51 @@ async fn check_local_up(url: &str, is_hermes: bool) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_current_mind(
+    f: &StoredMindFile,
+    env_mind: Option<&str>,
+    settings_partner: &PartnerSettings,
+    env_service_brain: Option<&str>,
+    claude_ok: bool,
+    codex_ok: bool,
+    grok_ok: bool,
+    ollama_ok: bool,
+    lm_ok: bool,
+    hermes_ok: bool,
+) -> (String, String) {
+    if !f.brain.trim().is_empty() {
+        return (key_slot(&f.brain, &f.url), f.model.clone());
+    }
+    if let Some(m) = env_mind.map(str::trim).filter(|m| !m.is_empty()) {
+        return (m.to_string(), String::new());
+    }
+    if !settings_partner.brain.trim().is_empty() {
+        return (
+            key_slot(&settings_partner.brain, &settings_partner.url),
+            settings_partner.model.clone(),
+        );
+    }
+    if let Some(b) = env_service_brain.filter(|b| !b.is_empty()) {
+        return (b.to_string(), String::new());
+    }
+    let detected = if claude_ok {
+        "claude"
+    } else if codex_ok {
+        "codex-cli"
+    } else if grok_ok {
+        "grok-cli"
+    } else if ollama_ok {
+        "ollama"
+    } else if lm_ok {
+        "lmstudio"
+    } else if hermes_ok {
+        "hermes"
+    } else {
+        "none"
+    };
+    (detected.to_string(), String::new())
+}
+
 pub async fn minds_json() -> Value {
     let f = read_stored_file();
     let claude_ok = claude_ready();
@@ -983,10 +1028,29 @@ pub async fn minds_json() -> Value {
         "url": "",
     }));
 
+    let env_mind = env::var("FH_MIND").ok();
+    let settings_partner = crate::find_game::load_settings().partner;
+    let env_service_brain = SERVICES
+        .iter()
+        .find(|svc| !env_key_for(svc.id).is_empty())
+        .map(|svc| svc.id);
+    let (current, model) = resolve_current_mind(
+        &f,
+        env_mind.as_deref(),
+        &settings_partner,
+        env_service_brain,
+        claude_ok,
+        codex_ok,
+        grok_ok,
+        ollama_ok,
+        lm_ok,
+        hermes_ok,
+    );
+
     json!({
         "list": list,
-        "current": f.brain,
-        "model": f.model,
+        "current": current,
+        "model": model,
     })
 }
 
@@ -1209,8 +1273,12 @@ pub async fn detect(settings: &PartnerSettings) -> DetectedMind {
     let has_saved = !f.brain.trim().is_empty();
     let pick_brain = if has_saved {
         f.brain.clone()
-    } else if let Ok(v) = env::var("FH_MIND") {
-        v.trim().to_string()
+    } else if let Some(v) = env::var("FH_MIND")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        v
     } else if !settings.brain.trim().is_empty() {
         settings.brain.trim().to_string()
     } else {
@@ -2408,5 +2476,51 @@ mod tests {
         assert_eq!(ranked[0], "grok-4.1-fast-non-reasoning");
         assert_eq!(ranked[1], "grok-4-fast-non-reasoning");
         assert!(!ranked.iter().any(|m| m.contains("embed") || m.contains("video")));
+    }
+
+    #[test]
+    fn current_mind_matches_detect_precedence_and_custom_url() {
+        let none_settings = PartnerSettings::default();
+        let custom_saved = StoredMindFile {
+            brain: "openai".into(),
+            model: "model-mini".into(),
+            url: "http://127.0.0.1:16741/v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_current_mind(&custom_saved, None, &none_settings, None, true, false, false, false, false, false),
+            ("openai-url".to_string(), "model-mini".to_string())
+        );
+
+        let default_openai = StoredMindFile {
+            brain: "openai".into(),
+            model: "gpt-4o-mini".into(),
+            url: "https://api.openai.com/v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_current_mind(&default_openai, None, &none_settings, None, false, false, false, false, false, false),
+            ("openai".to_string(), "gpt-4o-mini".to_string())
+        );
+
+        let empty = StoredMindFile::default();
+        assert_eq!(
+            resolve_current_mind(&empty, Some("none"), &none_settings, Some("anthropic"), true, true, true, true, true, true),
+            ("none".to_string(), String::new())
+        );
+        assert_eq!(
+            resolve_current_mind(&empty, None, &none_settings, None, true, false, false, false, false, false),
+            ("claude".to_string(), String::new())
+        );
+        let custom_settings = PartnerSettings {
+            brain: "openai".into(),
+            model: "local-7b".into(),
+            url: "http://127.0.0.1:8080/v1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_current_mind(&empty, None, &custom_settings, Some("anthropic"), true, false, false, false, false, false),
+            ("openai-url".to_string(), "local-7b".to_string())
+        );
     }
 }
