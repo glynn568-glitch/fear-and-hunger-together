@@ -73,6 +73,13 @@ fi
 PATH="$(dirname "$NODE"):$PATH"
 export PATH
 
+# Node 18 and other releases without the system trust API read extra roots
+# only at process startup. Leave a player's own choice of extra roots alone.
+EXTRA_ROOTS=$("$NODE" "$ROOT/tools/system-ca.js")
+if [ -n "$EXTRA_ROOTS" ]; then
+    export NODE_EXTRA_CA_CERTS="$EXTRA_ROOTS"
+fi
+
 # The download comes with its packages; a source checkout fetches them once.
 if [ ! -d "$ROOT/node_modules/ws" ]; then
     echo "Installing dependencies (first run only)..."

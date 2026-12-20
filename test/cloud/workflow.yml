@@ -1,0 +1,37 @@
+# Copied into the private repository test/cloudcheck.js creates (never this public one's CI).
+# A stranger's Windows PC joins the room the owner is hosting at home.
+name: cloud-check
+on:
+  workflow_dispatch:
+    inputs:
+      code: { description: room code, required: true }
+      fp: { description: host build fingerprint, required: true }
+      build: { description: host game build, required: true }
+      mod: { description: host mod protocol, required: true }
+      version: { description: host mod version, required: true }
+      tag: { description: release holding the executable under test, required: true }
+      relay: { description: relay origin, required: false, default: 'https://135.148.200.37' }
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Fetch the executable under test
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p fh-together.exe -D "$env:RUNNER_TEMP"
+      - name: Join the room as a friend far away
+        env:
+          EXE: '${{ runner.temp }}\fh-together.exe'
+          CODE: '${{ inputs.code }}'
+          HOST_FP: '${{ inputs.fp }}'
+          HOST_BUILD: '${{ inputs.build }}'
+          HOST_MOD: '${{ inputs.mod }}'
+          HOST_VERSION: '${{ inputs.version }}'
+          RELAY: '${{ inputs.relay }}'
+          NAME: Cloudwin
+        run: node remote.js

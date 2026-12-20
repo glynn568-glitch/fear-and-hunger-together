@@ -18,12 +18,13 @@ VARIABLES curRun,     \* "none" | Runs (active founded run on the host)
           playerRun,  \* "none" | Runs (runId loaded/running on client)
           playerGen,  \* 0..MaxGen (state generation on client)
           disk,       \* [has, run, gen] on host disk (parked/<name>.json)
+          uploading,  \* this live socket has a partial gzip in memory
           reply,      \* [pending, has, run, gen] in-flight parkdata message
           asked,      \* BOOLEAN: client awaiting park! reply (Coop.resuming)
           needRepark, \* BOOLEAN: resumed, awaiting first safe replacement
           seen        \* ghost set for reachability witnesses
 
-vars == <<curRun, phase, conn, playerRun, playerGen, disk, reply, asked, needRepark, seen>>
+vars == <<curRun, phase, conn, playerRun, playerGen, disk, uploading, reply, asked, needRepark, seen>>
 
 NoDisk == [has |-> FALSE, run |-> "none", gen |-> 0]
 NoReply == [pending |-> FALSE, has |-> FALSE, run |-> "none", gen |-> 0]
@@ -36,6 +37,7 @@ TypeOK ==
     /\ playerRun \in RunOpt
     /\ playerGen \in 0..MaxGen
     /\ disk \in [has : BOOLEAN, run : RunOpt, gen : 0..MaxGen]
+    /\ uploading \in BOOLEAN
     /\ reply \in [pending : BOOLEAN, has : BOOLEAN, run : RunOpt, gen : 0..MaxGen]
     /\ asked \in BOOLEAN
     /\ needRepark \in BOOLEAN
@@ -48,6 +50,7 @@ Init ==
     /\ playerRun = "none"
     /\ playerGen = 0
     /\ disk = NoDisk
+    /\ uploading = FALSE
     /\ reply = NoReply
     /\ asked = FALSE
     /\ needRepark = FALSE
@@ -66,9 +69,17 @@ StartRun(r) ==
     /\ needRepark' = FALSE
     /\ UNCHANGED <<conn, reply, asked, seen>>
 
-\* Safe periodic park on map (`Coop.parkNow()` -> `writeCheckpoint`).
+\* The first fragment earns only parknext. More fragments stutter until
+\* the last one is validated. An explicit save may supersede the upload.
+BeginUpload ==
+    /\ conn /\ phase = "live" /\ playerRun = curRun /\ ~uploading
+    /\ uploading' = TRUE
+    /\ UNCHANGED <<curRun, phase, conn, playerRun, playerGen, disk, reply, asked, needRepark, seen>>
+
+\* Complete periodic or explicit park on the map, acknowledged after the write.
 \* First safe park after Resume retires and replaces the handoff copy.
 ParkSafe ==
+    /\ uploading' = FALSE
     /\ conn /\ phase = "live" /\ curRun # "none" /\ playerRun = curRun
     /\ needRepark \/ playerGen < MaxGen
     /\ LET g == IF needRepark THEN playerGen ELSE playerGen + 1
@@ -80,6 +91,7 @@ ParkSafe ==
 
 \* Abrupt drop / browser close (`room.js drop`). Preserves `disk`.
 Crash ==
+    /\ uploading' = FALSE
     /\ conn
     /\ conn' = FALSE
     /\ phase' = "title"
@@ -92,6 +104,7 @@ Crash ==
 
 \* Intentional Quit to Title (`wentToTitle` -> `leftworld`). Clears `disk`.
 QuitTitle ==
+    /\ uploading' = FALSE
     /\ conn /\ phase = "live"
     /\ phase' = "title"
     /\ playerRun' = "none"
@@ -192,11 +205,8 @@ RejectCrossRun ==
     /\ seen' = seen \cup {"cross_run_blocked"}
     /\ UNCHANGED <<curRun, conn, disk, reply, asked, needRepark>>
 
-Next ==
+OtherStep ==
     \/ \E r \in Runs : StartRun(r)
-    \/ ParkSafe
-    \/ Crash
-    \/ QuitTitle
     \/ Reconnect
     \/ \E r \in RunOpt : HostSwitchRun(r)
     \/ RequestPark
@@ -207,15 +217,20 @@ Next ==
     \/ ArriveResume
     \/ RejectCrossRun
 
+Next == BeginUpload \/ ParkSafe \/ Crash \/ QuitTitle \/ (OtherStep /\ UNCHANGED uploading)
 Spec == Init /\ [][Next]_vars
 
 \* ---- Invariants ----
 NoCrossRunLive == (phase = "live" /\ curRun # "none") => playerRun = curRun
 NoLiveRedemption == (asked \/ reply.pending) => phase = "title"
+UploadIsLocal == uploading => conn /\ phase = "live" /\ playerRun = curRun
 CheckpointKeptUntilSafe ==
     ((asked /\ reply.pending /\ reply.has) \/ (phase = "loading" /\ (curRun = "none" \/ curRun = playerRun))) => disk.has
 
 \* ---- Action properties ----
+PartialKeepsDisk ==
+    [][(uploading' \/ (uploading /\ ~conn')) => disk' = disk]_vars
+
 RequestNeverCrossRun ==
     [][(~reply.pending /\ reply'.pending /\ reply'.has /\ curRun # "none") => reply'.run = curRun]_vars
 
@@ -228,6 +243,7 @@ DurableAcrossAbort ==
         => (disk'.has /\ disk'.run = disk.run /\ disk'.gen = disk.gen)]_vars
 
 \* ---- Witnesses ----
+Witness_UploadOverPrevious == uploading /\ disk.has /\ playerRun = disk.run
 Witness_RetryAfterDrop == "dropped" \in seen /\ "retry_ok" \in seen /\ phase = "live"
 Witness_RetryAfterExtractFail == "extract_fail" \in seen /\ "retry_ok" \in seen /\ phase = "live"
 Witness_RetryAfterLoadAbort == "abort_load" \in seen /\ "retry_ok" \in seen /\ phase = "live"

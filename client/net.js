@@ -129,9 +129,15 @@ Coop.loadName = function () {
     return (fromUrl || name || '').slice(0, 16);
 };
 
+function rememberName(name) {
+    try { localStorage.setItem('fhcoop.name', name); } catch (e) { /* storage blocked */ }
+}
+
 Coop.setName = function (name) {
     Coop.name = String(name || '').replace(/[^\w \-']/g, '').trim().slice(0, 16);
-    try { localStorage.setItem('fhcoop.name', Coop.name); } catch (e) { /* storage blocked */ }
+    // The room ignores an empty name. Otherwise only remember an accepted
+    // choice: Leave reconnects locally and would retry a refused name there.
+    if (!Coop.name) rememberName('');
     Coop.send({ t: 'name', name: Coop.name, token: Coop.token(), called: Coop.called() });
 };
 
@@ -248,6 +254,9 @@ Coop._receive = function (msg) {
     case 'hello':
         Coop.relayOnly = !!msg.relayOnly;
         Coop.mcast = !!msg.mcast;
+        // A host that takes the half-minute checkpoint gzipped (recover.js). Missing on an older host.
+        Coop.parkGz = !!msg.parkGz;
+        Coop.parkParts = !!msg.parkParts;
         // How far this page's clock sits from the host's. The hello is the host's room even for a
         // friend (their server only passes it on). Missing on an older host: beds stay on this clock (11/22).
         Coop.clockOffset = typeof msg.now === 'number' ? msg.now - Date.now() : 0;
@@ -289,6 +298,7 @@ Coop._receive = function (msg) {
         break;
     }
     case 'nameok':
+        if (msg.name === Coop.name) rememberName(msg.name);
         // Whose game sets the run. Kept here: the reply can arrive before the
         // later scripts have registered, and they must not miss it.
         Coop.decides = !!msg.decides;

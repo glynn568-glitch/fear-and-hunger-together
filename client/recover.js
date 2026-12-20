@@ -12,9 +12,12 @@
 //=============================================================================
 (function () {
     const EVERY = 30000;
+    const PART = 12 * 1024;
+    let upload = null;
     let lastSent = 0;
     let offer = null; // { ageSec }
     let atTitle = null; // A voluntary menu exit, only while this same room is still playing.
+    let entry = 0;
     const clearReturn = () => { atTitle = null; };
     Coop.tableBusy = () => $gameSwitches.value(1210) || !!(Coop._localEvents && Coop._localEvents.size);
     const _toTitle = Scene_GameEnd.prototype.commandToTitle;
@@ -30,9 +33,10 @@
         }
         _toTitle.call(this);
     };
-    Coop.on('runover', function () { clearReturn(); offer = null; });
-    Coop.on('offline', function () { clearReturn(); offer = null; Coop.resuming = false; });
-    Coop.on('entered', clearReturn);
+    function changeEntry() { entry++; upload = null; clearReturn(); }
+    Coop.on('runover', function () { changeEntry(); offer = null; });
+    Coop.on('offline', function () { changeEntry(); offer = null; Coop.resuming = false; });
+    Coop.on('entered', changeEntry);
 
     function checkpoint() {
         $gameSystem.onBeforeSave();
@@ -46,7 +50,27 @@
             && !SceneManager.isSceneChanging() && !$gameMap.isEventRunning() && !$gamePlayer.isTransferring() && !$gameMessage.isBusy();
     }
 
-    Coop.parkNow = function (anyway) {
+    // Leave room for movement and battle input on a lossy connection. The host
+    // invites one more piece at a time. Only parkok means the save reached disk.
+    function sendPart() {
+        const { gz, n, runId, part } = upload;
+        const slice = gz.slice(part, part + PART);
+        const more = part + slice.length < gz.length;
+        if (more) {
+            upload.part += slice.length;
+            upload.progress = Date.now();
+        } else upload = null;
+        Coop.send({ t: 'park', runId, n, part, more, gz: slice });
+    }
+    Coop.on('parknext', function (msg) {
+        if (!upload || msg.from || msg.n !== upload.n || msg.part !== upload.part) return;
+        if (!Coop.connected || !Coop.world.live || Coop.world.runId !== upload.runId) { upload = null; return; }
+        sendPart();
+    });
+
+    // Callers can close the page immediately after this returns, even on a safe map.
+    Coop.parkNow = function (anyway) { return park(anyway, false); };
+    function park(anyway, routine) {
         // anyway: a dead body sent home. The usual park is map-only, so a drop
         // cannot be used to walk back a death or a fight.
         if (!Coop.connected || !Coop.world.live || Coop.tableBusy()) return 0;
@@ -55,6 +79,7 @@
         // A number on every park, so a send-home can wait until this one is on disk
         // before the title (which is what throws a living body's park away).
         Coop._parkWait = (Coop._parkWait || 0) + 1;
+        upload = null;
         if (anyway === true) Coop._parkAck = 0;
         // A transient serialization failure must not stop the map update or
         // retry a full snapshot every frame.
@@ -65,9 +90,34 @@
             Coop.emit('parkno', { why: String(e && e.message || e) });
             return 0;
         }
-        Coop.send({ t: 'park', runId: Coop.world.runId, blob: json, n: Coop._parkWait });
-        return Coop._parkWait;
-    };
+        const n = Coop._parkWait, runId = Coop.world.runId, started = entry;
+        // The half-minute park is a whole save: gzipped for a host that takes it, so a far
+        // player's moves do not wait seconds behind it (12/18, test/farfriend.js). Only the
+        // routine one: a send-home or a dead body goes at once, as the page may close next.
+        if (routine && Coop.parkGz && window.CompressionStream && window.FileReader) {
+            // Rejoining can keep both the run ID and the last park number.
+            const send = (body) => {
+                if (entry !== started || Coop._parkWait !== n || !Coop.connected || !Coop.world.live || Coop.world.runId !== runId) return;
+                if (Coop.parkParts && body.gz && body.gz.length > PART) {
+                    upload = { gz: body.gz, runId, n, part: 0 };
+                    sendPart();
+                } else Coop.send({ t: 'park', runId, n, ...body });
+            };
+            gzip64(json).then((gz) => send({ gz }), () => send({ blob: json }));
+        } else {
+            Coop.send({ t: 'park', runId, blob: json, n });
+        }
+        return n;
+    }
+    async function gzip64(text) {
+        const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'));
+        return new Response(stream).blob().then((blob) => new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(String(r.result).slice(String(r.result).indexOf(',') + 1));
+            r.onerror = () => reject(r.error);
+            r.readAsDataURL(blob);
+        }));
+    }
     // The host has this park on disk. A dead send-home waits for that before the page closes.
     Coop.on('parkok', function (msg) { if (msg && msg.n && msg.n > (Coop._parkAck || 0)) Coop._parkAck = msg.n; });
 
@@ -78,7 +128,9 @@
     const _mapUpdate = Scene_Map.prototype.update;
     Scene_Map.prototype.update = function () {
         _mapUpdate.call(this);
-        if (Date.now() - lastSent > EVERY && !$gamePlayer.isMoving()) Coop.parkNow();
+        const now = Date.now();
+        if (lastSent && upload && now - upload.progress < EVERY) return;
+        if (now - lastSent > EVERY && !$gamePlayer.isMoving()) park(false, true);
     };
 
     //--- the offer on the title screen --------------------------------------

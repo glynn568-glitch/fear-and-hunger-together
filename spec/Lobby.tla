@@ -19,8 +19,10 @@
 
    Not modelled (assumed): the host's save is one they are alive in (a dead host waits for a
    living player and someone else founds, room.js worldwait); a page told to start does
-   start as what the lobby said (client/lobby.js begin); a title menu never acts on a lobby
-   message still in flight (a 100 ms window, client/lobby.js tick); what a page does by itself
+   start as what the lobby said. Between Start and BeginLoad, the ordinary title menu
+   stays disabled and go captures the chosen slot before another lobby update can replace
+   the suggestion (client/lobby.js syncTitle and begin, tested in test/lobbysave.js).
+   The model tracks the character, not the slot or browser input. What a page does by itself
    while its line is down and its call held (back to the title, a game of its own) is as if the
    hold had ended first: the room cannot tell until the page is back, and then drops the hold
    (room.js 'name': not "called"); one page per name (another tab taking a held name ends
@@ -28,7 +30,11 @@
    been in the run under way is never offered their save of it, only saves of other runs
    (client/lobby.js otherSaves leaves this run's out; room.js worldstale would refuse it);
    checkpoint disk staging, delivery loss, extraction failure, and cross-run checkpoint filtering
-   are formally verified in spec/recovery/Recovery.tla. *)
+   are formally verified in spec/recovery/Recovery.tla. Preparing a compressed checkpoint
+   and accepting a partial upload (parknext) stutter on all lobby variables. Only the
+   final validated park can replace the disk checkpoint (Recovery.ParkSafe). Dropping
+   the line discards fragments and pending compression even on a same-run reconnect
+   (Recovery.Crash, client/recover.js, test/recovery.js). *)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS Host, Joiners, Partner, Chars, NoChar,
@@ -585,6 +591,9 @@ Witness_AwaySkipped == line # {} /\ ~founded /\ \E y \in Joiners : conn[y] /\ aw
 \* Everyone called loads at once: a joiner can be done before the host and has to wait.
 Witness_TwoLoading == Cardinality({x \in line : at[x] = "loading"}) = 2
 Witness_JoinerWaitsForHost == \E x \in Joiners : ~founded /\ x \in line /\ at[x] = "loading" /\ at[Host] = "title" /\ Host \in line
+\* The host has already entered when a called guest is still waiting to load a save.
+Witness_HostBeforeGuestLoad == founded /\ at[Host] = "in" /\
+    \E x \in Joiners : conn[x] /\ x \in line /\ ready[x] /\ at[x] = "title" /\ pick[x] = NoChar /\ has[x] # NoChar
 Witness_JoinCalled == founded /\ line # {}
 Witness_RunEnded == ~founded /\ entered # {} /\ \A x \in Actors : at[x] = "title"
 Witness_CalledOff == \E x \in People : at[x] = "off"

@@ -3,8 +3,30 @@
 //   2. Event-driven guest key sending + owner edge queue: rapid bursts never eaten, out-of-turn blocked.
 //   3. Binary multicast (kind=3) across multiple watchers + 0.2.4 VP9 mixed-version fallback.
 const { startServer, launch, openPlayer, waitFor } = require('./lib');
-const { twoPlayers, checker, sleep } = require('./common');
+const { twoPlayers, checker, sleep, tapLocal } = require('./common');
 const install = require('./helpers');
+
+function ownerMenu(guest) {
+    const s = SceneManager._scene;
+    const cmd = s._actorCommandWindow;
+    const menu = ['actorCommand', 'enemy', 'partyCommand', 'skill', 'item', 'actor']
+        .find((name) => s['_' + name + 'Window']?.isOpenAndActive());
+    return { actor: BattleManager.actor()?.actorId() ?? null, menu: menu || (s._partyCommandWindow.active ? 'party opening' : 'none'),
+        idx: cmd.index(), symbol: cmd.currentSymbol(), target: menu === 'enemy' && !!s._enemyWindow.enemy(),
+        edges: Coop.battle.guests.get(guest)?.edges?.length ?? -1 };
+}
+
+// Keep the navigation cadence and check which menu actually took the key.
+async function ownerTap(page, guest, key, expected, actor = 1, late = false) {
+    const start = Date.now();
+    await tapLocal(page, key, late);
+    await sleep(Math.max(0, 300 - (Date.now() - start)));
+    const state = await page.evaluate(ownerMenu, guest);
+    if (state.actor !== actor || state.menu !== expected || (expected === 'enemy' && !state.target)) {
+        throw new Error(key + ' expected ' + expected + ' for actor ' + actor + ', got ' + JSON.stringify(state));
+    }
+    return state;
+}
 
 (async () => {
     const check = checker();
@@ -61,6 +83,13 @@ const install = require('./helpers');
         check('guest decoded picture accurately matches owner WebGL canvas', lit > 200 && meanDiff < 12,
             `lit=${lit}, meanChannelDiff=${meanDiff.toFixed(2)}`);
 
+        // Wait past key repeat once, outside the timed sample.
+        const tap = (key, menu, actor, late) => ownerTap(a, idB, key, menu, actor, late);
+        await tap('Enter', 'enemy');
+        const delayed = await tap('Escape', 'actorCommand', 1, true);
+        check('a delayed driver leaves the owner on Attack after one Escape',
+            delayed.idx === 0 && delayed.symbol === 'attack', JSON.stringify(delayed));
+
         // Measure 4s active menu navigation: bandwidth, fps, and coalesced ACKs
         await b.evaluate(() => {
             window._ackCount = 0;
@@ -84,9 +113,11 @@ const install = require('./helpers');
         });
 
         const t0 = Date.now();
-        for (let i = 0; i < 12; i++) {
-            const k = ['Enter', 'ArrowDown', 'ArrowDown', 'Escape'][i % 4];
-            await a.keyboard.down(k); await sleep(70); await a.keyboard.up(k); await sleep(230);
+        for (let i = 0; i < 3; i++) {
+            await tap('Enter', 'enemy');
+            await tap('ArrowDown', 'enemy');
+            await tap('ArrowDown', 'enemy');
+            await tap('Escape', 'actorCommand');
         }
         const secs = (Date.now() - t0) / 1000;
         const stats = await Promise.all([
@@ -100,6 +131,13 @@ const install = require('./helpers');
             kbps < 800 && fps >= 25 && ackRatio <= 0.65,
             `${kbps} kbit/s, ${fps.toFixed(1)} fps, ${stats[1].acks}/${stats[1].frames} acks (${(ackRatio * 100).toFixed(0)}%)`);
 
+        // See both guest taps arrive before checking the owner's input queue.
+        await a.evaluate((guest) => {
+            window._guestDowns = 0;
+            Coop.on('to:bin', (msg) => {
+                if (msg.from === guest && msg.s?.down) window._guestDowns++;
+            });
+        }, idB);
         // Verify keydown flushes synchronously without waiting for next frame
         const syncFlush = await b.evaluate(() => {
             let syncSent = 0;
@@ -125,20 +163,16 @@ const install = require('./helpers');
             Coop.sendTo(owner, 'bin', { s: { down: 1 } });
             Coop.sendTo(owner, 'bin', { s: {} });
         }, idA);
+        await waitFor(a, () => window._guestDowns >= 2, 4000, 'both out-of-turn taps on owner');
         await sleep(250);
-        const aHold = await a.evaluate(() => ({
-            actor: BattleManager.actor() && BattleManager.actor().actorId(),
-            idx: SceneManager._scene._actorCommandWindow ? SceneManager._scene._actorCommandWindow.index() : -1,
-            edges: (Coop.battle.guests.get(Array.from(Coop.battle.guests.keys())[0]) || {}).edges?.length ?? -1,
-        }));
+        const aHold = await a.evaluate(ownerMenu, idB);
         check('out-of-turn taps are discarded and do not queue onto guest turn',
-            aHold.actor === 1 && aHold.idx === 0 && aHold.edges === 0, JSON.stringify(aHold));
+            aHold.actor === 1 && aHold.menu === 'actorCommand' && aHold.idx === 0 &&
+            aHold.symbol === 'attack' && aHold.edges === 0, JSON.stringify(aHold));
 
         // Advance A to B's turn, then fire a jitter-coalesced double-tap burst (<1 ms apart)
-        for (const code of ['KeyZ', 'KeyZ', 'KeyZ']) {
-            await a.keyboard.down(code); await sleep(90); await a.keyboard.up(code); await sleep(200);
-        }
-        await waitFor(a, () => BattleManager.actor() && BattleManager.actor().actorId() === 3 && SceneManager._scene._actorCommandWindow.active, 10000, 'B turn');
+        await tap('KeyZ', 'enemy');
+        await tap('KeyZ', 'actorCommand', 3);
         await sleep(350);
         const idxBefore = await a.evaluate(() => SceneManager._scene._actorCommandWindow.index());
         await b.evaluate((owner) => {
@@ -150,7 +184,7 @@ const install = require('./helpers');
         await waitFor(a, (prev) => SceneManager._scene._actorCommandWindow.index() === prev + 2, 4000, 'double-tap cursor +2', idxBefore).catch(() => {});
         const idxAfter = await a.evaluate(() => SceneManager._scene._actorCommandWindow.index());
         check('rapid jitter-coalesced double-tap burst advances cursor twice without dropping a tap',
-            idxAfter === idxBefore + 2, `${idxBefore} -> ${idxAfter}`);
+            idxBefore === 0 && idxAfter === idxBefore + 2, `${idxBefore} -> ${idxAfter}`);
 
         // Verify runtime quantizer encode failure falls back AV1 -> VP9 quantizer -> VP9 VBR without disabling video
         await a.evaluate(() => {

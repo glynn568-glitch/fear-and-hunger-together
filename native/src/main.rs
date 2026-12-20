@@ -10,6 +10,7 @@ mod paths;
 mod relay;
 mod room;
 mod server;
+mod tls;
 mod tunnel;
 mod version;
 

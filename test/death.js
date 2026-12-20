@@ -2,11 +2,29 @@
 // the run ending when nobody is left, and reloading to the saved moment.
 const fs = require('fs');
 const path = require('path');
-const { twoPlayers, checker, sleep, waitFor, sees } = require('./common');
+const { twoPlayers, checker, sleep, waitFor, sees, tapMenu } = require('./common');
 const { shot } = require('./lib');
 
-async function press(page, code) {
-    await page.keyboard.down(code); await sleep(130); await page.keyboard.up(code); await sleep(250);
+async function choose(page, label) {
+    await waitFor(page, () => SceneManager._scene._messageWindow._choiceWindow.isOpenAndActive(),
+        8000, 'the open choice for ' + label);
+    const read = () => page.evaluate(() => {
+        const w = SceneManager._scene._messageWindow._choiceWindow;
+        return { open: w.isOpenAndActive(), at: w.index(), options: $gameMessage.choices() };
+    });
+    let menu = await read();
+    if (menu.options[menu.at] !== 'Step away' || !menu.options.includes(label)) {
+        throw new Error('Expected Step away and a choice of ' + label + ': ' + JSON.stringify(menu));
+    }
+    while (menu.options[menu.at] !== label) {
+        const before = menu;
+        await tapMenu(page, 'ArrowUp');
+        menu = await read();
+        if (!menu.open || menu.at !== before.at - 1 || menu.at < 0) {
+            throw new Error('Wrong circle selection: ' + JSON.stringify({ before, menu }));
+        }
+    }
+    await tapMenu(page, 'KeyZ');
 }
 
 (async () => {
@@ -37,15 +55,20 @@ async function press(page, code) {
 
         // A walks to the first ritual circle and uses it.
         const circle = await a.evaluate(() => { const e = $gameMap.events().find((ev) => /^circle\d/.test(ev.event().name) && ev.event().pages.length >= 20); return { id: e._eventId, x: e.x, y: e.y }; });
-        await a.evaluate((c) => { $gamePlayer.locate(c.x, c.y); }, circle);
+        // The caller stands still from the first visit, long before the
+        // unanswered call. Clear touch events on this disposable map now.
+        const wanderers = await a.evaluate((c) => {
+            for (const e of $gameMap.events()) if (e.page() && (e._trigger === 1 || e._trigger === 2)) e.erase();
+            $gamePlayer.locate(c.x, c.y);
+            return $gameMap.events().filter((e) => e.page() && e._trigger === 2 && e._moveType).map((e) => e.eventId());
+        }, circle);
+        check('no wandering touch encounter can interrupt the first circle visit', wanderers.length === 0, JSON.stringify(wanderers));
         await sleep(400);
         await a.evaluate((c) => { $gameMap.event(c.id).start(); }, circle);
         await waitFor(a, () => $gameMessage.isBusy(), 5000, 'the circle offers the choice');
         await sleep(1500);
         console.log('screenshot', await shot(a, 'circle-choice'));
-        await press(a, 'ArrowUp');
-        await press(a, 'ArrowUp');
-        await press(a, 'KeyZ');
+        await choose(a, 'Call Bo back');
         // With no limbs B would only quit breathing again: the circle asks A for one of theirs.
         await waitFor(a, () => $gameMessage.isBusy() && /no limbs left/.test($gameMessage.allText()), 8000, 'the circle asks for a limb');
         await waitFor(a, () => SceneManager._scene._messageWindow._choiceWindow.active, 8000, 'the limb choice open');
@@ -54,28 +77,26 @@ async function press(page, code) {
         const waiting = await b.evaluate(() => ({ dead: Coop.dead, scene: SceneManager._scene.constructor.name })), whole = await a.evaluate(() => !$gameSwitches.value(409));
         check('a body with no limbs is not called back for free', waiting.dead && waiting.scene === 'Scene_CoopDead' && whole, JSON.stringify(waiting));
         // Stepping away costs nothing; using the circle again asks again.
-        await press(a, 'KeyZ');
+        await choose(a, 'Step away');
         await sleep(1500);
         const kept = await a.evaluate(() => ({ circle: !$gameSwitches.value(409), arms: [36, 37].map((id) => $gameSwitches.value(id)), msg: $gameMessage.isBusy() }));
         check('stepping away leaves the circle whole and A in one piece', kept.circle && !kept.arms.some(Boolean) && !kept.msg && await b.evaluate(() => Coop.dead), JSON.stringify(kept));
         await a.evaluate((c) => { $gameMap.event(c.id).start(); }, circle);
         await waitFor(a, () => SceneManager._scene._messageWindow._choiceWindow.active, 8000, 'the circle offers the choice again');
-        await sleep(600); // the window opens before it takes keys
-        await press(a, 'ArrowUp');
-        await press(a, 'ArrowUp');
-        await press(a, 'KeyZ');
+        await choose(a, 'Call Bo back');
         await waitFor(a, () => SceneManager._scene._messageWindow._choiceWindow.active && /no limbs left/.test($gameMessage.allText()), 8000, 'the circle asks for a limb again');
-        await sleep(300);
-        await press(a, 'ArrowUp');
-        await press(a, 'ArrowUp');
-        await press(a, 'KeyZ'); // Give an arm
+        await choose(a, 'Give an arm');
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !SceneManager.isSceneChanging(), 15000, 'B back on the map');
         check('someone who starved comes back hungry, not starving', await b.evaluate(() => $gameParty.leader().currentExp()) === 100);
         const back = await b.evaluate(() => ({ dead: Coop.dead, hp: $gameParty.leader().hp, x: $gamePlayer.x, y: $gamePlayer.y, view: Coop.viewer.active, sw: $gameSwitches.value(409) }));
         check('B is called back at the circle with 1 HP', !back.dead && back.hp === 1 && back.x === circle.x && back.y === circle.y && !back.view, JSON.stringify(back));
-        check('the circle is spent for both players', back.sw && await a.evaluate(() => $gameSwitches.value(409)));
-        await sleep(600);
-        await sleep(1500); // common events 40 and 240 run meanwhile
+        // The map can open before B's reply reaches A. Only then does A spend
+        // the circle and send the switch back to B. Bound both observations.
+        const spent = await Promise.allSettled([a, b].map((p) =>
+            waitFor(p, () => $gameSwitches.value(409), 2000, 'the circle to be spent')));
+        check('the circle is spent for both players', spent.every((r) => r.status === 'fulfilled'),
+            spent.map((r) => r.reason?.message || 'spent').join(' | '));
+        await sleep(2100); // common events 40 and 240 run meanwhile
         const body = await b.evaluate(() => ({ lost: [248, 249, 250, 251].map((id) => $gameSwitches.value(id)), disabled: $gameSwitches.value(41), msg: $gameMessage.allText() }));
         check('B comes back with one arm, legs still gone, not "unable to move"', JSON.stringify(body.lost) === '[true,false,true,true]' && !body.disabled && !/unable to move/.test(body.msg), JSON.stringify(body));
         const giver = await a.evaluate(() => ({ arm1: $gameSwitches.value(36), arm2: $gameSwitches.value(37), cut: $gameParty.leader().isStateAffected(3), bleeding: $gameParty.leader().isStateAffected(5) }));
@@ -102,9 +123,7 @@ async function press(page, code) {
         await waitFor(a, () => SceneManager._scene._messageWindow._choiceWindow.active, 8000, 'the spent circle offers a call with the soul stone');
         const stoneOffer = await a.evaluate(() => $gameMessage.allText());
         await sleep(1500);
-        await press(a, 'ArrowUp');
-        await press(a, 'ArrowUp');
-        await press(a, 'KeyZ');
+        await choose(a, 'Call Bo back');
         await waitFor(b, () => !Coop.dead && SceneManager._scene instanceof Scene_Map, 15000, 'B back by the soul stone');
         await sleep(600);
         const stone = await a.evaluate(() => ({ stones: $gameParty.numItems($dataItems[115]), spent: $gameSwitches.value(409) }));
@@ -131,10 +150,7 @@ async function press(page, code) {
             await waitFor(a, () => SceneManager._scene._messageWindow.isClosed() && !$gameMessage.isBusy() && !$gameMap.isEventRunning(), 8000, 'the last message shut');
             await a.evaluate((c) => { $gameMap.event(c.id).start(); }, circle);
             await waitFor(a, () => SceneManager._scene._messageWindow._choiceWindow.active && /soul stones/.test($gameMessage.allText()), 8000, 'the spent circle offers the stones again');
-            await sleep(1500);
-            await press(a, 'ArrowUp');
-            await press(a, 'ArrowUp');
-            await press(a, 'KeyZ');
+            await choose(a, 'Call Bo back');
         };
         await b.evaluate(() => {
             for (const id of [202, 410, 1811, 1812, 2086]) $gameSwitches._data[id] = true;
@@ -148,8 +164,7 @@ async function press(page, code) {
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopDead, 8000, 'B dead before the stone calls');
         await sleep(500);
         await waitFor(a, (id) => Coop.peers.get(id).st === 'dead', 5000, 'A knows B is dead before the stone calls', idB);
-        // The unanswered call idles A for 7 s: long enough for a wanderer to walk into a fight.
-        await a.evaluate(() => { $gameParty.gainItem($dataItems[115], 2); $gameMap.events().forEach((e) => { if (e.page() && (e._trigger === 1 || e._trigger === 2)) e.erase(); }); });
+        await a.evaluate(() => $gameParty.gainItem($dataItems[115], 2));
         await a.evaluate(() => { const send = Coop.sendTo; window._sendTo = send; Coop.sendTo = (id, type, msg) => type === 'revive' ? null : send(id, type, msg); });
         await callWithStones();
         // The OK press is handled on A's next frames, not by the time the key is up (gate 11/15: read 2).

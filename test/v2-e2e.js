@@ -103,8 +103,27 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
         await waitFor(b, () => window.__taken, 5000, 'duplicate name rejected');
         check('a duplicate name leaves both panels open for correction', await b.evaluate(nameFocused) &&
             await a.evaluate(() => Coop.together.isOpen() && !Coop.lobby.on));
+        // Leave before correcting the rejected name. The local room would happily
+        // accept it on reconnect and open the wrong player's saves.
+        await b.click('#coop-together.open [data-do=leave]');
+        await waitFor(b, () => Coop.connected && !Coop.peers.size &&
+            document.querySelector('#coop-together.open [data-do=join]').offsetWidth &&
+            document.querySelector('#coop-together.open [data-rule=loot]').offsetWidth, 15000, 'local room after Leave');
+        await waitFor(a, () => !Coop.peers.size, 15000, 'guest left the host');
+        const fresh = await b.evaluate(() => !Coop.name && !Coop.loadName() &&
+            !document.querySelector('#coop-together [data-field=name]').value);
+        check('Leave after a refused name keeps a fresh profile unnamed', fresh);
+        if (!fresh) throw new Error('rejected name came back on Leave');
+        await join(code);
+        await waitFor(b, () => Coop.connected && Array.from(Coop.peers.values()).some((p) => p.name === 'Ann'), 15000, 'guest rejoins');
+        await waitFor(b, nameFocused, 5000, 'name prompt after rejoining');
+        await b.evaluate(() => { window.__taken = false; });
+        await enterName(b, 'Ann');
+        await waitFor(b, () => window.__taken, 5000, 'duplicate rejected again');
+        await waitFor(b, nameFocused, 5000, 'guest can correct the duplicate in place');
         await enterName(b, 'Bo');
         await waitFor(a, () => Array.from(Coop.peers.values()).some((p) => p.name === 'Bo'), 15000, 'host sees joiner');
+        await waitFor(b, () => Coop.loadName() === 'Bo', 5000, 'accepted name remembered');
         check('friend joins via 6-char room code', true);
 
         // Read what each player would paste, including the refused invite from before joining.
@@ -157,10 +176,36 @@ const sharedVar = (census.va || []).find((n) => !onceSet.has(n) && n > 10 && n <
             const s = document.querySelector('#coop-lobby [data-do="start"]');
             return s && !s.disabled;
         }, 10000, 'Start enabled');
+        // With the world reply in flight, a stray Enter can open the
+        // partner menu on the first playable frame, before either player moves.
+        await b.evaluate(() => {
+            const receive = Coop._receive;
+            Coop._receive = function (msg) {
+                if (msg.t !== 'world') return receive.apply(this, arguments);
+                Coop._receive = receive;
+                const probe = window.entryProbe = { confirms: 0, delivered: false };
+                const deliver = () => {
+                    if (probe.delivered) return;
+                    probe.delivered = true;
+                    document.removeEventListener('keydown', confirm, true);
+                    receive.call(this, msg);
+                };
+                function confirm(e) {
+                    if (e.code !== 'Enter') return;
+                    probe.confirms++;
+                    deliver();
+                }
+                document.addEventListener('keydown', confirm, true);
+                setTimeout(deliver, 1500);
+            };
+        });
         await a.evaluate(() => document.querySelector('#coop-lobby [data-do="start"]').click());
 
         const done = await playIn(pages, 120000);
         check('both spawn through Map 10 opening into shared run', done.every(Boolean));
+        const arrival = await b.evaluate(() => ({ ...window.entryProbe, live: Coop.world.live, choices: $gameMessage.choices() }));
+        check('no extra Confirm reaches the guest during world entry', arrival.delivered && !arrival.confirms &&
+            arrival.live && !arrival.choices.length, JSON.stringify(arrival));
 
         const stateA = await a.evaluate(() => ({ runId: Coop.world.runId, map: $gameMap.mapId(), ch: $gameSwitches.value(661) }));
         const stateB = await b.evaluate(() => ({ runId: Coop.world.runId, map: $gameMap.mapId(), ch: $gameSwitches.value(663) }));

@@ -295,7 +295,9 @@
             if (names.length) savedAs = names.join(', ');
         }
         if (!savedAs || savedAs.toLowerCase() === accepted.toLowerCase()) return;
-        if (!(SceneManager._scene instanceof Scene_Title) || !Coop.toast) {
+        // The title still exists during the fade to a resumed map. A late
+        // name hint there would replace the reason for returning with 1 HP.
+        if (!(SceneManager._scene instanceof Scene_Title) || SceneManager.isSceneChanging() || !Coop.toast) {
             if (triesLeft > 0) setTimeout(function () { tellWhoseSaves(triesLeft - 1); }, 500);
             return;
         }

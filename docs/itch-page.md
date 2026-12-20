@@ -4,7 +4,7 @@
 **Project URL:** fear-and-hunger-together
 **Short description (tagline):** Co-op for Fear & Hunger: up to four friends in one dungeon, with an optional AI partner. Free fan mod.
 **Classification:** Game mod. **Kind:** Downloadable. **Release status:** In development (v2).
-**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.5.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.5-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
+**Pricing:** No payments. **Uploads:** `FearAndHunger-Together-0.2.6.zip` (Windows standalone `.exe`), `FearAndHunger-Together-0.2.6-linux.zip` (Linux / Steam Deck), plus legacy v1 `0.1.24` as a fallback download.
 **Genre:** Role Playing. **Tags:** co-op, multiplayer, horror, dark-fantasy, mod, rpg-maker, fear-and-hunger, ai.
 **AI generation disclosure:** Yes. Code and Text: AI coding tools helped build the mod, and the optional AI partner writes its own dialogue while you play. All game art belongs to Miro Haverinen.
 **Icon:** Use the dark two-candle artwork from `client/icon.png` for new listings and app builds. The store cover and banner use the same file.

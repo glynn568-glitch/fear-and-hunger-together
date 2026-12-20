@@ -15,8 +15,23 @@ const PAD = { A: 0, UP: 12, DOWN: 13, LEFT: 14, RIGHT: 15 };
 function plugIn() {
     const pad = { index: 0, id: 'test pad', connected: true, mapping: 'standard', timestamp: 0, axes: [0, 0, 0, 0], buttons: [] };
     for (let i = 0; i < 17; i++) pad.buttons.push({ pressed: false, touched: false, value: 0 });
-    window.PAD = pad;
-    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [pad] });
+    // A delayed automation command must not turn one tap into a held direction.
+    // Release on the game polls themselves, even if the driver is still busy.
+    let button, held;
+    window.inputPolls = 0;
+    window.startTap = (i, polls) => {
+        button = pad.buttons[i];
+        held = polls;
+        window.tapPolls = 0;
+    };
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => {
+        window.inputPolls++;
+        if (button) {
+            button.pressed = ++window.tapPolls <= held;
+            button.value = button.pressed ? 1 : 0;
+        }
+        return [pad];
+    } });
 }
 
 (async () => {
@@ -31,14 +46,30 @@ function plugIn() {
             await waitFor(p, () => window.SceneManager && SceneManager._scene instanceof Scene_Title && window.Coop && Coop.connected, 90000, 'title + connection');
             await p.evaluate(install);
         }
-        // Keys held as a person holds them (a press shorter than a frame is never seen by the game).
-        const key = async (k) => { await a.keyboard.down(k); await sleep(90); await a.keyboard.up(k); await sleep(90); };
+        // Wait for the game to sample both edges, including between repeated
+        // Backspaces. A slow frame can otherwise swallow an entire press.
+        const sampled = async () => {
+            const start = await a.evaluate(() => window.inputPolls);
+            await a.waitForFunction((n) => window.inputPolls >= n + 3, { polling: 'raf', timeout: 5000 }, start);
+        };
+        const key = async (k) => {
+            await a.keyboard.down(k);
+            try { await sampled(); } finally { await a.keyboard.up(k); }
+            await sampled();
+        };
         const type = async (text) => { for (const ch of text) await key(ch); };
+        let firstRight = true;
         const tap = async (i) => {
-            await a.evaluate((i) => { PAD.buttons[i].pressed = true; PAD.buttons[i].value = 1; }, i);
-            await sleep(120);
-            await a.evaluate((i) => { PAD.buttons[i].pressed = false; PAD.buttons[i].value = 0; }, i);
-            await sleep(150);
+            const delayed = firstRight && i === PAD.RIGHT;
+            await a.evaluate((button) => window.startTap(button, 7), i);
+            await waitFor(a, (late) => window.tapPolls >= (late ? Input.keyRepeatWait + 6 : 16),
+                5000, 'pad press and release for button ' + i, delayed);
+            if (delayed) {
+                firstRight = false;
+                const cursor = await box();
+                check('one Right moves one cell even if the driver returns after key repeat',
+                    cursor && cursor.at === 31 && cursor.text === '', JSON.stringify(cursor));
+            }
         };
         const box = () => a.evaluate(() => SceneManager._scene instanceof Scene_Name ? { text: SceneManager._scene._editWindow._name, at: SceneManager._scene._inputWindow.index() } : null);
 
@@ -67,8 +98,23 @@ function plugIn() {
                 && SceneManager._scene._inputWindow.active && !SceneManager.isSceneChanging(), 15000, 'box for verse ' + actorId, actorId);
             await sleep(300);
             // The box holds "First verse" and so on: rubbed out with Backspace.
-            const n = (await box()).text.length;
-            for (let i = 0; i < n; i++) await key('Backspace');
+            const initial = await box();
+            if (actorId === 25) await a.evaluate(() => {
+                // The first Backspace goes down while the engine misses several polls.
+                window.addEventListener('keydown', () => {
+                    const update = Input.update, resume = performance.now() + 250;
+                    let released = false;
+                    window.addEventListener('keyup', () => { released = true; }, { once: true, capture: true });
+                    Input.update = function () {
+                        if (!released && performance.now() < resume) return;
+                        Input.update = update;
+                        return update.apply(this, arguments);
+                    };
+                }, { once: true, capture: true });
+            });
+            for (let i = 0; i < initial.text.length; i++) await key('Backspace');
+            const cleared = await box();
+            check('the placeholder for verse ' + actorId + ' was erased', cleared && !cleared.text, JSON.stringify(cleared));
         };
 
         // First verse typed on the keyboard, space bar and all, in small letters. Enter after the
@@ -95,7 +141,7 @@ function plugIn() {
             [PAD.RIGHT, 2], [PAD.A, 1], [PAD.DOWN, 1], [PAD.A, 1], [PAD.UP, 2], [PAD.RIGHT, 5], [PAD.A, 1]];
         for (const [button, times] of picks) for (let i = 0; i < times; i++) await tap(button);
         const second = await box();
-        check('a pad user on the grid gets the letters picked, and the space too', second && second.text === 'TEACH ', JSON.stringify(second));
+        check('a pad user on the grid gets the letters picked, and the space too', second && second.text === 'TEACH ' && second.at === 87, JSON.stringify(second));
         await tap(PAD.RIGHT); await tap(PAD.RIGHT);
         await tap(PAD.A);
 

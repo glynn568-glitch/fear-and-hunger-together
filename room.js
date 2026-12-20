@@ -16,6 +16,38 @@ function validCheckpoint(blob, runId) {
     } catch (e) { return false; }
 }
 
+// A checkpoint is a whole save (1.7 MB of JSON early on, more later). Sent as it is every half
+// minute, it held up everything a far player sent behind it for seconds: their partner froze, then
+// jumped (12/18, test/farfriend.js). Guests of a host that says parkGz send it gzipped in base64
+// instead, a tenth of the size. Older guests still send the plain blob. A bounded inflate, so a
+// small message cannot unpack into something huge.
+const PARK_MAX = 24 * 1024 * 1024;
+const PARK_PART = 12 * 1024;
+// One unfinished gzip per live connection. A whole save or a new first
+// piece supersedes it. Progress never touches the previous file on disk.
+function parkPart(peer, msg) {
+    const { n, part, more, gz } = msg;
+    const pending = peer.parkUpload;
+    peer.parkUpload = null;
+    if (!Number.isInteger(n) || n <= 0 || n > 0x7fffffff || !Number.isSafeInteger(part) || part < 0 ||
+        typeof more !== 'boolean' || typeof gz !== 'string' || !gz.length || gz.length > PARK_PART ||
+        (more && (gz.length !== PARK_PART || gz.endsWith('='))) || part + gz.length > PARK_MAX ||
+        gz.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(gz)) return null;
+    if (part && (!pending || pending.n !== n || pending.gz.length !== part)) return null;
+    const data = part ? pending.gz + gz : gz;
+    if (!more) return data;
+    peer.parkUpload = { n, gz: data };
+    return '';
+}
+
+function parkBlob(msg) {
+    if (typeof msg.blob === 'string') return Buffer.byteLength(msg.blob) > PARK_MAX ? null : msg.blob;
+    if (typeof msg.gz !== 'string' || msg.gz.length > PARK_MAX) return null;
+    try {
+        return require('zlib').gunzipSync(Buffer.from(msg.gz, 'base64'), { maxOutputLength: PARK_MAX }).toString('utf8');
+    } catch (e) { return null; }
+}
+
 // Synchronous: a send-home can close its page the instant we acknowledge.
 function writeCheckpoint(file, parked) {
     const tmp = file + '.tmp';
@@ -128,7 +160,7 @@ class Room {
         console.log('player ' + id + ' connected' + (host ? ' (this PC)' : ''));
         // now is this machine's clock. A friend receives this same hello through their own server,
         // and a bed is numbered from it, so a page whose clock is wrong still sorts (11/22).
-        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });
+        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true, parkGz: true, parkParts: true });
         this.broadcast({ t: 'join', id, name: peer.name, host: peer.host }, id);
         ws.on('message', (raw, isBinary) => {
             peer.heard = Date.now();
@@ -808,6 +840,7 @@ class Room {
 
     leaveWorld(peer) {
         peer.live = false;
+        peer.parkUpload = null;
         peer.ini = null;
         if (![...this.peers.values()].some((p) => p.live)) {
             this.persist();
@@ -842,6 +875,7 @@ class Room {
             if (!p.live || p === peer) continue;
             if (!this.recallHolds(p)) continue;
             p.live = false;
+            p.parkUpload = null;
             p.ini = null;
             this.leaveMap(p);
         }
@@ -931,6 +965,7 @@ class Room {
                 if (this.lobby.line.delete(was)) this.lobby.line.add(name.toLowerCase());
                 if (this.entered.has(was)) this.entered.add(name.toLowerCase());
             }
+            if (peer.name !== name) peer.parkUpload = null;
             peer.name = name;
             peer.named = true;
             peer.token = token;
@@ -1224,12 +1259,26 @@ class Room {
         case 'park': // a player's own state, parked against a dropped connection
             // A partner sent home with the run parks after its live flag is cleared.
             if ((!peer.live && !this.recallHolds(peer)) || !peer.named) break;
-            if (typeof msg.blob !== 'string' || Buffer.byteLength(msg.blob) > 24 * 1024 * 1024 || (this.founded && msg.runId !== this.runId) || !validCheckpoint(msg.blob, msg.runId)) {
+            let blob = null;
+            if ('part' in msg || 'more' in msg) {
+                if (peer.live && this.founded && this.runId === msg.runId) {
+                    const gz = parkPart(peer, msg);
+                    if (gz === '') {
+                        this.send(peer, { t: 'parknext', n: msg.n, part: peer.parkUpload.gz.length });
+                        break;
+                    }
+                    if (gz) blob = parkBlob({ gz });
+                } else peer.parkUpload = null;
+            } else {
+                peer.parkUpload = null;
+                blob = parkBlob(msg);
+            }
+            if (blob === null || (this.founded && msg.runId !== this.runId) || !validCheckpoint(blob, msg.runId)) {
                 this.send(peer, { t: 'parkno', why: 'incomplete checkpoint' });
                 break;
             }
             try {
-                writeCheckpoint(this.parkFile(peer.name), { at: Date.now(), runId: msg.runId, blob: msg.blob });
+                writeCheckpoint(this.parkFile(peer.name), { at: Date.now(), runId: msg.runId, blob });
                 if (this.isBot(peer)) {
                     try { fs.unlinkSync(this.homeFile(peer.name)); } catch (e) { /* no older body */ }
                 }

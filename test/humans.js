@@ -9,7 +9,7 @@
 // tunnel. Without either, the breakable line goes straight to the local host.
 const { startServer, launch, openPlayer, goOnline, waitFor, sleep, internet, internetEnv, publicRelay, relayOrigin, guestHello } = require('./lib');
 const install = require('./helpers');
-const { checker } = require('./common');
+const { checker, tapLocal } = require('./common');
 const { chaosLink } = require('./chaos');
 
 const HOST = 8486, FRIEND = 8586, LINE = 8686;
@@ -32,9 +32,9 @@ async function coldJoin(code, check) {
 }
 
 // A person: looks, thinks, presses; now and then the wrong way first.
-async function human(page, key) {
+async function human(page, key, slip = true) {
     await sleep(rand(250, 900));
-    if (Math.random() < 0.15 && /^Arrow(Up|Down)$/.test(key) === false) {
+    if (slip && Math.random() < 0.15 && /^Arrow(Up|Down)$/.test(key) === false) {
         await page.keyboard.down('ArrowDown'); await sleep(rand(80, 140)); await page.keyboard.up('ArrowDown');
         await sleep(rand(200, 500));
         await page.keyboard.down('ArrowUp'); await sleep(rand(80, 140)); await page.keyboard.up('ArrowUp');
@@ -55,29 +55,67 @@ async function nextTurn(owner, what) {
     throw new Error(what + ': no next turn; ' + JSON.stringify(st));
 }
 
-const inputActor = (p) => p.evaluate(() => (BattleManager._phase === 'input' && BattleManager.actor() ? BattleManager.actor().actorId() : 0));
+// A slip can open an empty Item or Skills list. The actor doesn't change
+// there, and pressing OK forever can look like a frozen fight after a drop.
+const command = (page, symbol) => page.evaluate((symbol) => {
+    const s = SceneManager._scene;
+    const actor = BattleManager.isInputting() && BattleManager.actor();
+    const menu = ['actorCommand', 'skill', 'item', 'actor', 'enemy', 'partyCommand'].find((name) => {
+        const w = s && s['_' + name + 'Window'];
+        return w && w.isOpenAndActive();
+    });
+    const w = menu && s['_' + menu + 'Window'];
+    return { battle: s instanceof Scene_Battle, phase: BattleManager._phase, actor: actor ? actor.actorId() : 0,
+        menu, at: w && w.index(), to: menu === 'actorCommand' ? w.findSymbol(symbol) : -1,
+        count: w && w.maxItems(), msg: $gameMessage.isBusy() };
+}, symbol);
+
+// One key at a time. Look again after it reaches the owner's game.
+async function moveTo(owner, who, st, slip = true) {
+    if (!st.menu) return sleep(300);
+    if (st.menu !== 'actorCommand') {
+        if (who !== owner) return human(who, 'Escape', false);
+        // A late local keyup can cancel twice, all the way to the party menu.
+        // Release in the game and look again after the repeat threshold.
+        await sleep(rand(250, 900));
+        return tapLocal(owner, 'Escape', true);
+    }
+    if (st.to < 0) throw new Error('missing battle command: ' + JSON.stringify(st));
+    await human(who, st.at === st.to ? 'KeyZ' : st.at < st.to ? 'ArrowDown' : 'ArrowUp', slip);
+}
 
 // One round: each player picks a move for their own character, at their
 // pace, until the round runs (or the fight is over).
-async function playTurn(owner, guest, guestActor, what) {
+async function playTurn(owner, guest, guestActor, what, checkSlip) {
     if (!(await nextTurn(owner, what))) return 'over';
     const seen = [];
+    let wrongMenu = !!checkSlip;
     for (let i = 0; i < 60; i++) {
-        const st = await owner.evaluate(() => ({ phase: BattleManager._phase, actor: BattleManager._phase === 'input' && BattleManager.actor() ? BattleManager.actor().actorId() : 0, battle: SceneManager._scene instanceof Scene_Battle, party: $gameParty._actors.join() }));
+        const st = await command(owner, wrongMenu ? 'item' : 'guard');
         if (!st.battle) return 'over';
-        if (seen.length && st.phase !== 'input') return 'ran';
+        if (seen.length && st.phase !== 'input') {
+            if (checkSlip) checkSlip('both players chose and the round ran after the slip', !wrongMenu && seen.includes(1) && seen.includes(guestActor));
+            return 'ran';
+        }
+        if (st.msg) { await human(owner, 'Enter'); continue; }
         if (!st.actor) { await sleep(300); continue; }
         seen.push(st.actor);
         const who = st.actor === guestActor ? guest : owner;
-        // Guard, so the fight lasts (an attack can take a head off at any health):
-        // the cursor is walked to it with the arrow keys, as a player does.
-        const nav = await owner.evaluate(() => { const w = SceneManager._scene._actorCommandWindow; return w && w.active ? { at: w.index(), to: w.findSymbol('guard') } : null; });
-        if (nav && nav.to >= 0) for (let k = 0; k < Math.abs(nav.to - nav.at); k++) await human(who, nav.to > nav.at ? 'ArrowDown' : 'ArrowUp');
-        for (let k = 0; k < 4 && await inputActor(owner) === st.actor; k++) await human(who, 'KeyZ');
-        await sleep(300);
+        // Deliberately go one past Guard after the drop. Use the ordinary
+        // recovery path, then guard so the fight lasts through every outage.
+        await moveTo(owner, who, st, !wrongMenu);
+        if (wrongMenu && st.menu === 'item') {
+            await owner.waitForFunction(() => SceneManager._scene._actorCommandWindow.isOpenAndActive(),
+                { timeout: 4000 }).catch(() => {});
+            const back = await command(owner, 'guard');
+            const ok = st.count === 0 && back.actor === st.actor && back.menu === 'actorCommand';
+            checkSlip('backed out of the empty Item list on the same turn', ok, JSON.stringify({ st, back }));
+            if (!ok) throw new Error('could not return to the command list');
+            wrongMenu = false;
+        } else await sleep(300);
     }
     const st = await owner.evaluate(() => ({ phase: BattleManager._phase, actor: BattleManager.actor() && BattleManager.actor().actorId(), party: $gameParty._actors.join(), turn: document.getElementById('coop-turn').textContent, guests: Coop.battle && Array.from(Coop.battle.guests.keys()), pending: Coop.battle && Coop.battle.pending.length }));
-    throw new Error(what + ': no round ran; chose for ' + seen.join(',') + '; now ' + JSON.stringify(st));
+    throw new Error(what + ': no round ran; saw ' + seen.join(',') + '; now ' + JSON.stringify(st) + ' ' + JSON.stringify(await command(owner, 'guard')));
 }
 
 const enemy = (p, name) => p.evaluate((name) => {
@@ -170,7 +208,7 @@ const enemy = (p, name) => p.evaluate((name) => {
         line.cut(); await sleep(12000); line.restore();
         await waitFor(b, () => Coop.connected && Coop.battle && !Coop.battle.lost, 40000, 'the friend back in the fight after the drop');
         check('a twelve-second drop: the friend gets back into the fight', true);
-        await playTurn(a, b, 3, 'turn 3 after a drop');
+        if (await playTurn(a, b, 3, 'turn 3 after a drop', check) !== 'ran') throw new Error('the fight ended before the post-drop round');
         // Each minimises the game for eight seconds (a look at Discord): the
         // host's fight goes on meanwhile, and the friend still sees it.
         const minimise = async (p, on) => {
@@ -206,23 +244,11 @@ const enemy = (p, name) => p.evaluate((name) => {
         await a.evaluate(() => { $gameActors.actor(3).setHp(55); for (const e of $gameTroop.members()) e.setHp(1); });
         let aimed = false;
         for (let n = 0; n < 40 && await a.evaluate(() => SceneManager._scene instanceof Scene_Battle && !!Coop.battle); n++) {
-            const st = await a.evaluate(() => ({
-                input: BattleManager._phase === 'input' && !!BattleManager.actor(),
-                actor: BattleManager._phase === 'input' && BattleManager.actor() ? BattleManager.actor().actorId() : 0,
-                enemy: !!(SceneManager._scene._enemyWindow && SceneManager._scene._enemyWindow.active),
-                msg: $gameMessage.isBusy(),
-            }));
+            const st = await command(a, 'attack');
             if (st.msg) { await human(a, 'Enter'); if (await b.evaluate(() => $gameMessage.isBusy())) await human(b, 'Enter'); continue; }
             const who = st.actor === 3 ? b : a;
-            if (st.enemy) { await human(who, 'KeyZ'); aimed = true; continue; }
-            if (st.input && st.actor) {
-                const nav = await a.evaluate(() => { const w = SceneManager._scene._actorCommandWindow; return w && w.active ? { at: w.index(), to: w.findSymbol('attack') } : null; });
-                if (nav && nav.to >= 0) {
-                    for (let k = 0; k < Math.abs(nav.to - nav.at); k++) await human(who, nav.to > nav.at ? 'ArrowDown' : 'ArrowUp');
-                    await human(who, 'KeyZ');
-                } else await sleep(400);
-                continue;
-            }
+            if (st.menu === 'enemy') { await human(who, 'KeyZ'); aimed = true; continue; }
+            if (st.actor) { await moveTo(a, who, st); continue; }
             // Attack is already chosen. A miss, or the guard acting on the way out, must not throw
             // away the outages above: he is finished here, and the engine's own victory text is what gets read.
             if (aimed) await a.evaluate(() => { $gameActors.actor(3).setHp(55); for (const e of $gameTroop.members()) if (e.isAlive()) e.addState(e.deathStateId()); });

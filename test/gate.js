@@ -12,8 +12,9 @@
 // A suite that fails and then passes three times alone is flaky: named, and it blocks
 // the release (his ruling 11/22). On a pass, test/out/gate.json names the commit;
 // tools/release.js ships only that commit.
-//   node test/gate.js              all seven (about half an hour; FH_TEST_JOBS=4 while he plays)
-//   node test/gate.js join badlink some of them (no gate.json is written)
+//   node test/gate.js              all seven, stop scheduling after a failure
+//   node test/gate.js --keep-going  collect failures across all modes
+//   node test/gate.js join badlink  diagnose selected modes (no gate.json is written)
 const { spawnSync, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -47,19 +48,24 @@ const MODES = {
     direct: { FH_TEST_LINE: '1' },
     join: { FH_TEST_RELAY: '1', FH_TEST_JOIN: '1', FH_TEST_LINE: '1' },
     badlink: { FH_TEST_RELAY: '1', FH_LAG: '80', FH_RATE: '500000', FH_TEST_LINE: '1' },
-    internet: { FH_TEST_RELAY: '1', FH_TEST_PUBLIC_RELAY: '1', FH_TEST_JOBS: '1', suites: ['humans', 'deckhost', 'lobby'] },
+    // The three suites have distinct ports and create independent public relay rooms.
+    // The single-request limit was for Quick Tunnels. Respect a lower FH_TEST_JOBS.
+    internet: { FH_TEST_RELAY: '1', FH_TEST_PUBLIC_RELAY: '1', suites: ['humans', 'deckhost', 'lobby'] },
 };
-const asked = process.argv.slice(2);
+const args = process.argv.slice(2);
+const asked = args.filter((m) => m !== '--keep-going');
 const modes = asked.length ? asked : Object.keys(MODES);
-for (const m of modes) if (!MODES[m]) throw new Error('no such mode: ' + m + ' (' + Object.keys(MODES).join(', ') + ')');
+for (const m of modes) if (!Object.hasOwn(MODES, m)) throw new Error('no such mode: ' + m + ' (' + Object.keys(MODES).join(', ') + ')');
+if (new Set(modes).size !== modes.length) throw new Error('Each gate mode may be requested only once');
 
 const git = (argv) => execFileSync('git', argv, { cwd: ROOT, encoding: 'utf8' }).trim();
 const commit = git(['rev-parse', 'HEAD']);
 const dirty = !!git(['status', '--porcelain']);
 
-// A full run is for a release: say now what tools/release.js would refuse after half an hour.
+// A full run is for a release: say now what tools/release.js would refuse at the end.
 // FH_GATE_ANYWAY=1 runs it all the same (nothing can ship from that run's commit as it stands).
 const full = modes.length === Object.keys(MODES).length;
+const bail = full && !args.includes('--keep-going');
 if (full && !process.env.FH_GATE_ANYWAY) {
     const version = require('../package.json').version;
     let last = '';
@@ -71,32 +77,43 @@ if (full && !process.env.FH_GATE_ANYWAY) {
 }
 
 const results = {};
+// An interrupted rerun must not leave an old release pass behind.
+if (full) fs.rmSync(path.join(OUT, 'gate.json'), { force: true });
 for (const mode of modes) {
     const logs = path.join(OUT, 'gate', mode);
     fs.rmSync(logs, { recursive: true, force: true });
+    fs.mkdirSync(logs, { recursive: true });
     const result = path.join(OUT, 'gate', mode + '.json');
     // Six at a time: a suite the full machine makes flaky is rerun alone, not the gate.
     const env = Object.assign({ FH_TEST_JOBS: '6' }, process.env, { FH_TEST_LOGS_DIR: logs, FH_TEST_RESULT: result });
     for (const k of ['FH_TEST_RELAY', 'FH_TEST_JOIN', 'FH_LAG', 'FH_RATE', 'FH_TEST_TUNNEL', 'FH_TEST_LINE', 'FH_TWINS_CHANGED', 'FH_SERVER',
-        'FH_TWIN', 'FH_TWINS_CLEAN_RUN', 'FH_TEST_PUBLIC_RELAY', 'FH_TEST_DEFAULT_RELAY', 'FH_RELAY_URL',
+        'FH_TWIN', 'FH_TWIN_SLOT', 'FH_TWINS_CLEAN_RUN', 'FH_TEST_BAIL', 'FH_TEST_PUBLIC_RELAY', 'FH_TEST_DEFAULT_RELAY', 'FH_RELAY_URL',
         'FH_TUNNEL_FAKE', 'FH_TUNNEL_FAKE_DROP', 'FH_QUICK_SERVICE', 'FH_NS', 'FH_DOH', 'FH_JOIN', 'FH_SETTINGS']) delete env[k];
     const { suites, runner, ...vars } = MODES[mode];
     Object.assign(env, vars);
+    if (bail) env.FH_TEST_BAIL = '1';
     // A result left over from an earlier run must never stand in for this one.
     fs.rmSync(result, { force: true });
     console.log(`\n=== ${mode}`);
     const ran = spawnSync(process.execPath, [path.join(__dirname, runner || 'run.js'), ...(suites || [])], { cwd: ROOT, env, stdio: 'inherit' });
     let r = null;
     try { r = JSON.parse(fs.readFileSync(result, 'utf8')); } catch (e) { /* no result: the run did not finish */ }
-    if (!r || !(r.suites > 0 || r.stood > 0)) r = { suites: 0, broken: ['(the run itself did not finish: exit ' + ran.status + ')'], flaky: [] };
+    if (!r || !Array.isArray(r.broken) || !Array.isArray(r.flaky) || !(r.suites > 0 || (mode === 'twins' && r.stood > 0))
+        || (modeOk(r) && (ran.status !== 0 || r.skipped))) {
+        r = { suites: 0, broken: ['(the run itself did not finish: exit ' + ran.status + ')'], flaky: [] };
+    }
     results[mode] = r;
-    if (mode === 'twins' && r.broken.length) { console.log('A fix is not caught by its test: the rest is not run.'); break; }
+    if (bail && !modeOk(r)) {
+        console.log('Release blocked in ' + mode + '. Use --keep-going for all diagnostics.');
+        break;
+    }
 }
 
 console.log('\n=== gate');
 let pass = true;
 for (const mode of modes) {
-    const r = results[mode] || { suites: 0, broken: ['(not run)'], flaky: [] };
+    const r = results[mode];
+    if (!r) { pass = false; console.log('SKIP ' + mode); continue; }
     const broken = r.broken || [];
     const flaky = r.flaky || [];
     const ok = modeOk(r);
@@ -106,7 +123,7 @@ for (const mode of modes) {
         : (broken.length
             ? 'broken: ' + (broken.join(' ') || '-') + (flaky.length ? '; ' + flakyReason({ m: r }) : '')
             : flakyReason({ m: r }));
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${mode.padEnd(8)} ${detail}  (logs: test/out/gate/${mode}/)`);
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${mode.padEnd(8)} ${detail}${r.skipped ? ', ' + r.skipped + ' skipped' : ''}  (logs: test/out/gate/${mode}/)`);
 }
 // The tree must be the same commit, unchanged, from the first suite to the last.
 const same = git(['rev-parse', 'HEAD']) === commit && !git(['status', '--porcelain']);

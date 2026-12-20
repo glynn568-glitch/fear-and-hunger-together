@@ -85,7 +85,7 @@ async fn fetch_cloudflared() -> Result<PathBuf, String> {
         "https://github.com/cloudflare/cloudflared/releases/download/{}/{}",
         CF_VERSION, file
     );
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http()
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
@@ -572,7 +572,7 @@ async fn publication_confirmed(dns: DnsAnswer, registered: bool, slow: bool, tar
         _ => {}
     }
     let url = format!("{}/coop/hello", target_url.trim_end_matches('/'));
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = crate::tls::http()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -619,7 +619,7 @@ async fn run_doh_watch(
     on_ready: Arc<dyn Fn() + Send + Sync>,
 ) {
     let doh = env::var("FH_DOH").unwrap_or_else(|_| "https://cloudflare-dns.com/dns-query".to_string());
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().ok();
+    let client = crate::tls::http().timeout(Duration::from_secs(5)).build().ok();
     let mut failures = 0u32;
     loop {
         if round_ref.load(Ordering::Relaxed) != round || url_ref.lock().unwrap().is_empty() {

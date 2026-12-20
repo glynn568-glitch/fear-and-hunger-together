@@ -10,7 +10,7 @@
 // stands and what it shows at each quiet moment: spec/floors/TraceFloors.tla checks the run.
 const fs = require('fs');
 const path = require('path');
-const { twoPlayers, checker, sleep, waitFor } = require('./common');
+const { twoPlayers, checker, sleep, waitFor, pauseWalkEncounters } = require('./common');
 
 const HOUNDS = [102, 113, 114]; // Map074 Fortress: hound1, hound2, hound3
 const COMING = 1781, TIMER = 211;
@@ -152,10 +152,36 @@ const TRACE = path.join(__dirname, 'out', 'floors-trace.live.ndjson');
         const before = await look(a);
         check('no hounds before anyone hears them', before.every((h) => !h.image && h.trigger === null), JSON.stringify(before));
 
+        // Exercise the remote walk setup on a detached hound before the
+        // real hunt. A live hound can already be in combat when we check it.
+        const probe = await a.evaluateHandle((id) => [new Game_Event($gameMap.mapId(), id)], HOUNDS[2]);
+        await a.evaluate(pauseWalkEncounters, probe);
+        await a.evaluate(([h]) => {
+            h._pageIndex = h.event().pages.findIndex((p) => p.moveType === 2);
+            h.setupPage();
+            h.attempts = 0;
+            h.moveTypeTowardPlayer = function () { this.attempts++; };
+        }, probe);
+        // Only an eligible movement tick can prove that the pause worked.
+        await waitFor(a, ([h]) => {
+            h._stopCount = h.stopCountThreshold() + 1;
+            h.updateSelfMovement();
+            h.paused = h.attempts;
+            Game_Event.prototype.updateSelfMovement.call(h);
+            return h.attempts > h.paused;
+        }, 5000, 'normal hound chase on the detached event', probe);
+        const chase = await a.evaluate(([h]) => ({ paused: h.paused, normal: h.attempts - h.paused }), probe);
+        await probe.dispose();
+        check('walk test keeps a newly active hound still after its page refresh',
+            chase.paused === 0 && chase.normal === 1, JSON.stringify(chase));
+
         // B has been here longest: one tick short of "The hounds are coming!".
         await b.evaluate((t) => { $gameVariables.setValue(t, 249); }, TIMER);
         await waitFor(b, (c) => $gameSwitches.value(c), 15000, 'B hears the hounds', COMING);
-        await waitFor(a, (c) => $gameSwitches.value(c), 5000, 'A hears them too', COMING).catch(() => {});
+        // Receiving the switch requests a map refresh. The event pages still
+        // show the old state until the receiving game runs that refresh.
+        await waitFor(a, (c, ids) => $gameSwitches.value(c) && ids.every((id) => $gameMap.event(id).page()),
+            5000, 'A receives the switch and refreshes all three hound pages', COMING, HOUNDS);
         const out = await look(a);
         check('the hounds are out on A\'s screen too, ready to fight', out.every((h) => /moonless/.test(h.image) && h.trigger === 2), JSON.stringify(out));
 

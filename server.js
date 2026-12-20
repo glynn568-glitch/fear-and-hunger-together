@@ -6,6 +6,7 @@ const path = require('path');
 const os = require('os');
 const zlib = require('zlib');
 const { WebSocketServer, WebSocket } = require('ws');
+require('./tools/system-ca'); // before any secure connection is made
 
 const paths = require('./tools/paths');
 if (!process.env.FH_SAVES && !process.env.FH_DATA) {
@@ -574,13 +575,34 @@ function reconnectPages() {
 }
 
 // Asks the link's server (or checks a room code against the relay) before switching over to it.
+// A refused certificate is not a dead line: say what it is (12/18: a player read "certificate
+// mismatch" from something on their PC while the game said to check the internet). Same words
+// as native/src/server.rs tls_why.
+function tlsWhy(cause) {
+    const c = String(cause || '');
+    if (/CERT_NOT_YET_VALID|CERT_HAS_EXPIRED/.test(c)) return 'The relay\'s certificate looks out of date to this PC. Check that this PC\'s date and time are right.';
+    if (/CERT|SELF_SIGNED|UNABLE_TO_(GET|VERIFY)|ALTNAME|certificate/i.test(c)) {
+        return 'Something on this PC or network (often antivirus web protection or a school or office filter) is intercepting the secure connection to the relay. Allow Fear & Hunger Together in it, or ask the host for a Cloudflare link.';
+    }
+    return '';
+}
+
 async function probeHost(j) {
     if (j.kind === 'code') {
         let res;
-        try {
-            res = await fetch(j.httpOrigin + '/probe/' + j.code, { signal: AbortSignal.timeout(10000), redirect: 'error' });
-        } catch (e) {
-            return 'Cannot reach the relay server. Check your internet connection.';
+        // Once more on a reset socket: fetch keeps the last probe's connection, and a minute later
+        // (a second try at a code) the relay has closed it (12/18, test/intercept.js: ECONNRESET).
+        for (let attempt = 0; ; attempt++) {
+            try {
+                res = await fetch(j.httpOrigin + '/probe/' + j.code, { signal: AbortSignal.timeout(10000), redirect: 'error' });
+                break;
+            } catch (e) {
+                const cause = (e && e.cause && (e.cause.code || e.cause.message)) || (e && e.message) || '';
+                if (attempt === 0 && /ECONNRESET|EPIPE|UND_ERR_SOCKET|other side closed/.test(cause)) continue;
+                const safeCause = String(cause).split(j.code).join('(code)');
+                console.log('relay probe failed: ' + safeCause);
+                return tlsWhy(cause) || 'Cannot reach the relay server. Check your internet connection.';
+            }
         }
         if (res.status === 404) return 'Nobody is hosting with that code. Check the code or ask your friend.';
         if (!res.ok) return 'Cannot reach that room code right now.';

@@ -45,6 +45,109 @@ const install = require('./helpers');
     }
     try {
         const run = await b.evaluate(() => Coop.world.runId);
+        // A partner can be sent home from a perfectly safe map. Both launchers try
+        // parkNow() first and can close the page before compression finishes.
+        const direct = await b.evaluate(() => {
+            const send = Coop.send;
+            let plain = 0;
+            Coop.send = function (msg) {
+                if (msg.t === 'park' && msg.blob && !msg.gz) plain = msg.n;
+                return send.apply(this, arguments);
+            };
+            try { return { n: Coop.parkNow(), plain }; }
+            finally { Coop.send = send; }
+        });
+        check('an explicit checkpoint leaves before the caller can close the page', direct.n > 0 && direct.plain === direct.n);
+        await waitFor(b, (n) => Coop._parkAck === n, 15000, 'immediate checkpoint on disk', direct.n);
+
+        // Delay only the last step of compression. Let the same player enter the same
+        // run with a new socket and no newer checkpoint to hide a stale delivery.
+        const oldId = await b.evaluate(() => {
+            const read = FileReader.prototype.readAsDataURL, send = Coop.send;
+            const probe = window.parkProbe = { sent: [], restore() { Coop.send = send; } };
+            Coop.send = function (msg) {
+                if (msg.t === 'park') probe.sent.push({ n: msg.n, compressed: !!msg.gz, part: msg.part,
+                    length: (msg.gz || '').length, more: msg.more });
+                return send.apply(this, arguments);
+            };
+            FileReader.prototype.readAsDataURL = function (blob) {
+                FileReader.prototype.readAsDataURL = read;
+                probe.n = Coop._parkWait;
+                probe.release = () => new Promise((resolve, reject) => {
+                    this.addEventListener('loadend', () => setTimeout(resolve, 0), { once: true });
+                    this.addEventListener('error', reject, { once: true });
+                    read.call(this, blob);
+                });
+            };
+            Coop.parkSoon();
+            return Coop.id;
+        });
+        await waitFor(b, () => !!window.parkProbe.release, 10000, 'routine compression started');
+        await b.evaluate(() => Coop._ws.close());
+        await waitFor(b, (id, r) => Coop.connected && Coop.id !== id && Coop.world.live && Coop.world.runId === r,
+            30000, 'same run on a new connection', oldId, run);
+        const current = await b.evaluate(() => Coop.id);
+        await waitFor(a, (id, prev) => !Coop.peers.has(prev) && Coop.peers.get(id)?.name === 'Bo',
+            15000, 'host sees replacement connection', current, oldId);
+        const stale = await b.evaluate(async () => {
+            const p = window.parkProbe;
+            await p.release();
+            return { unchanged: p.n === Coop._parkWait, sent: p.sent.some((m) => m.n === p.n) };
+        });
+        check('rejoining the same run discards compression from the old connection', stale.unchanged && !stale.sent);
+        await b.evaluate(() => Coop.parkSoon());
+        await waitFor(b, () => window.parkProbe.sent.some((m) => m.n > window.parkProbe.n && m.compressed && Coop._parkAck === m.n),
+            15000, 'new compressed checkpoint acknowledged');
+        check('a fresh compressed checkpoint reaches disk after reconnect', JSON.parse(fs.readFileSync(park, 'utf8')).runId === run);
+        const pieces = await b.evaluate(() => window.parkProbe.sent.filter((m) => m.n === Coop._parkAck));
+        check('the compressed checkpoint used ordered pieces of at most 12 KiB', pieces.length > 1 &&
+            pieces.every((m, i) => m.part === 12288 * i && m.length > 0 && m.length <= 12288 && m.more === (i + 1 < pieces.length)));
+
+        // Withhold permission for the next piece. An exit must not wait for it.
+        await b.evaluate(() => {
+            const p = window.parkProbe, receive = Coop._receive;
+            Coop._receive = function (msg) {
+                if (msg.t !== 'parknext') return receive.apply(this, arguments);
+                Coop._receive = receive;
+                p.held = msg;
+            };
+            Coop.parkSoon();
+        });
+        await waitFor(b, () => !!window.parkProbe.held, 15000, 'first piece received');
+        const exit = await b.evaluate(() => {
+            const p = window.parkProbe, held = p.held;
+            Coop._receive({ ...held, part: held.part + 4 });
+            const waiting = Coop._parkAck < held.n && p.sent.filter((m) => m.n === held.n).length === 1;
+            const id = Coop.parkNow();
+            Coop._receive(held);
+            return { id, waiting, stopped: p.sent.filter((m) => m.n === held.n).length === 1,
+                immediate: p.sent.some((m) => m.n === id && !m.compressed) };
+        });
+        check('a partial upload yields to an immediate exit and ignores a late continuation',
+            exit.waiting && exit.stopped && exit.immediate, JSON.stringify(exit));
+        await waitFor(b, (id) => Coop._parkAck === id, 15000, 'exit supersedes the unfinished checkpoint', exit.id);
+        const beforeFailure = await b.evaluate(() => {
+            const Stream = window.CompressionStream;
+            window.CompressionStream = function () {
+                window.CompressionStream = Stream;
+                throw new Error('compression unavailable');
+            };
+            Coop.parkSoon();
+            return Coop._parkWait;
+        });
+        try {
+            await waitFor(b, (n) => window.parkProbe.sent.some((m) => m.n > n && !m.compressed && Coop._parkAck === m.n),
+                15000, 'plain checkpoint after compression failure', beforeFailure);
+        } catch (e) {
+            check('a broken compressor still sends a plain checkpoint', false, e.message);
+            throw e;
+        }
+        check('a broken compressor falls back to a plain checkpoint without losing the map', await b.evaluate(() => {
+            window.parkProbe.restore();
+            delete window.parkProbe;
+            return T.onMap() && Coop.world.live;
+        }));
+
         const first = await bed(b, 1, 11);
         const second = await bed(b, 1, 22);
         const last = await bed(b, 1, 33);

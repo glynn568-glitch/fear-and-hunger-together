@@ -588,7 +588,7 @@ pub fn kill_hermes(server_port: u16) {
 // --- Model catalog, listing, and verification --------------------------------
 
 fn http_client(timeout_ms: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::tls::http()
         .timeout(Duration::from_millis(timeout_ms))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())

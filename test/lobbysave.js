@@ -81,11 +81,21 @@ const PORT = 8542;
             await b.evaluate(() => document.querySelector('#coop-lobby .coop-card[data-char="662"] button')?.dataset.cardAct === 'own'));
         await b.click('#coop-lobby .coop-card[data-char="662"] .card-name');
         await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled');
+        // The host can enable Start before the joiner's copy of the same update arrives.
+        // Wait for the room's reply on Bo's PC, then check the rendered card separately.
+        await waitFor(b, (id) => Coop.lobby.run?.runId === id && Coop.lobby.rows[Coop.id]?.ready,
+            10000, 'Bo receives confirmation of the save', runId);
+        const choice = await b.evaluate(() => {
+            const row = Coop.lobby.rows[Coop.id];
+            return { pick: row.pick, has: row.has, slot: Coop.lobby.mine?.slot };
+        });
         check('the card itself defaults to the matching save instead of starting over',
-            await b.evaluate(() => !Coop.lobby.rows[Coop.id].pick && Coop.lobby.mine.slot === 1));
-        if (await b.evaluate(() => !!Coop.lobby.rows[Coop.id].pick)) await clickCard(b, 'own', 662);
+            !choice.pick && choice.has === 662 && choice.slot === 1, JSON.stringify(choice));
+        if (choice.pick) await clickCard(b, 'own', 662);
         const confirmed = (await lobbyState(b)).cards.find((c) => c.char === 662);
-        check('Ready appears on the confirmed save with its slot', /Ready/.test(confirmed.badge) && /Slot 1/.test(confirmed.badge), confirmed.badge);
+        check('Ready appears on the confirmed save with its slot',
+            confirmed?.mine && /^Ready · /.test(confirmed.badge) && /Slot 1$/.test(confirmed.badge) &&
+            confirmed.acts.some((x) => x.act === 'own' && x.slot === '1' && x.big), JSON.stringify(confirmed));
         check('chosen', !(await lobbyState(a)).startDisabled && await hudIs(a, /Bo D'arce/), await hud(a));
         await clickLobby(a, '[data-do=start]');
         const live = () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring() && SceneManager._scene.isActive();
@@ -199,11 +209,69 @@ const PORT = 8542;
         await waitFor(a, () => { const s = document.querySelector('#coop-lobby [data-do=start]'); return s && !s.disabled; }, 10000, 'Start enabled after confirm');
         await waitFor(b, () => !!(Coop.lobby.rows[Coop.id] || {}).ready, 10000, 'Bo sees D\'arce ready');
         check('brought: card shows D\'arce ready, and the host can start', (await lobbyState(b)).cards.find((c) => c.char === 662).mine && !(await lobbyState(a)).startDisabled && await hudIs(a, /Bo D'arce/), JSON.stringify(await lobbyState(b)));
+        // The room lists the players it called before it tells them to start.
+        // Hold go and the messages behind it in wire order. The guest's page
+        // stalls through the opening, so it also stops reporting title frames.
+        await clickLobby(b, '[data-do=together]');
+        for (const p of pages) await p.evaluate(() => {
+            const receive = Coop._receive, report = Coop.reportPresence;
+            const pending = window.heldStart = [];
+            Coop._receive = function (msg) {
+                if (!pending.length && msg.t !== 'go') return receive.call(this, msg);
+                if (!pending.length && Coop.id !== Coop.lobby.host) Coop.reportPresence = () => {};
+                pending.push(msg);
+            };
+            window.releaseStart = () => {
+                Coop._receive = receive;
+                Coop.reportPresence = report;
+                delete window.releaseStart;
+                delete window.heldStart;
+                for (const m of pending) receive.call(Coop, m);
+            };
+        });
         await clickLobby(a, '[data-do=start]');
+        for (const p of pages) await waitFor(p, () => window.heldStart.length && Coop.lobby.line.includes(Coop.id) && !Coop.lobby.isOpen(),
+            10000, 'called and waiting for the start command');
+        const guest = await b.evaluate(() => {
+            const open = Coop.together.isOpen();
+            Coop.together.close();
+            const w = SceneManager._scene._commandWindow;
+            return { open, active: w.active, visible: w.visible };
+        });
+        check('closing Together during Start leaves the guest title menu disabled',
+            guest.open && !guest.active && !guest.visible, JSON.stringify(guest));
+        const menu = await a.evaluate(() => {
+            const w = SceneManager._scene._commandWindow;
+            return { visible: w.visible, active: w.active, command: w.currentSymbol() };
+        });
+        await key(a, 'Enter');
+        const beforeGo = await a.evaluate(() => ({
+            scene: SceneManager._scene.constructor.name,
+            title: SceneManager._scene instanceof Scene_Title && !SceneManager.isSceneChanging(),
+        }));
+        check('Confirm between Start and the opening cannot choose Continue', !menu.visible && !menu.active && beforeGo.title,
+            JSON.stringify({ menu, beforeGo }));
+        await a.evaluate(() => window.releaseStart());
         const ann4 = (await playIn([a], 300000))[0];
+        await waitFor(b, () => window.heldStart.some((m) => m.t === 'lobby' && m.founded && m.line.includes(Coop.id)),
+            10000, 'the new run arrived while the guest was still called');
+        await b.evaluate(() => {
+            const load = DataManager.loadGame;
+            DataManager.loadGame = function (slot) {
+                DataManager.loadGame = load;
+                window.importedSlot = slot;
+                return load.apply(this, arguments);
+            };
+            window.releaseStart();
+        });
+        await waitFor(b, () => !!window.importedSlot || (Coop.lobby.isOpen() && !Coop.lobby.going), 15000, 'guest load decision');
+        const slot4 = await b.evaluate(() => window.importedSlot || 0);
+        check('the delayed guest loads the confirmed slot after the new run arrives', slot4 === saved4.slot, JSON.stringify({ slot4, saved4 }));
+        if (!slot4) throw new Error('The guest returned to the title without loading a save');
         const bo4 = await waitFor(b, () => SceneManager._scene instanceof Scene_Map && Coop.world.live && !$gamePlayer.isTransferring(), 60000, 'Bo in').then(() => true, () => false);
         const runA = await a.evaluate(() => Coop.world.runId);
-        const wb4 = await who(b);
+        const wa4 = await who(a), wb4 = await who(b);
+        check('the host entered as the character chosen for the new run', wa4.is.join() === '661', JSON.stringify(wa4));
         check('the host starts a new run, and the friend comes in as the save of the other run', ann4 && bo4 && runA && runA !== saved4.runId
             && (await b.evaluate(() => Coop.world.runId)) === runA && wb4.is.join() === '662', JSON.stringify({ ann4, bo4, runA, saved4, wb4 }));
         const kept4 = await b.evaluate(() => ({ level: $gameParty.leader().level, items: Object.keys($gameParty._items).length }));

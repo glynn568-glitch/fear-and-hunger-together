@@ -440,7 +440,8 @@
         if (document.activeElement) document.activeElement.blur();
         Input.clear();
         const scene = SceneManager._scene;
-        if (scene instanceof Scene_Title && scene._commandWindow && !(Coop.lobby && Coop.lobby.isOpen && Coop.lobby.isOpen())) scene._commandWindow.activate();
+        const menu = scene instanceof Scene_Title && scene._commandWindow;
+        if (menu && menu.visible && !(Coop.lobby && Coop.lobby.isOpen && Coop.lobby.isOpen())) menu.activate();
     }
     Coop.together = { open, close, isOpen: () => box.classList.contains('open'), act, lobbyReady, writeClipboard };
 

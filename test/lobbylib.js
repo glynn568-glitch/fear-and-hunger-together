@@ -170,7 +170,11 @@ async function playIn(pages, ms, pad) {
                 const w = s instanceof Scene_Name ? s._inputWindow : null;
                 // The picker held to the lobby's pick takes it by itself: nothing is pressed there (11/22).
                 const held = !!(Coop.lobby && Coop.lobby.locked && window.$gameMap && $gameMap.mapId() === 10 && $gameSwitches.value(296) && !$gameSwitches.value(214));
-                return { live: Coop.world.live && s instanceof Scene_Map && !!$gameSwitches.value(79), held, nameOn: !!(w && w.active), at: w ? w.index() : -1 };
+                // The game ends the opening before the room replies. Both players
+                // can be on the same tile, where Confirm opens the partner menu.
+                const started = s instanceof Scene_Map && !!$gameSwitches.value(79);
+                return { live: started && Coop.world.live, held: held || started,
+                    nameOn: !!(w && w.active), at: w ? w.index() : -1 };
             });
             if (st.live) { done[i] = true; continue; }
             if (st.held) continue;

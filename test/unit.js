@@ -1,6 +1,16 @@
 // Fast unit tests for fh-coop v2 core modules (no browser needed).
 // Run with: node --test test/unit.js
-const test = require('node:test');
+const nodeTest = require('node:test');
+// The pass and FAIL lines test/twins.js and run.js read (node:test's own marks are not those).
+let declared = 0, passed = 0;
+const test = (name, fn) => {
+    declared++;
+    return nodeTest(name, async (t) => {
+        try { await fn(t); } catch (e) { console.log('FAIL ' + name + ': ' + String(e && e.message || e).split('\n')[0]); throw e; }
+        passed++;
+    });
+};
+process.on('exit', () => { if (!process.exitCode && declared && passed === declared) console.log(`all ${passed} passed`); });
 const assert = require('node:assert/strict');
 const EventEmitter = require('node:events');
 const fs = require('node:fs');
@@ -360,6 +370,44 @@ test('room.js lobby claim, world?, ONCE dedupe, savepoint/savefail, park/park!, 
         const blob = JSON.stringify(state);
         wsJoiner.pushJson({ t: 'park', runId, blob, n: 3 });
         assert.equal(wsJoiner.last('parkok').n, 3);
+        // parkGz: the same checkpoint gzipped in base64 is stored as the plain blob; garbage is refused.
+        assert.equal(wsJoiner.last('hello').parkGz, true);
+        wsJoiner.pushJson({ t: 'park', runId, gz: require('zlib').gzipSync(blob).toString('base64'), n: 4 });
+        assert.equal(wsJoiner.last('parkok').n, 4);
+        assert.equal(JSON.parse(fs.readFileSync(room.parkFile('Bo'), 'utf8')).blob, blob);
+        wsJoiner.pushJson({ t: 'park', runId, gz: Buffer.from('not gzip').toString('base64'), n: 5 });
+        assert.equal(wsJoiner.last('parkno').why, 'incomplete checkpoint');
+        // Keep the last durable checkpoint until the exact tail arrives. A plain
+        // send-home in the middle must win even if the old tail is replayed.
+        assert.equal(wsJoiner.last('hello').parkParts, true);
+        const longer = JSON.stringify({ ...state, extra: 'x'.repeat(15000) });
+        const packed = require('zlib').gzipSync(longer, { level: 0 }).toString('base64');
+        const part = 12 * 1024, first = { t: 'park', runId, part: 0, more: true, gz: packed.slice(0, part) };
+        const last = { t: 'park', runId, part, more: false, gz: packed.slice(part) };
+        const disk = () => fs.readFileSync(room.parkFile('Bo'), 'utf8');
+        const previous = disk();
+        wsJoiner.pushJson({ ...first, n: 6 });
+        assert.equal(wsJoiner.last('parknext').part, part);
+        assert.equal(wsJoiner.last('parknext').n, 6);
+        assert.equal(wsJoiner.last('parkok').n, 4);
+        assert.equal(disk(), previous);
+        wsJoiner.pushJson({ ...last, n: 6 });
+        assert.equal(wsJoiner.last('parkok').n, 6);
+        assert.equal(JSON.parse(disk()).blob, longer);
+        const intact = disk();
+        for (const bad of [{ n: 9 }, { part: part + 4 }, { runId: 'wrong' }, { gz: 'x'.repeat(part + 1) }]) {
+            wsJoiner.pushJson({ ...first, n: 7 });
+            const refused = wsJoiner.all('parkno').length;
+            wsJoiner.pushJson({ ...last, n: 7, ...bad });
+            assert.equal(wsJoiner.all('parkno').length, refused + 1);
+            assert.equal(disk(), intact);
+        }
+        wsJoiner.pushJson({ ...first, n: 10 });
+        wsJoiner.pushJson({ t: 'park', runId, blob, n: 11 });
+        wsJoiner.pushJson({ ...last, n: 10 });
+        assert.equal(wsJoiner.last('parkok').n, 11);
+        assert.equal(JSON.parse(disk()).blob, blob);
+        wsJoiner.pushJson({ ...first, n: 12 });
         wsJoiner.pushJson({ t: 'park!' });
         assert.equal(wsJoiner.last('parkdata').blob, null);
         wsJoiner.close();
@@ -537,6 +585,46 @@ test('room.js hello advertises mcast and onBinary fans out kind=3 multicast fram
         room.onBinary(room.peers.get(2), Buffer.from([2, 3, 0x11, 0x22]));
         assert.equal(ws3.sent.length, before3 + 2);
         assert.deepEqual(Array.from(ws3.sent[ws3.sent.length - 1]), [2, 2, 0x11, 0x22]);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('tools/system-ca.js loads system roots cleanly', () => {
+    const tls = require('node:tls');
+    const mod = freshRequire('tools/system-ca.js');
+    const ok = mod.trustSystem();
+    assert.equal(typeof ok, 'boolean');
+    if (typeof tls.getCACertificates === 'function' && typeof tls.setDefaultCACertificates === 'function' && tls.getCACertificates('system').length > 0) {
+        assert.equal(ok, true);
+    }
+});
+
+test('older Linux Node gets the installed roots at startup and preserves explicit extra roots', () => {
+    const { linuxBundle } = require('../tools/system-ca');
+    const file = '/etc/pki/tls/certs/ca-bundle.crt';
+    const exists = (p) => p === file;
+    assert.equal(linuxBundle('linux', false, '', exists), file);
+    assert.equal(linuxBundle('linux', false, '', () => false), '');
+    assert.equal(linuxBundle('linux', true, '', exists), '');
+    assert.equal(linuxBundle('linux', false, '/etc/custom.pem', exists), '');
+    assert.equal(linuxBundle('darwin', false, '', exists), '');
+});
+
+test('cloud staging refuses unaudited paths and bytes from a different build', () => {
+    const { verifyCloudExe } = require('../tools/package');
+    const tmp = makeTempDir('artifact');
+    try {
+        const top = 'FearAndHunger-Together', file = path.join(tmp, top, 'Fear & Hunger Together.exe');
+        const archive = path.join(tmp, 'candidate.zip');
+        fs.mkdirSync(path.dirname(file));
+        fs.writeFileSync(file, Buffer.from([77, 90, 0, 128, 255]));
+        require('child_process').execFileSync('tar', ['-a', '-cf', archive, top], { cwd: tmp });
+        verifyCloudExe(file, archive);
+        fs.appendFileSync(file, 'other build');
+        assert.throws(() => verifyCloudExe(file, archive), /differs from the Windows ZIP/);
+        fs.appendFileSync(file, ROOT);
+        assert.throws(() => verifyCloudExe(file, archive), /failed binary audit/);
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }

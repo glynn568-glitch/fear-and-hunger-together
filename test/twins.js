@@ -16,10 +16,52 @@ const OUT = path.join(__dirname, 'out', 'twins');
 
 // file: relative to the repo. find must occur exactly once in it.
 const TWINS = {
+    'rejected-name': {
+        why: 'Leave retried a refused name in the local room and selected it for saves.',
+        suite: 'v2-e2e', file: 'client/net.js',
+        find: "if (!Coop.name) rememberName('');", put: 'rememberName(Coop.name);',
+    },
     'premature-ready': {
         why: 'A save suggested by the lobby used to say Ready before its owner accepted it.',
         suite: 'lobbysave', file: 'client/lobby.js',
         find: "if (!isHost() && me.ready) badge =", put: "if (!isHost() && (me.ready || L.mine)) badge =",
+    },
+    'missing-save-ready': {
+        why: 'The host could start, but the guest never saw Ready on the confirmed save.',
+        suite: 'lobbysave', file: 'client/lobby.js',
+        find: "if (!isHost() && me.ready) badge = 'Ready · ' + badge;", put: '',
+    },
+    'continue-during-start': {
+        why: 'Enter chose Continue between the lobby calling the host and the start command arriving.',
+        suite: 'lobbysave', file: 'client/lobby.js', rests: ['client/together.js'],
+        find: 'if (wantLobby || called) {', put: 'if (wantLobby || L.going) {',
+    },
+    'hidden-title-active': {
+        why: 'Closing Together while waiting for the start command reactivated the hidden title menu.',
+        suite: 'lobbysave', file: 'client/together.js', rests: ['client/lobby.js'],
+        find: 'if (menu && menu.visible && !(Coop.lobby', put: 'if (menu && !(Coop.lobby',
+    },
+    'lost-import-on-start': {
+        why: 'A new run arrived before the next title update and replaced the save the guest had confirmed.',
+        suite: 'lobbysave', file: 'client/lobby.js',
+        find: 'const { pick, slot } = pendingStart;', put: 'const { pick } = pendingStart; const slot = L.mine && L.mine.slot;',
+    },
+    'scroll-missed-backspace': {
+        why: 'A fixed delay released Backspace between game polls, leaving the first letter of the prompt in the verse.',
+        suite: 'scroll', file: 'test/scroll.js',
+        find: 'try { await sampled(); } finally { await a.keyboard.up(k); }',
+        put: 'try { await sleep(90); } finally { await a.keyboard.up(k); }',
+    },
+    'scroll-held-right': {
+        why: 'The driver released Right after key repeat and typed the next column for the whole verse.',
+        suite: 'scroll', file: 'test/scroll.js',
+        find: 'await a.evaluate((button) => window.startTap(button, 7), i);',
+        put: 'await a.evaluate((button, late) => window.startTap(button, late ? Input.keyRepeatWait + 1 : 7), i, delayed);',
+    },
+    'confirm-while-joining': {
+        why: 'The guest kept pressing Enter after the opening. A world reply in that frame opened the partner menu and blocked walking.',
+        suite: 'v2-e2e', file: 'test/lobbylib.js',
+        find: 'held: held || started,', put: 'held,',
     },
     'distant-invite-error': {
         why: 'An unused code left the error below unrelated controls on short screens.',
@@ -104,6 +146,56 @@ const TWINS = {
         suite: 'recall', file: 'room.js', rests: ['native/src/room.rs'],
         find: '        if (now && now.live && this._recall) this.maybeRecall();', put: '',
     },
+    'park-single-burst': {
+        why: 'A whole compressed save still stalled controls on a lossy relay connection.',
+        suite: 'recovery', file: 'client/recover.js', rests: ['client/net.js', 'test/farfriend.js'],
+        find: 'if (Coop.parkParts && body.gz && body.gz.length > PART)', put: 'if (false)',
+    },
+    'park-late-piece': {
+        why: 'A delayed request for more bytes resumed a superseded upload after an exit save.',
+        suite: 'recovery', file: 'client/recover.js',
+        find: '        upload = null;\n        if (anyway === true)', put: '        if (anyway === true)',
+    },
+    'park-wrong-piece': {
+        why: 'The host accepted a tail from a different upload or offset.',
+        suite: 'unit', file: 'room.js', rests: ['native/src/room.rs'],
+        find: 'if (part && (!pending || pending.n !== n || pending.gz.length !== part))', put: 'if (part && !pending)',
+    },
+    'park-stale-tail': {
+        why: 'An unfinished upload on the host could overwrite an intervening explicit save.',
+        suite: 'unit', file: 'room.js', rests: ['native/src/room.rs'],
+        find: '                peer.parkUpload = null;\n                blob = parkBlob(msg);', put: '                blob = parkBlob(msg);',
+    },
+    'park-late-exit': {
+        why: 'Both launchers can close a living partner on a safe map before compression finishes.',
+        suite: 'recovery', file: 'client/recover.js', rests: ['tools/bot.js', 'native/src/cdp.rs'],
+        find: 'return park(anyway, false);', put: 'return park(anyway, !anyway);',
+    },
+    'park-old-entry': {
+        why: 'A checkpoint prepared on the old connection went out after a same-run reconnect.',
+        suite: 'recovery', file: 'client/recover.js',
+        find: 'entry !== started || ', put: '',
+    },
+    'park-compressor-throws': {
+        why: 'A synchronous compression failure escaped the fallback and interrupted map updates.',
+        suite: 'recovery', file: 'client/recover.js',
+        find: 'async function gzip64(text)', put: 'function gzip64(text)',
+    },
+    'old-node-roots': {
+        why: 'Linux with Node 18 installed never saw the system certificate bundle.',
+        suite: 'unit', file: 'tools/system-ca.js', rests: ['play.sh'],
+        find: "if (platform !== 'linux' || trusted || extra)", put: "if (true)",
+    },
+    'cloud-other-build': {
+        why: 'A local rebuild replaced the executable that had passed packaging.',
+        suite: 'unit', file: 'tools/package.js', rests: ['test/cloudcheck.js', 'test/remote.js'],
+        find: 'if (!packaged.equals(fs.readFileSync(exePath)))', put: 'if (false)',
+    },
+    'cloud-local-path': {
+        why: 'The private test upload could contain a local build path.',
+        suite: 'unit', file: 'tools/package.js', rests: ['test/cloudcheck.js'],
+        find: '    auditExe(exePath);', put: '',
+    },
     'park-serialization': {
         why: 'A broken serializer must not take the map update down with it.',
         suite: 'recovery', file: 'client/recover.js',
@@ -123,7 +215,12 @@ const TWINS = {
     'park-incomplete': {
         why: 'A partial state from the game must not replace the last usable checkpoint.',
         suite: 'recovery', file: 'room.js', rests: ['native/src/room.rs'],
-        find: " || !validCheckpoint(msg.blob, msg.runId)", put: "",
+        find: " || !validCheckpoint(blob, msg.runId)", put: "",
+    },
+    'park-gz-ignored': {
+        why: 'A far player\'s half-minute checkpoint, sent gzipped, was not unpacked: no recovery after a drop.',
+        suite: 'unit', file: 'room.js', rests: ['native/src/room.rs'],
+        find: "    if (typeof msg.gz !== 'string' || msg.gz.length > PARK_MAX) return null;", put: "    return null;",
     },
     'park-handoff': {
         why: 'Closing the tab during checkpoint delivery consumed the only copy.',
@@ -273,6 +370,12 @@ const TWINS = {
         find: " + matching + acts + ",
         put: " + acts + matching + ",
     },
+    'pad-missed-a': {
+        why: 'A short simulated A press ended before the title lobby sampled the controller.',
+        suite: 'pad', file: 'test/pad.js',
+        find: 'try { await sampled(start); } finally {',
+        put: 'try { await sleep(150); } finally {',
+    },
     'pad-card-focus': {
         why: 'Redrawing a confirmation lost the focused controller button and sent navigation back to the first card.',
         suite: 'pad', file: 'client/lobby.js',
@@ -350,8 +453,8 @@ const TWINS = {
     'host-now': {
         why: '11/22: hello did not carry the host clock, so a page set 15 minutes off stamped its own',
         suite: 'stamps', file: 'room.js',
-        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });",
-        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });",
+        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true, parkGz: true, parkParts: true });",
+        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, mayDecide: !!(peer.host && !this.hostPerson()), mcast: true, parkGz: true, parkParts: true });",
     },
     'clock-offset': {
         why: '11/22: the page ignored the host clock on hello, so its beds stayed on its own clock',
@@ -586,6 +689,11 @@ const TWINS = {
         suite: 'houndhold', file: 'client/events.js',
         find: "        if (id === BARK && value > (this._data[id] || 0) && Ev.barkHeld() && [100, 180, 220].indexOf(this._data[id] || 0) < 0) return;",
         put: "        if (false) return;",
+    },
+    'flake-keeps-running': {
+        why: 'Even three clean retries leave release blocked. Stop scheduling later modes.',
+        suite: 'gatecheck', file: 'test/gate.js', rests: ['test/run.js', 'test/lock.js'],
+        find: "if (bail && !modeOk(r)) {", put: "if (bail && r.broken.length) {",
     },
     'flaky-blocks': {
         why: '11/22 ruling: a suite that fails in the run and passes three times alone is flaky, and that blocks the release',
@@ -1355,6 +1463,42 @@ const TWINS = {
         suite: 'ai', file: 'client/battle.js',
         find: 'if (asksProtagonistGuard(this) && playersGuarding()) {', put: 'if (asksProtagonistGuard(this) && false) {',
     },
+    'missed-menu-tap': {
+        why: 'A Confirm between two input polls left the battle driver waiting for a handoff at the target list.',
+        suite: 'battle', file: 'test/common.js',
+        find: 'if (await page.evaluate(() => Input.date) !== last) return;',
+        put: 'return;',
+    },
+    'circle-spend-lost': {
+        why: 'The caller spent the circle but the revived player never received the change.',
+        suite: 'death', file: 'client/state.js', rests: ['client/death.js'],
+        find: 'for (const [kind, key, value] of msg.w) {',
+        put: "for (const [kind, key, value] of msg.w) { if (kind === 'sw' && Number(key) === 409 && value) continue;",
+    },
+    'circle-wanderer': {
+        why: 'A roaming touch event started a fight while the caller waited at the circle.',
+        suite: 'death', file: 'test/death.js',
+        find: 'for (const e of $gameMap.events()) if (e.page() && (e._trigger === 1 || e._trigger === 2)) e.erase();',
+        put: '',
+    },
+    'circle-wrong-label': {
+        why: 'Choosing a ritual by index alone could spend the stones on an option with the wrong label.',
+        suite: 'death', file: 'client/death.js', rests: ['test/common.js'],
+        find: "['Call ' + name + ' back', 'Coop.circleAnswer(0)']",
+        put: "['Step away', 'Coop.circleAnswer(0)']",
+    },
+    'blind-battle-confirm': {
+        why: 'An empty Item list accepts no choice. Blindly repeating Confirm stranded the test on the same actor.',
+        suite: 'humans', file: 'test/humans.js', rests: ['test/common.js'],
+        find: "return tapLocal(owner, 'Escape', true);",
+        put: "return tapLocal(owner, 'KeyZ', true);",
+    },
+    'held-battle-cancel': {
+        why: 'The host held Escape past repeat after a drop and backed out of both the Item list and the actor commands.',
+        suite: 'humans', file: 'test/common.js',
+        find: "if (++polls === 4) send('keyup');",
+        put: "if (++polls === (late ? Input.keyRepeatWait + 1 : 4)) send('keyup');",
+    },
     'hidden-loop': {
         why: 'a minimised or covered window froze fights for everyone',
         suite: 'humans', file: 'client/fixes.js',
@@ -1795,6 +1939,18 @@ const TWINS = {
         find: '        if (key || Dec.waiting || Dec.codec !== codec || Dec.ackCount >= 3 || now - Dec.ackAt >= 50) {',
         put: '        if (true || key || Dec.waiting || Dec.codec !== codec || Dec.ackCount >= 3 || now - Dec.ackAt >= 50) {',
     },
+    'walk-hound-refresh': {
+        why: 'An event page reset the walk fixture and a hound took the next tile during a remote step.',
+        suite: 'hounds', file: 'test/common.js', rests: ['test/farfriend.js'],
+        find: '        e.updateSelfMovement = function () {};',
+        put: '        e._moveType = 0;',
+    },
+    'stream-held-escape': {
+        why: 'A stalled driver held Escape past repeat and backed out to the party menu before testing guest taps.',
+        suite: 'streamopt', file: 'test/common.js', rests: ['test/farfriend.js'],
+        find: "if (++polls === 4) send('keyup');",
+        put: "if (++polls === (late ? Input.keyRepeatWait + 1 : 4)) send('keyup');",
+    },
     'stream-out-of-turn-clear': {
         why: 'streamopt: out-of-turn guest input edges must be cleared on owner turn so taps do not leak',
         suite: 'streamopt', file: 'client/battle.js',
@@ -1810,8 +1966,8 @@ const TWINS = {
     'unnamed-host-rules-hello': {
         why: '0.2.0 live install: before entering a name on their own PC, the local host was locked out of Run options until hello carried mayDecide',
         suite: 'uifix', file: 'room.js',
-        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true });",
-        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mcast: true });",
+        find: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mayDecide: !!(peer.host && !this.hostPerson()), mcast: true, parkGz: true, parkParts: true });",
+        put: "        this.send(peer, { t: 'hello', id, peers: this.roster(), relayOnly: this.relayOnly, rules: this.rules, now: Date.now(), mcast: true, parkGz: true, parkParts: true });",
     },
     'unnamed-host-rules-ui': {
         why: '0.2.0 live install: Together treated Coop.decides === null as another player\'s run even when Coop.canEditRules() was true',
@@ -1824,6 +1980,12 @@ const TWINS = {
         suite: 'roomfix', file: 'client/save.js',
         find: '        for (let i = 1; i <= DataManager.maxSavefiles(); i++) if (usable(i)) return i;\n        return 0;',
         put: '        for (let i = 1; i <= DataManager.maxSavefiles(); i++) if (usable(i)) return i;\n        return wanted;',
+    },
+    'save-hint-during-resume': {
+        why: 'The title still exists as the map loads. A delayed name hint covered why a returning fighter had 1 HP.',
+        suite: 'lifecycle', file: 'client/save.js',
+        find: 'if (!(SceneManager._scene instanceof Scene_Title) || SceneManager.isSceneChanging() || !Coop.toast) {',
+        put: 'if (!(SceneManager._scene instanceof Scene_Title) || !Coop.toast) {',
     },
     'whose-saves-disk': {
         why: '0.2.1: on a fresh browser profile after an upgrade, tellWhoseSaves needed savedPlayers from disk',

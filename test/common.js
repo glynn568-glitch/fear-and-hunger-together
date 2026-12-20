@@ -87,4 +87,56 @@ const canRecruit = (page) => page.evaluate(() => {
 // True once this page sees n others here; presence takes a moment to cross.
 const sees = (page, n) => waitFor(page, (n) => Coop.peersHere().length === n, 10000, n + ' here', n).then(() => true, () => false);
 
-module.exports = { twoPlayers, checker, sleep, waitFor, canRecruit, sees };
+// Only for the keyboard on the PC running this menu. Input.date changes
+// when MV samples a new press. A tap entirely between frames can be lost.
+// Never repeat an input the game saw, or a key in transit from a guest.
+async function tapMenu(page, code) {
+    const last = await page.evaluate(() => Input.date);
+    for (let tap = 0; tap < 3; tap++) {
+        await page.keyboard.down(code);
+        await sleep(130);
+        await page.keyboard.up(code);
+        await sleep(220);
+        if (await page.evaluate(() => Input.date) !== last) return;
+    }
+    throw new Error(page.label + ': game did not sample ' + code);
+}
+
+// Send both DOM events on the local page. Waiting for the driver to release
+// a key can repeat Escape or take a second step. For the regression, leave
+// the driver waiting past key repeat while the game samples the release.
+async function tapLocal(page, code, late = false) {
+    await page.evaluate((code, late) => {
+        const keyCode = { Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, KeyZ: 90 }[code];
+        if (!keyCode) throw new Error('Unknown local key ' + code);
+        const send = (type) => document.dispatchEvent(new KeyboardEvent(type, {
+            code, key: code === 'KeyZ' ? 'z' : code, keyCode, which: keyCode, bubbles: true, cancelable: true,
+        }));
+        const update = Input.update;
+        let polls = 0;
+        window._tapDone = false;
+        Input.update = function () {
+            update.call(this);
+            if (++polls === 4) send('keyup');
+            if (polls === (late ? Input.keyRepeatWait + 6 : 8)) {
+                Input.update = update;
+                window._tapDone = true;
+            }
+        };
+        send('keydown');
+    }, code, late);
+    await page.waitForFunction(() => window._tapDone, { polling: 'raf', timeout: 5000 });
+}
+
+// In the disposable remote walk, a hound can wake up between choosing a
+// tile and taking a step. Each page reloads _moveType, so pause movement
+// on the event instance instead. The real hunt runs in hounds.js.
+function pauseWalkEncounters(events = $gameMap.events()) {
+    for (const e of events) {
+        if (!e || !e.event().pages.some((pg) => pg.list.some((c) => c.code === 301))) continue;
+        e.start = function () {};
+        e.updateSelfMovement = function () {};
+    }
+}
+
+module.exports = { twoPlayers, checker, sleep, waitFor, canRecruit, sees, tapMenu, tapLocal, pauseWalkEncounters };

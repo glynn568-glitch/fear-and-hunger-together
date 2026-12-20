@@ -1,6 +1,6 @@
 // Coming and going in a live run: what a save, a new character, a crashed tab
 // and a dropped fight are and are not allowed to do to the shared world.
-const { openPlayer, waitFor, sleep } = require('./lib');
+const { startServer, openPlayer, waitFor, sleep } = require('./lib');
 const { twoPlayers, checker } = require('./common');
 const install = require('./helpers');
 
@@ -18,12 +18,13 @@ async function reopen(browser, port, name, label) {
 (async () => {
     const check = checker();
     const port = 8458;
-    let s;
+    let s, fresh;
     let a, b;
     try {
         s = await twoPlayers(port);
         ({ a, b } = s);
         const { browser } = s;
+        const guestPort = (s.joiner || s.server).port;
 
         //--- the first throw of a floor's dice stands ---
         await a.evaluate(() => $gameVariables.setValue(24, 2));
@@ -75,7 +76,7 @@ async function reopen(browser, port, name, label) {
         await a.evaluate(() => { $gameActors.actor(4).setHp(22); BattleManager.abort(); });
         await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'the fight ends without B');
         check("A's party is their own again", await a.evaluate(() => $gameParty._actors.join()) === '1');
-        b = await reopen(browser, port, 'Bo', 'B2');
+        b = await reopen(browser, guestPort, 'Bo', 'B2');
         await waitFor(b, () => document.getElementById('coop-resume').style.display !== 'none', 8000, 'B is offered to carry on');
         await hold(b, 'KeyR', 120);
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive() && Coop.world.live, 30000, 'B carries on');
@@ -100,7 +101,7 @@ async function reopen(browser, port, name, label) {
         await waitFor(a, () => Coop.others()[0] && Coop.others()[0].st === 'dead', 8000, 'the server knows');
         await b.close({ runBeforeUnload: false });
         await waitFor(a, () => Coop.peers.size === 0, 15000, 'B vanishes while dead');
-        b = await reopen(browser, port, 'Bo', 'B3');
+        b = await reopen(browser, guestPort, 'Bo', 'B3');
         await waitFor(b, () => document.getElementById('coop-resume').style.display !== 'none', 8000, 'B is offered to carry on');
         await hold(b, 'KeyR', 120);
         await waitFor(b, () => SceneManager._scene instanceof Scene_CoopDead, 30000, 'B carries on, dead');
@@ -121,14 +122,29 @@ async function reopen(browser, port, name, label) {
         await waitFor(a, () => Coop.others()[0] && Coop.others()[0].st === 'battle', 8000, 'the server knows');
         await b.close({ runBeforeUnload: false });
         await waitFor(a, () => Coop.peers.size === 0, 15000, 'B vanishes from their own fight');
-        b = await reopen(browser, port, 'Bo', 'B4');
+        // A different PC has no local bed for Bo. A late save-name hint used
+        // to cover the recovery message during the fade out of the title.
+        fresh = await startServer(0, { FH_JOIN: `http://localhost:${port}/` });
+        b = await reopen(browser, fresh.port, 'Bo', 'B4');
         await waitFor(b, () => document.getElementById('coop-resume').style.display !== 'none', 8000, 'B is offered to carry on');
+        await b.evaluate(() => Coop.on('parkdata', (m) => {
+            localStorage.setItem('fhcoop.savedAs', 'Ann');
+            Coop.emit('appstate', { state: Coop.lastAppState });
+            window.duringResume = { droppedAs: m.droppedAs, leaving: SceneManager.isSceneChanging(),
+                toast: document.getElementById('coop-toast').textContent };
+        }));
         await hold(b, 'KeyR', 120);
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map && SceneManager._scene.isActive() && Coop.world.live, 30000, 'B carries on');
-        check('vanishing from a fight of your own brings you back barely alive', await b.evaluate(() => $gameParty.leader().hp) === 1 && /barely alive/.test(await toast(b)));
+        const back = await b.evaluate(() => ({ during: window.duringResume, hp: $gameParty.leader().hp,
+            toast: document.getElementById('coop-toast').textContent }));
+        check('a late save-name hint stays off the departing title', back.during?.leaving &&
+            !/saves are under/.test(back.during.toast), JSON.stringify(back.during));
+        check('dropping from your own fight brings you back with 1 HP', back.during?.droppedAs === 'owner' && back.hp === 1, JSON.stringify(back));
+        check('the returning player sees why they are barely alive', /barely alive/.test(back.toast), back.toast);
         s.b = b;
     } catch (e) { console.error(e); check('test ran to the end', false); }
     const code = check.finish([a, b].filter(Boolean));
     if (s) await s.close();
+    if (fresh) fresh.kill();
     process.exit(code);
 })();

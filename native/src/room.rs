@@ -112,6 +112,76 @@ fn valid_checkpoint(blob: &str, run_id: &str) -> bool {
             .iter().all(|k| c[*k]["@"].is_string() || c[*k]["@r"].is_i64())
 }
 
+// Match room.js parkBlob: the plain blob, or (guests of a host that says parkGz) the blob
+// gzipped in base64, a tenth of the size, so a far player's moves no longer wait seconds
+// behind it (12/18, test/farfriend.js). Inflated with a bound.
+const PARK_MAX: usize = 24 * 1024 * 1024;
+const PARK_PART: usize = 12 * 1024;
+
+enum ParkPart {
+    More(usize),
+    Complete(String),
+}
+
+// See room.js parkPart. Take the unfinished upload first so a mismatched
+// continuation cannot later be spliced into another checkpoint.
+fn park_part(slot: &mut Option<(i64, String)>, msg: &Value) -> Option<ParkPart> {
+    let pending = slot.take();
+    let n = msg["n"].as_i64()?;
+    let part = usize::try_from(msg["part"].as_u64()?).ok()?;
+    let more = msg["more"].as_bool()?;
+    let gz = msg["gz"].as_str()?;
+    if n <= 0 || n > i32::MAX as i64 || gz.is_empty() || gz.len() > PARK_PART
+        || (more && (gz.len() != PARK_PART || gz.ends_with('='))) || part > PARK_MAX - gz.len()
+        || gz.len() % 4 != 0
+    {
+        return None;
+    }
+    let data = gz.trim_end_matches('=');
+    if data.is_empty() || gz.len() - data.len() > 2
+        || !data.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return None;
+    }
+    let mut all = if part == 0 {
+        String::new()
+    } else {
+        let (seq, prefix) = pending?;
+        if seq != n || prefix.len() != part { return None; }
+        prefix
+    };
+    all.push_str(gz);
+    if more {
+        let next = all.len();
+        *slot = Some((n, all));
+        Some(ParkPart::More(next))
+    } else {
+        Some(ParkPart::Complete(all))
+    }
+}
+
+fn park_blob(msg: &Value) -> Option<String> {
+    if let Some(blob) = msg.get("blob").and_then(|x| x.as_str()) {
+        return (blob.len() <= PARK_MAX).then(|| blob.to_string());
+    }
+    inflate_park(msg.get("gz")?.as_str()?)
+}
+
+fn inflate_park(gz: &str) -> Option<String> {
+    if gz.len() > PARK_MAX {
+        return None;
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(gz).ok()?;
+    let mut out = Vec::new();
+    use std::io::Read;
+    flate2::read::GzDecoder::new(&bytes[..]).take(PARK_MAX as u64 + 1).read_to_end(&mut out).ok()?;
+    if out.len() > PARK_MAX {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn write_json_atomic(file: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
@@ -260,6 +330,7 @@ pub struct LagItem {
 }
 
 pub struct Peer {
+    park_upload: Option<(i64, String)>,
     pub id: u8,
     pub name: String,
     pub named: bool,
@@ -509,6 +580,7 @@ impl Room {
         let now = now_ms();
         let peer_name = format!("Player {}", id);
         let peer = Peer {
+            park_upload: None,
             id,
             name: peer_name.clone(),
             named: false,
@@ -559,6 +631,8 @@ impl Room {
                 "now": now,
                 "mayDecide": may_decide,
                 "mcast": true,
+                "parkGz": true,
+                "parkParts": true,
             }),
         );
         g.broadcast(
@@ -1879,6 +1953,7 @@ impl Inner {
     fn leave_world(&mut self, peer_id: u8) {
         if let Some(p) = self.peers.get_mut(&peer_id) {
             p.live = false;
+            p.park_upload = None;
             p.ini.clear();
             p.has_ini = false;
         }
@@ -1924,6 +1999,7 @@ impl Inner {
                 continue;
             }
             p.live = false;
+            p.park_upload = None;
             p.ini.clear();
             p.has_ini = false;
             to_leave_map.push(p.id);
@@ -2207,6 +2283,7 @@ impl Inner {
                     }
                 }
                 if let Some(p) = self.peers.get_mut(&peer_id) {
+                    if p.name != name { p.park_upload = None; }
                     p.name = name.clone();
                     p.named = true;
                     p.token = token.clone();
@@ -2813,10 +2890,27 @@ impl Inner {
                 if !ok_hold || !p.named {
                     return;
                 }
-                let blob = msg.get("blob").and_then(|x| x.as_str()).unwrap_or("");
                 let pname = p.name.clone();
+                let bot = self.is_bot(p);
                 let rid = msg.get("runId").and_then(|x| x.as_str()).unwrap_or("");
-                if blob.len() > 24 * 1024 * 1024 || (self.founded && rid != self.run_id) || !valid_checkpoint(blob, rid) {
+                let multipart = msg.get("part").is_some() || msg.get("more").is_some();
+                let may_upload = p.live && self.founded && rid == self.run_id;
+                let slot = &mut self.peers.get_mut(&peer_id).unwrap().park_upload;
+                let blob_owned = if multipart && may_upload {
+                    match park_part(slot, &msg) {
+                        Some(ParkPart::More(part)) => {
+                            self.send_id(peer_id, &json!({ "t": "parknext", "n": msg["n"], "part": part }));
+                            return;
+                        }
+                        Some(ParkPart::Complete(gz)) => inflate_park(&gz),
+                        None => None,
+                    }
+                } else {
+                    *slot = None;
+                    if multipart { None } else { park_blob(&msg) }
+                };
+                let blob = blob_owned.as_deref().unwrap_or("");
+                if blob_owned.is_none() || (self.founded && rid != self.run_id) || !valid_checkpoint(blob, rid) {
                     self.send_id(peer_id, &json!({ "t": "parkno", "why": "incomplete checkpoint" }));
                     return;
                 }
@@ -2825,7 +2919,7 @@ impl Inner {
                 let res = write_checkpoint(&file, &json!({ "at": now_ms(), "runId": rid, "blob": blob }));
                 match res {
                     Ok(()) => {
-                        if self.is_bot(p) {
+                        if bot {
                             let _ = fs::remove_file(self.home_file(&pname));
                         }
                         self.send_id(peer_id, &json!({ "t": "parkok", "n": n }));
@@ -3543,6 +3637,62 @@ mod tests {
         assert_eq!(of_type(&heard(&mut rb), "parkno").len(), 1);
         assert_eq!(fs::read(&park_file).unwrap(), saved_bytes);
         fs::remove_dir(&tmp_blocker).unwrap();
+
+        // A gzipped checkpoint (parkGz) is stored as the same plain blob; garbage is refused
+        {
+            use base64::Engine;
+            use std::io::Write as _;
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(founded_blob.as_bytes()).unwrap();
+            let gz = base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap());
+            room.on_text(b, &json!({ "t": "park", "runId": founded_id, "gz": gz, "n": 4 }).to_string());
+            assert_eq!(of_type(&heard(&mut rb), "parkok")[0]["n"], json!(4));
+            let stored: Value = serde_json::from_slice(&fs::read(&park_file).unwrap()).unwrap();
+            assert_eq!(stored["blob"], json!(founded_blob));
+            room.on_text(b, &json!({ "t": "park", "runId": founded_id, "gz": "bm90IGd6aXA=", "n": 5 }).to_string());
+            assert_eq!(of_type(&heard(&mut rb), "parkno").len(), 1);
+
+            // Partial progress never acknowledges a save. An explicit replacement
+            // retires the upload, and a late tail must not overwrite that save.
+            let mut longer = state.clone();
+            longer["extra"] = json!("x".repeat(15_000));
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            enc.write_all(longer.to_string().as_bytes()).unwrap();
+            let gz = base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap());
+            let (start, end) = gz.split_at(PARK_PART);
+            let first = json!({"t":"park", "runId":founded_id, "n":6, "part":0, "more":true, "gz":start});
+            let last = json!({"t":"park", "runId":founded_id, "n":6, "part":PARK_PART, "more":false, "gz":end});
+            let previous = fs::read(&park_file).unwrap();
+            room.on_text(b, &first.to_string());
+            let progress = heard(&mut rb);
+            assert_eq!(of_type(&progress, "parknext")[0]["part"], json!(PARK_PART));
+            assert!(of_type(&progress, "parkok").is_empty());
+            assert_eq!(previous, fs::read(&park_file).unwrap());
+            room.on_text(b, &last.to_string());
+            assert_eq!(of_type(&heard(&mut rb), "parkok")[0]["n"], json!(6));
+            let stored: Value = serde_json::from_slice(&fs::read(&park_file).unwrap()).unwrap();
+            assert_eq!(stored["blob"], json!(longer.to_string()));
+
+            let previous = fs::read(&park_file).unwrap();
+            for (key, v) in [("n", json!(9)), ("part", json!(PARK_PART + 4)),
+                             ("runId", json!("wrong")), ("gz", json!("x".repeat(PARK_PART + 1)))] {
+                room.on_text(b, &first.to_string());
+                let mut bad = last.clone();
+                bad[key] = v;
+                room.on_text(b, &bad.to_string());
+                assert_eq!(of_type(&heard(&mut rb), "parkno").len(), 1);
+                assert_eq!(previous, fs::read(&park_file).unwrap());
+            }
+            room.on_text(b, &first.to_string());
+            room.on_text(b, &json!({"t":"park", "runId":founded_id, "n":11, "blob":founded_blob}).to_string());
+            room.on_text(b, &last.to_string());
+            let replies = heard(&mut rb);
+            assert_eq!(of_type(&replies, "parkok").len(), 1);
+            assert_eq!(of_type(&replies, "parkok")[0]["n"], json!(11));
+            assert_eq!(of_type(&replies, "parkno").len(), 1);
+            room.on_text(b, &first.to_string());
+            heard(&mut rb);
+        }
 
         // Live player cannot replay checkpoint
         room.on_text(b, r#"{"t":"park!"}"#);

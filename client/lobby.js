@@ -127,6 +127,7 @@
     //--- the room's word -------------------------------------------------------
     let runKey = '';
     let heardKey = '';
+    let pendingStart = null;
     function heard(msg) {
         const said = JSON.stringify([msg.on, msg.run, msg.host, msg.founded, msg.line, msg.held, msg.rows]);
         if (said !== heardKey) {
@@ -158,7 +159,7 @@
         if (L.going && !World.live && !L.founded && !L.line.length) {
             L.going = false;
             L.locked = 0;
-            L.goNow = false;
+            pendingStart = null;
             World.hostWait = '';
             clearTimeout(World._hostTimer);
             if (!onTitle() || SceneManager.isSceneChanging()) { World._bounce = true; if (Coop.toast) Coop.toast('The start was called off. Back to the title.', 6000); }
@@ -172,27 +173,34 @@
         setWhy(msg.why || '');
         if (Coop.toast) Coop.toast(String(msg.why || ''), 7000);
     });
-    Coop.on('offline', function () { L.on = false; L.rows = {}; L.line = []; L.held = []; L.goPick = 0; runKey = ''; render(); });
-    Coop.on('entered', function () { L.going = false; L.goPick = 0; close(); });
-    for (const t of ['worldbusy', 'worldclash', 'worldstale', 'worldwhen']) Coop.on(t, function () { L.going = false; render(); });
-    Coop.on('go', function (msg) { L.going = true; L.goNow = true; L.goPick = msg && msg.pick ? Number(msg.pick) : 0; render(); });
+    Coop.on('offline', function () { L.on = false; L.rows = {}; L.line = []; L.held = []; pendingStart = null; runKey = ''; render(); });
+    Coop.on('entered', function () { L.going = false; pendingStart = null; close(); });
+    for (const t of ['worldbusy', 'worldclash', 'worldstale', 'worldwhen']) Coop.on(t, function () { L.going = false; pendingStart = null; render(); });
+    Coop.on('go', function (msg) {
+        // The host can found the run before the next title tick. That refreshes
+        // the suggested save, but must not replace the slot this player chose.
+        const pick = msg.pick == null ? myRow().pick : Number(msg.pick);
+        const slot = !pick && L.mine && (!msg.has || msg.has === L.mine.char) ? L.mine.slot : 0;
+        pendingStart = { pick, slot };
+        L.going = true;
+        render();
+    });
     for (const t of ['rules', 'nameok', 'decides', 'online', 'appstate', 'peers', 'peerjoin', 'peerleft']) Coop.on(t, render);
 
     //--- starting the game the lobby settled on --------------------------------
     function begin(scene) {
-        const row = myRow();
+        const { pick, slot } = pendingStart;
+        pendingStart = null;
         if (Coop.together && Coop.together.isOpen()) Coop.together.close();
         close();
         if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
-        const pick = L.goPick || row.pick;
-        L.goPick = 0;
         if (pick) {
             L.locked = pick;
             scene.commandNewGame();
             return;
         }
-        if (L.mine && DataManager.isThisGameFile(L.mine.slot)) {
-            L.autoLoad = L.mine.slot;
+        if (slot && DataManager.isThisGameFile(slot)) {
+            L.autoLoad = slot;
             scene.commandContinue();
             return;
         }
@@ -742,19 +750,23 @@
     for (const type of ['keydown', 'mousedown', 'touchstart']) document.addEventListener(type, touched, true);
 
     function syncTitle(scene) {
-        const wantLobby = L.on && !L.going && L.line.indexOf(Coop.id) < 0 && !L.choosing;
+        // The room broadcasts the line before it sends go. A title update in
+        // between must not let Confirm choose Continue instead of the lobby pick.
+        const called = L.going || L.line.includes(Coop.id);
+        const wantLobby = L.on && !called && !L.choosing;
         const w = scene._commandWindow;
         if (wantLobby) {
             open();
-            if (w) { w.visible = false; w.deactivate(); }
             if (L.rows[Coop.id] && Coop.together) Coop.together.lobbyReady();
-        } else {
-            close();
-            if (w && !L.going && !L.choosing) {
-                w.visible = true;
-                const modalOpen = (Coop.together && Coop.together.isOpen()) || !!document.querySelector('#coop-setup.open');
-                if (!modalOpen && w.isOpen() && !w.active && scene.isActive()) w.activate();
-            }
+        } else close();
+        if (!w) return;
+        if (wantLobby || called) {
+            w.visible = false;
+            w.deactivate();
+        } else if (!L.choosing) {
+            w.visible = true;
+            const modalOpen = (Coop.together && Coop.together.isOpen()) || !!document.querySelector('#coop-setup.open');
+            if (!modalOpen && w.isOpen() && !w.active && scene.isActive()) w.activate();
         }
     }
 
@@ -762,7 +774,7 @@
         const scene = SceneManager._scene;
         if (!(scene instanceof Scene_Title)) { close(); return; }
         if (!SceneManager.isCurrentSceneStarted() || SceneManager.isSceneChanging()) return;
-        if (L.goNow && Coop.name) { L.goNow = false; begin(scene); return; }
+        if (pendingStart && Coop.name) { begin(scene); return; }
         if (L.going && !World.live && L.line.indexOf(Coop.id) < 0) L.going = false;
         syncTitle(scene);
         if (Input._latestButton) touched();

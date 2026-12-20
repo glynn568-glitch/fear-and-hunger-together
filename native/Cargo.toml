@@ -1,6 +1,6 @@
 [package]
 name = "fh-together"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 build = "build.rs"
 
@@ -26,6 +26,10 @@ rand = "0.9"
 regex = "1"
 url = "2"
 chrono = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.6"
+webpki-roots = "1"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

@@ -82,8 +82,14 @@ function runOne(name, again) {
     const started = Date.now();
     const failed = [];
     await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
-        while (queue.length) { const name = queue.shift(); if (!(await runOne(name))) failed.push(name); }
+        // Never kill active browsers. Drain them before the usual solo retries.
+        while (queue.length && !(process.env.FH_TEST_BAIL === '1' && failed.length)) {
+            const name = queue.shift();
+            if (!(await runOne(name))) failed.push(name);
+        }
     }));
+    const skipped = queue.length;
+    if (skipped) console.log('Release blocked. Skipped ' + skipped + ' queued suites: ' + queue.join(' '));
     fs.mkdirSync(path.dirname(TIMES), { recursive: true });
     fs.writeFileSync(TIMES, JSON.stringify(times, null, 1));
     // Alone, three times: passing all three means the suite is flaky under load, not that
@@ -103,6 +109,6 @@ function runOne(name, again) {
     const broken = failed.filter((n) => flaky.indexOf(n) < 0);
     const wall = `${Math.round((Date.now() - started) / 1000)}s, ${jobs} at a time`;
     console.log(failed.length ? `${failed.length} suite(s) failed (${wall}): broken ${broken.join(' ') || '-'}; flaky (passed alone 3 of 3: fix the test) ${flaky.join(' ') || '-'}` : `all ${names.length} suites passed (${wall})`);
-    if (process.env.FH_TEST_RESULT) fs.writeFileSync(process.env.FH_TEST_RESULT, JSON.stringify({ suites: names.length, broken, flaky, secs: Math.round((Date.now() - started) / 1000) }));
+    if (process.env.FH_TEST_RESULT) fs.writeFileSync(process.env.FH_TEST_RESULT, JSON.stringify({ suites: names.length - skipped, skipped, broken, flaky, secs: Math.round((Date.now() - started) / 1000) }));
     process.exit(broken.length ? 1 : 0);
 })();

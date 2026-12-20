@@ -267,7 +267,8 @@ async function waitFor(page, fn, timeout, what, ...args) {
     try {
         await page.waitForFunction(fn, { timeout: timeout || 30000, polling: 100 }, ...args);
     } catch (e) {
-        throw new Error(`${page.label}: timed out waiting for ${what || fn}`);
+        const why = e.name === 'TimeoutError' ? 'timed out' : e.message;
+        throw new Error(`${page.label}: ${why} waiting for ${what || fn}`, { cause: e });
     }
 }
 

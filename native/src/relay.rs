@@ -20,7 +20,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message as TMsg};
+use tokio_tungstenite::tungstenite::Message as TMsg;
 use url::Url;
 
 pub const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -230,7 +230,7 @@ impl RelayHost {
         // Keep the socket in this future until the code arrives. A timeout or
         // cancelled host request must leave no task that can later take clients.
         let (ws, formatted) = tokio::time::timeout(Duration::from_secs(10), async {
-            let (mut ws, _) = connect_async(&url)
+            let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(&url, None, false, Some(crate::tls::ws_connector()))
                 .await
                 .map_err(|e| format!("Could not connect to the relay: {}", e))?;
             loop {
@@ -703,7 +703,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (mut ws, _) = connect_async(format!("ws://{}/join/ABC-D23", addr)).await.unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/join/ABC-D23", addr)).await.unwrap();
         let msg = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap();
         let Some(Ok(TMsg::Close(Some(frame)))) = msg else { panic!("expected a close frame, got {msg:?}") };
         assert_eq!(u16::from(frame.code), 4404);

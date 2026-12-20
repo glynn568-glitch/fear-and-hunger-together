@@ -23,7 +23,7 @@ const zip = path.join(ROOT, 'dist', `${name}-${version}${linux ? '-linux' : ''}.
 const FILES = [
     'server.js', 'room.js', 'partners.js', 'package.json', 'package-lock.json', 'README.md', 'LICENSE', 'play.sh',
     'relay/server.js', 'relay/default.txt',
-    'tools/paths.js', 'tools/cdp.js', 'tools/relay-client.js',
+    'tools/paths.js', 'tools/cdp.js', 'tools/relay-client.js', 'tools/system-ca.js',
     'tools/bot.js', 'tools/bot-page.js', 'tools/brain.js', 'tools/voices.js', 'tools/find-game.js',
     'tools/version.js', 'tools/scan.js', 'tools/census.js', 'tools/lootmarks.js',
     'tools/tunnel.js',
@@ -34,6 +34,9 @@ function copy(rel) {
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.cpSync(from, to, { recursive: true });
 }
+
+// Importing the manifest or the upload checks must not trigger a build.
+if (require.main !== module) { module.exports = { FILES, auditExe, verifyCloudExe }; return; }
 
 // Every script a packaged one loads or starts has to be packaged too.
 function missing() {
@@ -138,6 +141,12 @@ function auditExe(exePath) {
         if (ascii.includes(needle) || u16.includes(needle)) found.push(needle);
     }
     if (found.length) throw new Error(`packaged exe failed binary audit (forbidden strings: ${found.join(', ')})`);
+}
+
+function verifyCloudExe(exePath, archive = zip) {
+    auditExe(exePath);
+    const packaged = execFileSync(TAR, ['-xOf', archive, name + '/Fear & Hunger Together.exe'], { maxBuffer: 64 * 1024 * 1024 });
+    if (!packaged.equals(fs.readFileSync(exePath))) throw new Error('Cloud test executable differs from the Windows ZIP. Rebuild with node tools/package.js.');
 }
 
 if (!linux && !legacyNode) {

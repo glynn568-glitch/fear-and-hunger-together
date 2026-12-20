@@ -12,10 +12,27 @@ function plugIn() {
     const pad = { index: 0, id: 'test pad', connected: true, mapping: 'standard', timestamp: 0, axes: [0, 0, 0, 0], buttons: [] };
     for (let i = 0; i < 17; i++) pad.buttons.push({ pressed: false, touched: false, value: 0 });
     window.PAD = pad;
-    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [pad] });
+    pad.polls = 0;
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => {
+        if (pad.buttons[0].pressed && pad.skip > 0) { pad.skip--; return []; }
+        pad.polls++;
+        return window.PAD2 ? [pad, PAD2] : [pad];
+    } });
 }
-const hold = (page, i, on) => page.evaluate((i, on) => { PAD.buttons[i].pressed = on; PAD.buttons[i].value = on ? 1 : 0; }, i, on);
-async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 150); await hold(page, i, false); await sleep(250); }
+const hold = (page, i, on) => page.evaluate((i, on) => {
+    PAD.buttons[i].pressed = on;
+    PAD.buttons[i].value = on ? 1 : 0;
+    return PAD.polls;
+}, i, on);
+async function tap(page, i) {
+    const sampled = (last) => page.waitForFunction((n) => PAD.polls >= n + 6, { polling: 'raf', timeout: 5000 }, last);
+    const start = await hold(page, i, true);
+    try { await sampled(start); } finally {
+        const released = await hold(page, i, false);
+        await sampled(released);
+    }
+    await sleep(250);
+}
 
 (async () => {
     const check = checker();
@@ -93,7 +110,6 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
         // A second pad (a Deck's own and one plugged in): one holding RT presses T once, not over and over.
         await a.evaluate(() => {
             const two = JSON.parse(JSON.stringify(PAD)); two.index = 1; window.PAD2 = two;
-            Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [PAD, PAD2] });
             KEYS.length = 0;
             PAD2.buttons[7].pressed = true;
         });
@@ -102,7 +118,7 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
         await sleep(300);
         const ts = await a.evaluate(() => KEYS.filter((k) => k === 'KeyT').length);
         check('two pads: RT held on the second presses T once', ts === 1, ts + ' presses');
-        await a.evaluate(() => { $gameTemp.clearCommonEvent(); $gameMap._interpreter.clear(); Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [PAD] }); });
+        await a.evaluate(() => { $gameTemp.clearCommonEvent(); $gameMap._interpreter.clear(); delete window.PAD2; });
 
         // Unstuck: View and Start held together.
         await hold(a, BTN.VIEW, true); await hold(a, BTN.START, true);
@@ -145,11 +161,18 @@ async function tap(page, i, ms) { await hold(page, i, true); await sleep(ms || 1
         await sleep(800);
         await t.evaluate(() => { const b = document.querySelector('#coop-lobby [data-do=together]'); if (b) b.focus(); });
         await sleep(200);
+        // Miss the first 20 polls of A. A fixed 150 ms tap would be gone
+        // by the time the game reads this controller.
+        await t.evaluate(() => { PAD.skip = 20; });
         await tap(t, BTN.A);
         await waitFor(t, () => Coop.together.isOpen(), 5000, 'panel open').catch(() => {});
         check('A on Together inside the lobby opens the panel', await t.evaluate(() => Coop.together.isOpen()));
         await sleep(300);
-        const focused = () => t.evaluate(() => { const el = document.activeElement; return el ? el.tagName + ':' + (el.type || '') + ':' + (el.textContent || el.placeholder || '') : ''; });
+        const focused = () => t.evaluate(() => {
+            const el = document.activeElement;
+            if (!el?.closest('#coop-together.open')) return '';
+            return el.tagName + ':' + (el.type || '') + ':' + (el.textContent || el.placeholder || '');
+        });
         const first = await focused();
         await tap(t, BTN.DOWN);
         const second = await focused();

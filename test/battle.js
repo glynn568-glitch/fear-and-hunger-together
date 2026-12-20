@@ -1,16 +1,42 @@
 // Step 6: one fight, two players.
-const { twoPlayers, checker, sleep, waitFor } = require('./common');
+const { twoPlayers, checker, sleep, waitFor, tapMenu } = require('./common');
 const { shot } = require('./lib');
 
 async function press(page, code, ms) {
     await page.keyboard.down(code); await sleep(ms || 130); await page.keyboard.up(code); await sleep(220);
 }
-const battle = (p) => p.evaluate(() => ({
-    scene: SceneManager._scene.constructor.name, phase: BattleManager._phase,
-    actor: BattleManager.actor() ? BattleManager.actor().actorId() : 0,
-    party: $gameParty._actors.slice(), role: Coop.battle ? Coop.battle.role : null,
-    guests: Coop.battle && Coop.battle.guests ? Coop.battle.guests.size : 0,
-}));
+const battle = (p) => p.evaluate(() => {
+    const scene = SceneManager._scene;
+    const menu = ['actorCommand', 'enemy', 'skill', 'item', 'actor', 'partyCommand']
+        .find((name) => scene?.['_' + name + 'Window']?.isOpenAndActive());
+    const w = menu && scene['_' + menu + 'Window'];
+    return { scene: scene?.constructor.name, phase: BattleManager._phase,
+        actor: BattleManager.actor()?.actorId() || 0, menu, symbol: w?.currentSymbol?.(), index: w?.index(),
+        action: BattleManager.inputtingAction()?.item()?.id, message: $gameMessage.isBusy(),
+        party: $gameParty._actors.slice(), role: Coop.battle?.role, guests: Coop.battle?.guests?.size || 0 };
+});
+
+// The command and target are both on the owner's screen, even for streamed keys.
+async function attack(owner, player, id) {
+    const confirm = () => player === owner ? tapMenu(player, 'KeyZ') : press(player, 'KeyZ');
+    const until = Date.now() + 8000;
+    const expect = (fn, what) => waitFor(owner, fn, Math.max(1, until - Date.now()), what, id);
+    await expect((id) => BattleManager.actor()?.actorId() === id &&
+        SceneManager._scene._actorCommandWindow.isOpenAndActive() &&
+        SceneManager._scene._actorCommandWindow.currentSymbol() === 'attack', 'Attack for ' + id);
+    await confirm();
+    await expect((id) => BattleManager.actor()?.actorId() === id && BattleManager.inputtingAction()?.isAttack() &&
+        SceneManager._scene._enemyWindow.isOpenAndActive() && !!SceneManager._scene._enemyWindow.enemy(),
+    'an attack target for ' + id);
+    await confirm();
+    if (player === owner) {
+        await expect(() => BattleManager.actor()?.actorId() === 3 &&
+            SceneManager._scene._actorCommandWindow.isOpenAndActive(), 'the knight to take control');
+    } else {
+        await expect(() => SceneManager._scene instanceof Scene_Battle && BattleManager._phase !== 'input',
+            'guest attack to finish the input phase');
+    }
+}
 
 // A fight against a troop with a grab, A owning it and B its guest, both too tough to die or be confused (a
 // confused character takes no orders) and too weak to end it (no damage, and their weapons' bleeding and
@@ -153,7 +179,8 @@ async function grabFight(a, o, drop) {
         await press(b, 'KeyZ');
         await sleep(300);
         st = await battle(a);
-        check('B cannot act for the character A owns', st.actor === 1 && st.phase === 'input', JSON.stringify(st));
+        check('B cannot act for the character A owns', st.actor === 1 && st.phase === 'input' &&
+            st.menu === 'actorCommand' && st.symbol === 'attack', JSON.stringify(st));
         // Unequipping a guest's accessory mid-fight (e.g. Crow Mauler Peck / limb loss via command319)
         // must return it to the guest's bag, not the battle owner's bag.
         const unequip = await a.evaluate(() => {
@@ -171,10 +198,10 @@ async function grabFight(a, o, drop) {
                 return draw.apply(this, arguments);
             };
         });
-        await press(a, 'KeyZ'); await press(a, 'KeyZ'); await press(a, 'KeyZ');
-        await waitFor(a, () => BattleManager.actor() && BattleManager.actor().actorId() === 3, 8000, 'input moves to the knight B owns');
+        await attack(a, a, 1);
         check('command input passes to the character B owns', true);
-        await sleep(400);
+        await waitFor(b, () => document.getElementById('coop-turn').textContent === 'Your turn: choose for Knight',
+            8000, 'B sees whose turn it is');
         const announcement = (p) => p.evaluate(() => {
             const el = document.getElementById('coop-turn');
             return { text: el.textContent, width: el.getBoundingClientRect().width, role: el.getAttribute('role') };
@@ -190,15 +217,18 @@ async function grabFight(a, o, drop) {
         await press(a, 'KeyZ'); await press(a, 'KeyZ');
         await sleep(300);
         st = await battle(a);
-        check('A cannot act for the character B owns', st.actor === 3 && st.phase === 'input', JSON.stringify(st));
+        check('A cannot act for the character B owns', st.actor === 3 && st.phase === 'input' &&
+            st.menu === 'actorCommand' && st.symbol === 'attack', JSON.stringify(st));
         await press(b, 'Escape');
         await waitFor(a, () => BattleManager.actor()?.actorId() === 1 && SceneManager._scene._actorCommandWindow.active, 8000, 'Esc returns to the owner');
         check('the current player can still go back with Esc', (await battle(a)).actor === 1);
-        await press(a, 'KeyZ'); await press(a, 'KeyZ'); await press(a, 'KeyZ');
-        await waitFor(a, () => BattleManager.actor()?.actorId() === 3 && SceneManager._scene._actorCommandWindow.active, 8000, 'guest chooses again');
+        // Lose a local tap on the way back through the menu. Only an actual
+        // selection should cause the driver to move on to the target.
+        await a.evaluate(() => window.addEventListener('keydown', (e) => e.stopImmediatePropagation(),
+            { capture: true, once: true }));
+        await attack(a, a, 1);
         // B: Attack -> target, through the stream.
-        await press(b, 'KeyZ'); await press(b, 'KeyZ'); await press(b, 'KeyZ');
-        await waitFor(a, () => BattleManager._phase !== 'input', 8000, 'keys from B finish the input phase');
+        await attack(a, b, 3);
         check('B commanded their own character from the other browser', true);
         await sleep(1500);
         console.log('screenshot', await shot(b, 'battle-guest-turn'), await shot(a, 'battle-owner-turn'));
@@ -367,7 +397,16 @@ async function grabFight(a, o, drop) {
         const leap = gone.grabs.find((g) => g.turn === gone.dropTurn), told = gone.mate.find((t) => t.turn === gone.dropTurn);
         check('a guest guards, then their line drops before the turn plays: the partner briefed after is told someone guards, and the leap misses',
             gone.dropTurn > 0 && told && !!told.guarded && leap && /evade/.test(leap.text) && gone.coins === 0, JSON.stringify(gone));
-    } catch (e) { console.error(e); check('test ran to the end', false); }
+    } catch (e) {
+        console.error(e);
+        if (s) {
+            console.log('owner', await battle(s.a).catch(String));
+            console.log('guest', await s.b.evaluate(() => document.getElementById('coop-turn')?.textContent).catch(String));
+            console.log('last turns', await s.a.evaluate(() => ({ turns: window._grabs?.turns.slice(-4),
+                grabs: window._grabs?.grabs.slice(-4), hit: window._grabs?.hitTurn })).catch(String));
+        }
+        check('test ran to the end', false, e.message);
+    }
     const code = check.finish(s ? [s.a, s.b] : []);
     if (s) await s.close();
     process.exit(code);

@@ -1427,8 +1427,20 @@ fn join_headers_map(j: &JoinTarget) -> Vec<(&'static str, String)> {
     out
 }
 
+// A refused certificate is not a dead line: say what it is. Same words as server.js tlsWhy.
+fn tls_why(cause: &str) -> &'static str {
+    let c = cause.to_ascii_lowercase();
+    if !(c.contains("certificate") || c.contains("unknownissuer") || c.contains("notvalidforname")) {
+        return "";
+    }
+    if c.contains("notvalidyet") || c.contains("expired") {
+        return "The relay's certificate looks out of date to this PC. Check that this PC's date and time are right.";
+    }
+    "Something on this PC or network (often antivirus web protection or a school or office filter) is intercepting the secure connection to the relay. Allow Fear & Hunger Together in it, or ask the host for a Cloudflare link."
+}
+
 async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    let mut builder = crate::tls::http().timeout(Duration::from_secs(10));
     if matches!(target, JoinTarget::Code { .. }) {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
@@ -1443,9 +1455,15 @@ async fn probe_host(st: &ServerState, target: &JoinTarget) -> String {
             let url = format!("{}/probe/{}", http_origin, code);
             let resp = match client.get(&url).send().await {
                 Ok(r) => r,
-                Err(_) => {
-                    return "Cannot reach the relay server. Check your internet connection."
-                        .to_string()
+                Err(e) => {
+                    let cause = format!("{:?}", e.without_url()).replace(code.as_str(), "(code)");
+                    st.logger.log(&format!("relay probe failed: {}", cause.chars().take(400).collect::<String>()));
+                    let why = tls_why(&cause);
+                    return if why.is_empty() {
+                        "Cannot reach the relay server. Check your internet connection.".to_string()
+                    } else {
+                        why.to_string()
+                    };
                 }
             };
             if resp.status().as_u16() == 404 {
@@ -2381,7 +2399,7 @@ async fn run_pass_on(
 
     let up_conn = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async_with_config(req, Some(cfg), false),
+        tokio_tungstenite::connect_async_tls_with_config(req, Some(cfg), false, Some(crate::tls::ws_connector())),
     )
     .await;
 
@@ -3064,5 +3082,14 @@ mod tests {
         assert_eq!(w.behind.load(Ordering::SeqCst), 0, "sent frames are counted back");
         drop(w);
         tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn tls_why_distinguishes_clock_interception_and_network() {
+        assert!(tls_why("...InvalidCertificate(UnknownIssuer)...").contains("intercepting the secure connection"));
+        assert!(tls_why("...InvalidCertificate(NotValidYet)...").contains("date and time"));
+        assert!(tls_why("...InvalidCertificate(Expired)...").contains("date and time"));
+        assert_eq!(tls_why("connection refused"), "");
+        assert_eq!(tls_why("timed out"), "");
     }
 }
