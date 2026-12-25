@@ -77,15 +77,25 @@ if (full && !process.env.FH_GATE_ANYWAY) {
 }
 
 const results = {};
+const gateStarted = Date.now();
+const progressFile = path.join(OUT, 'gate', 'progress.txt');
 // An interrupted rerun must not leave an old release pass behind.
 if (full) fs.rmSync(path.join(OUT, 'gate.json'), { force: true });
-for (const mode of modes) {
+for (let mi = 0; mi < modes.length; mi++) {
+    const mode = modes[mi];
     const logs = path.join(OUT, 'gate', mode);
     fs.rmSync(logs, { recursive: true, force: true });
     fs.mkdirSync(logs, { recursive: true });
     const result = path.join(OUT, 'gate', mode + '.json');
     // Six at a time: a suite the full machine makes flaky is rerun alone, not the gate.
-    const env = Object.assign({ FH_TEST_JOBS: '6' }, process.env, { FH_TEST_LOGS_DIR: logs, FH_TEST_RESULT: result });
+    const env = Object.assign({ FH_TEST_JOBS: '6' }, process.env, {
+        FH_TEST_LOGS_DIR: logs,
+        FH_TEST_RESULT: result,
+        FH_GATE_PROGRESS: progressFile,
+        FH_GATE_MODE: `${mi + 1}/${modes.length} ${mode}`,
+        FH_GATE_START: String(gateStarted),
+    });
+    fs.writeFileSync(progressFile, `[${mi + 1}/${modes.length} ${mode}] starting... (${Math.round((Date.now() - gateStarted) / 1000)}s total)\n`);
     for (const k of ['FH_TEST_RELAY', 'FH_TEST_JOIN', 'FH_LAG', 'FH_RATE', 'FH_TEST_TUNNEL', 'FH_TEST_LINE', 'FH_TWINS_CHANGED', 'FH_SERVER',
         'FH_TWIN', 'FH_TWIN_SLOT', 'FH_TWINS_CLEAN_RUN', 'FH_TEST_BAIL', 'FH_TEST_PUBLIC_RELAY', 'FH_TEST_DEFAULT_RELAY', 'FH_RELAY_URL',
         'FH_TUNNEL_FAKE', 'FH_TUNNEL_FAKE_DROP', 'FH_QUICK_SERVICE', 'FH_NS', 'FH_DOH', 'FH_JOIN', 'FH_SETTINGS']) delete env[k];
@@ -125,6 +135,10 @@ for (const mode of modes) {
             : flakyReason({ m: r }));
     console.log(`${ok ? 'ok  ' : 'FAIL'} ${mode.padEnd(8)} ${detail}${r.skipped ? ', ' + r.skipped + ' skipped' : ''}  (logs: test/out/gate/${mode}/)`);
 }
+try {
+    const totalSec = Math.round((Date.now() - gateStarted) / 1000);
+    fs.writeFileSync(progressFile, `[done] ${pass ? 'GATE PASSED' : 'GATE FAILED'} in ${Math.floor(totalSec / 60)}m ${totalSec % 60}s\n`);
+} catch (e) { /* optional progress file */ }
 // The tree must be the same commit, unchanged, from the first suite to the last.
 const same = git(['rev-parse', 'HEAD']) === commit && !git(['status', '--porcelain']);
 if (pass && full && !dirty && same) {

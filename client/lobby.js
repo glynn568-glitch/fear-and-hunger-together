@@ -36,7 +36,7 @@
     const charOf = (row) => (row && (row.pick || row.has)) || 0;
     const nameOf = (id) => (id === Coop.id ? (Coop.name || 'You') : ((Coop.peers.get(id) || {}).name || 'someone'));
     const say = (what, more) => Coop.send(Object.assign({ t: 'lobby', do: what }, more || {}));
-    const place = (map) => (mapNames[map] ? ' \u00b7 ' + mapNames[map] : '');
+    const place = (map) => (mapNames[map] ? ' \u00b7 ' + mapNames[map] : (map === 73 ? ' \u00b7 Intro' : ''));
 
     //--- DOM shell -------------------------------------------------------------
     const box = document.createElement('div');
@@ -109,19 +109,32 @@
     let hostSavesKey = '', hostSavesList = [];
     function hostSaves() {
         const info = DataManager.loadGlobalInfo() || [];
-        const key = Coop.name + '|' + info.map((i) => (i ? i.timestamp || 1 : 0)).join(',');
+        const key = Coop.name + '|' + info.map((i) => (i ? (i.timestamp || 1) + ':' + (i.playtime || '') : 0)).join(',');
         if (key === hostSavesKey) return hostSavesList;
         hostSavesKey = key;
         const list = [];
         info.forEach((i, slot) => {
             if (!i || !slot) return;
             const save = readSave(slot);
-            if (!save || !save.char) list.push({ slot, char: 0, map: 0, runId: '', stamp: 0, level: 0, at: i.timestamp || 0 });
-            else list.push(Object.assign(save, { at: i.timestamp || 0 }));
+            const meta = { at: i.timestamp || 0, playtime: i.playtime || '' };
+            if (!save || !save.char) list.push(Object.assign({ slot, char: 0, map: 0, runId: '', stamp: 0, level: 0 }, meta));
+            else list.push(Object.assign(save, meta));
         });
         list.sort((a, b) => (b.at || 0) - (a.at || 0) || a.slot - b.slot);
         hostSavesList = list;
         return hostSavesList;
+    }
+
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    function formatSaveTime(at) {
+        if (!at) return '';
+        const d = new Date(at);
+        if (isNaN(d.getTime())) return '';
+        const now = new Date();
+        const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+        const hh = d.getHours();
+        const clock = ((hh % 12) || 12) + ':' + String(d.getMinutes()).padStart(2, '0') + ' ' + (hh >= 12 ? 'PM' : 'AM');
+        return sameDay ? clock : MONTHS[d.getMonth()] + ' ' + d.getDate() + ', ' + clock;
     }
 
     //--- the room's word -------------------------------------------------------
@@ -351,11 +364,19 @@
             const saves = hostSaves();
             const isNew = L.run && L.run.kind === 'new';
             let savesHtml = '<button data-run="new"' + (isNew ? ' class="on"' : '') + '>New run</button>';
-            for (const s of saves) {
+            for (let idx = 0; idx < saves.length; idx++) {
+                const s = saves[idx];
                 const active = L.run && L.run.kind === 'save' && L.mine && L.mine.slot === s.slot;
-                const label = s.char ? (charName(s.char) + place(s.map) + (s.level ? ' \u00b7 Lv ' + s.level : '') + ' (Slot ' + s.slot + ')') : ('Save (Slot ' + s.slot + ')');
+                const latest = idx === 0 && s.at > 0;
+                const main = s.char ? (charName(s.char) + place(s.map) + (s.level ? ' \u00b7 Lv ' + s.level : '')) : 'Save';
+                const parts = ['Slot ' + s.slot];
+                if (s.playtime) parts.push(s.playtime);
+                const when = formatSaveTime(s.at);
+                if (when) parts.push(when);
                 savesHtml += '<button data-save-slot="' + s.slot + '"' + (active ? ' class="on"' : '') + '>'
-                    + esc(label)
+                    + (latest ? '<span class="save-latest">Latest</span> ' : '')
+                    + '<span class="save-main">' + esc(main) + '</span>'
+                    + '<span class="save-meta">' + esc(parts.join(' \u00b7 ')) + '</span>'
                     + '</button>';
             }
             html = '<div>Choose a run</div><div class="lob-saves">' + savesHtml + '</div>' + rulesHtml;

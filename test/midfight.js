@@ -24,14 +24,47 @@ const install = require('./helpers');
         await b.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
         await waitFor(b, () => BattleManager._phase === 'input', 30000, 'the friend\'s fight is under way');
         const idB = await b.evaluate(() => Coop.id);
-        await a.evaluate(() => { $gamePlayer.locate(27, 59); });
+        await a.evaluate(() => {
+            $gamePlayer.locate(27, 59);
+            window._toasts = [];
+            const origToast = Coop.toast;
+            Coop.toast = function (text) {
+                window._toasts.push(String(text || ''));
+                return origToast.apply(this, arguments);
+            };
+            // Delay initial clip frames briefly in FIFO order (like a real online RTT) so
+            // Scene_CoopSpectate.update runs at least once before video lands; Viewer.show must initialize lastFrameAt.
+            const origClip = Coop._binaryHandlers[2];
+            if (origClip) {
+                const holdUntil = Date.now() + 150;
+                const held = [];
+                let flushing = false;
+                Coop._binaryHandlers[2] = function (fromId, buf) {
+                    const left = holdUntil - Date.now();
+                    if (left > 0 || held.length) {
+                        held.push([fromId, buf]);
+                        if (!flushing) {
+                            flushing = true;
+                            setTimeout(() => {
+                                const batch = held.splice(0);
+                                flushing = false;
+                                for (const item of batch) origClip(item[0], item[1]);
+                            }, Math.max(1, left));
+                        }
+                        return;
+                    }
+                    return origClip(fromId, buf);
+                };
+            }
+        });
         await sleep(500);
         await a.evaluate((id) => Coop.askToJoinBattle(id), idB);
         await waitFor(a, () => SceneManager._scene instanceof Scene_CoopSpectate, 20000, 'the host watches');
         await waitFor(a, () => Coop.viewer.frames > 2, 5000, 'pictures before the next turn').catch(() => {});
-        const early = await a.evaluate(() => ({ frames: Coop.viewer.frames, toast: document.getElementById('coop-toast').textContent }));
+        const early = await a.evaluate(() => ({ frames: Coop.viewer.frames, toast: document.getElementById('coop-toast').textContent, toasts: window._toasts || [] }));
         check('joining mid-fight shows the fight at once, not a black screen', early.frames > 2, JSON.stringify(early));
-        check('and says they come in at the next turn', /next turn/.test(early.toast), early.toast);
+        check('and says they come in at the next turn without a false No picture warning',
+            /next turn/.test(early.toast) && !early.toasts.some((t) => /No picture/i.test(t)), JSON.stringify(early));
         // The friend picks their move; the next turn lets the host in, and the host chooses for themselves.
         const press = async (p, code) => { await p.keyboard.down(code); await sleep(130); await p.keyboard.up(code); await sleep(250); };
         const hostsTurn = () => Coop.battle && Coop.battle.guests.size === 1 && BattleManager._phase === 'input' && BattleManager.actor() && BattleManager.actor().actorId() === 1;

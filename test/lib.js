@@ -166,6 +166,18 @@ async function openPlayer(browser, url, label, slow) {
     page.on('requestfailed', (r) => page.logs.push(`[requestfailed] ${r.url()} ${r.failure() && r.failure().errorText}`));
     page.on('response', (r) => { if (r.status() >= 400) page.logs.push(`[http ${r.status()}] ${r.url()}`); });
     page.label = label;
+    // Each player owns its own incognito context. Closing only the tab
+    // (Target.closeTarget) leaves that context alive; under parallel load Chrome
+    // can delay closing its WebSocket for 8-15+ s after page.close() resolves.
+    // Disposing the context tears down its network stack right away.
+    const origClose = page.close.bind(page);
+    page.close = async function (opts) {
+        if (!(opts && opts.runBeforeUnload) && context.id && !context.closed
+            && context.targets().filter((t) => t.type() === 'page').length <= 1) {
+            return context.close();
+        }
+        return origClose(opts);
+    };
     await serveTwin(page, slow);
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     return page;

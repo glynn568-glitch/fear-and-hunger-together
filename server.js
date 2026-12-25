@@ -721,7 +721,7 @@ const joinHeaders = (j = JOIN) => (j.key ? { cookie: 'fhk=' + j.key, 'x-fh-join'
 // answers wait in order. Binary messages are fight pictures: when the line
 // to the host falls behind they are dropped, as the page itself does, so
 // nothing piles up here.
-const BEHIND = 1500000;
+const BEHIND = 512000;
 // A line to the host can die without a word: through the Cloudflare tunnel a
 // dead line is often never closed (10/20: the host gave up on a friend at
 // 20:39:02, and his game played on alone for minutes). So the host is pinged,

@@ -234,20 +234,58 @@ const nameFocused = () => document.activeElement === document.querySelector('#co
             check(`a switch ${from.label} flips reaches ${to.label}`, ok, 'switch ' + sw);
         }
 
-        // A fight, watched live by the other player. Walking may have bumped into one of the
-        // map's own enemies: end that first, as the test's fight must be the one watched.
-        for (const p of pages) {
-            await p.evaluate(() => { if (SceneManager._scene instanceof Scene_Battle) BattleManager.abort(); });
-            await waitFor(p, () => SceneManager._scene instanceof Scene_Map && !Coop.battle && !$gameMap.isEventRunning() && !$gameMessage.isBusy() && !$gamePlayer.isTransferring(), 40000, p.label + ' idle');
+        // Fights watched live in BOTH directions (host -> guest AND guest -> host, so the
+        // join proxy binary queue and relay host queue are both exercised over the real WAN line).
+        for (const [fighter, watcher] of [[a, b], [b, a]]) {
+            for (const p of pages) {
+                await p.evaluate(() => { if (SceneManager._scene instanceof Scene_Battle) BattleManager.abort(); });
+                await waitFor(p, () => SceneManager._scene instanceof Scene_Map && !Coop.battle && !$gameMap.isEventRunning() && !$gameMessage.isBusy() && !$gamePlayer.isTransferring(), 40000, p.label + ' idle');
+            }
+            await fighter.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
+            await waitFor(fighter, () => SceneManager._scene instanceof Scene_Battle && SceneManager._scene.isActive() && ['start', 'input', 'turn'].includes(BattleManager._phase), 30000, fighter.label + ' battle');
+            const watched = await watcher.waitForFunction(() => window.Scene_CoopSpectate && SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer && Coop.viewer.frames > 10, { timeout: 45000 }).then(() => true, () => false);
+            let sustain = null;
+            if (watched) {
+                await watcher.evaluate(() => {
+                    window.__vGap = { max: 0, last: Date.now(), f0: Coop.viewer.frames, vkeys: 0 };
+                    const origTo = Coop.sendTo;
+                    window.__origSendToV = origTo;
+                    Coop.sendTo = function (id, kind, body) {
+                        if (kind === 'vkey') window.__vGap.vkeys++;
+                        return origTo.apply(this, arguments);
+                    };
+                    window.__vPoll = setInterval(() => {
+                        const now = Date.now();
+                        const f = Coop.viewer ? Coop.viewer.frames : 0;
+                        if (f !== window.__vGap.prevF) {
+                            const g = now - window.__vGap.last;
+                            if (g > window.__vGap.max) window.__vGap.max = g;
+                            window.__vGap.last = now;
+                            window.__vGap.prevF = f;
+                        }
+                    }, 50);
+                });
+                for (let i = 0; i < 10; i++) {
+                    const k = ['ArrowDown', 'ArrowDown', 'ArrowUp', 'ArrowUp'][i % 4];
+                    await fighter.keyboard.down(k); await sleep(80); await fighter.keyboard.up(k); await sleep(260);
+                }
+                sustain = await watcher.evaluate(() => {
+                    clearInterval(window.__vPoll);
+                    if (window.__origSendToV) Coop.sendTo = window.__origSendToV;
+                    const g = window.__vGap;
+                    const tail = Date.now() - g.last;
+                    return { added: (Coop.viewer ? Coop.viewer.frames : 0) - g.f0, maxGapMs: Math.max(g.max, tail), vkeys: g.vkeys };
+                });
+            }
+            const vs = await watcher.evaluate(() => ({ scene: SceneManager._scene.constructor.name, frames: Coop.viewer && Coop.viewer.frames, clip: !!(Coop.viewer && Coop.viewer.clip), video: !!(Coop.viewer && Coop.viewer.video), codec: Coop.viewer && Coop.viewer.codec }));
+            const enc = await fighter.evaluate(() => ({ codec: Coop.stream && Coop.stream.clip && Coop.stream.clip.codec, qp: Coop.stream && Coop.stream.clip && Coop.stream.clip.qp, rate: Coop.stream && Coop.stream.clip && Coop.stream.clip.rate }));
+            const gapLimit = LINE === 'awful' ? 3500 : 2200;
+            const smoothOk = watched && !!sustain && sustain.added >= 30 && sustain.maxGapMs <= gapLimit;
+            check(`${watcher.label} watches ${fighter.label}'s fight as live video`, smoothOk, JSON.stringify(Object.assign(vs, { enc, sustain })));
+            await fighter.evaluate(() => BattleManager.abort());
+            await waitFor(fighter, () => SceneManager._scene instanceof Scene_Map, 20000, fighter.label + ' back on map');
+            await waitFor(watcher, () => SceneManager._scene instanceof Scene_Map, 30000, watcher.label + ' back on map');
         }
-        await a.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
-        await waitFor(a, () => SceneManager._scene instanceof Scene_Battle && SceneManager._scene.isActive() && ['start', 'input', 'turn'].includes(BattleManager._phase), 30000, 'host battle');
-        const watched = await b.waitForFunction(() => window.Scene_CoopSpectate && SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer && Coop.viewer.frames > 10, { timeout: 45000 }).then(() => true, () => false);
-        const vs = await b.evaluate(() => ({ scene: SceneManager._scene.constructor.name, frames: Coop.viewer && Coop.viewer.frames, clip: !!(Coop.viewer && Coop.viewer.clip), video: !!(Coop.viewer && Coop.viewer.video) }));
-        check(`${b.label} watches ${a.label}'s fight as live video`, watched, JSON.stringify(vs));
-        await a.evaluate(() => BattleManager.abort());
-        await waitFor(a, () => SceneManager._scene instanceof Scene_Map, 20000, 'host back on map');
-        await waitFor(b, () => SceneManager._scene instanceof Scene_Map, 30000, 'friend back on map');
 
         // The friend's line dies silently for 25 s (Wi-Fi drops), then comes back.
         // When the friend is the joiner, DEAD_AFTER (10 s) cuts the line and the friend

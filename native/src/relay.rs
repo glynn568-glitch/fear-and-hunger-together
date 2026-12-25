@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -163,10 +163,17 @@ pub enum VirtualMsg {
     Closed(#[allow(dead_code)] u16, String),
 }
 
+// Sized well above RELAY_BINARY_LIMIT / typical frame size so the 512 KB byte cap
+// governs bursts across all watchers on 200-450 ms RTT lines (matching JS parity).
+const RELAY_BINARY_QUEUE: usize = 1024;
+const RELAY_BINARY_LIMIT: usize = 512 * 1024;
+
 #[derive(Clone)]
 pub struct VirtualSocket {
     pub cid: u8,
     host_tx: mpsc::UnboundedSender<RelayOut>,
+    bin_tx: mpsc::Sender<(Vec<u8>, usize)>,
+    bin_queued: Arc<AtomicUsize>,
     pub closed: Arc<AtomicBool>,
 }
 
@@ -186,11 +193,18 @@ impl VirtualSocket {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
+        if self.bin_queued.load(Ordering::Relaxed) > RELAY_BINARY_LIMIT {
+            return;
+        }
         let mut buf = Vec::with_capacity(2 + data.len());
         buf.push(TYPE_BINARY);
         buf.push(self.cid);
         buf.extend_from_slice(data);
-        let _ = self.host_tx.send(RelayOut::Binary(buf));
+        let sz = buf.len();
+        self.bin_queued.fetch_add(sz, Ordering::Relaxed);
+        if self.bin_tx.try_send((buf, sz)).is_err() {
+            self.bin_queued.fetch_sub(sz, Ordering::Relaxed);
+        }
     }
 
     pub fn close(&self, code: u16, reason: &str) {
@@ -254,6 +268,8 @@ impl RelayHost {
 
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayOut>();
+        let (bin_tx, mut bin_rx) = mpsc::channel::<(Vec<u8>, usize)>(RELAY_BINARY_QUEUE);
+        let bin_queued = Arc::new(AtomicUsize::new(0));
         let stop_tx = out_tx.clone();
 
         tokio::spawn(async move {
@@ -306,7 +322,7 @@ impl RelayHost {
                                             let (tx, rx) = mpsc::unbounded_channel();
                                             let closed = Arc::new(AtomicBool::new(false));
                                             clients.lock().unwrap().insert(cid, (tx, closed.clone()));
-                                            let vs = VirtualSocket { cid, host_tx: out_tx.clone(), closed };
+                                            let vs = VirtualSocket { cid, host_tx: out_tx.clone(), bin_tx: bin_tx.clone(), bin_queued: bin_queued.clone(), closed };
                                             on_client(vs, rx, query);
                                         }
                                     }
@@ -350,6 +366,11 @@ impl RelayHost {
                             _ => {}
                         }
                     }
+                    Some((b, sz)) = bin_rx.recv() => {
+                        let ok = ws_sink.send(TMsg::Binary(b.into())).await.is_ok();
+                        bin_queued.fetch_sub(sz, Ordering::Relaxed);
+                        if !ok { break; }
+                    }
                 }
             }
 
@@ -385,9 +406,75 @@ enum RelayMsgOut {
     Close(u16, String),
 }
 
+#[derive(Clone)]
+struct RelaySender {
+    control: mpsc::UnboundedSender<RelayMsgOut>,
+    binary: mpsc::Sender<(Vec<u8>, usize)>,
+    bin_queued: Arc<AtomicUsize>,
+}
+
+impl RelaySender {
+    fn send_control(&self, msg: RelayMsgOut) {
+        let _ = self.control.send(msg);
+    }
+
+    fn send_binary(&self, data: Vec<u8>) {
+        if self.bin_queued.load(Ordering::Relaxed) > RELAY_BINARY_LIMIT {
+            return;
+        }
+        let sz = data.len();
+        self.bin_queued.fetch_add(sz, Ordering::Relaxed);
+        if self.binary.try_send((data, sz)).is_err() {
+            self.bin_queued.fetch_sub(sz, Ordering::Relaxed);
+        }
+    }
+}
+
+fn spawn_relay_writer(
+    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+) -> (RelaySender, tokio::task::JoinHandle<()>) {
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<RelayMsgOut>();
+    let (bin_tx, mut bin_rx) = mpsc::channel::<(Vec<u8>, usize)>(RELAY_BINARY_QUEUE);
+    let bin_queued = Arc::new(AtomicUsize::new(0));
+    let bin_queued_w = bin_queued.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                m = ctrl_rx.recv() => {
+                    match m {
+                        Some(RelayMsgOut::Text(s)) => {
+                            if sink.send(Message::Text(s.into())).await.is_err() { break; }
+                        }
+                        Some(RelayMsgOut::Binary(b)) => {
+                            if sink.send(Message::Binary(b.into())).await.is_err() { break; }
+                        }
+                        Some(RelayMsgOut::Close(c, r)) => {
+                            let _ = sink
+                                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: c,
+                                    reason: r.into(),
+                                })))
+                                .await;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                Some((b, sz)) = bin_rx.recv() => {
+                    let ok = sink.send(Message::Binary(b.into())).await.is_ok();
+                    bin_queued_w.fetch_sub(sz, Ordering::Relaxed);
+                    if !ok { break; }
+                }
+            }
+        }
+    });
+    (RelaySender { control: ctrl_tx, binary: bin_tx, bin_queued }, task)
+}
+
 struct RelayRoom {
-    host_tx: mpsc::UnboundedSender<RelayMsgOut>,
-    joiners: HashMap<u8, mpsc::UnboundedSender<RelayMsgOut>>,
+    host_tx: RelaySender,
+    joiners: HashMap<u8, RelaySender>,
     next_cid: u8,
 }
 
@@ -425,8 +512,8 @@ async fn relay_host_ws(ws: WebSocketUpgrade, State(st): State<RelayState>) -> im
 }
 
 async fn handle_relay_host(sock: WebSocket, st: RelayState) {
-    let (mut sink, mut stream) = sock.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<RelayMsgOut>();
+    let (sink, mut stream) = sock.split();
+    let (tx, write_task) = spawn_relay_writer(sink);
     let opt_code = {
         let mut guard = st.rooms.lock().unwrap();
         let maybe_code = random_code(&guard);
@@ -445,36 +532,12 @@ async fn handle_relay_host(sock: WebSocket, st: RelayState) {
         }
     };
     let Some(code) = opt_code else {
-        let _ = sink.close().await;
+        tx.send_control(RelayMsgOut::Close(1013, "No codes".to_string()));
+        drop(tx);
+        let _ = write_task.await;
         return;
     };
-    let _ = tx.send(RelayMsgOut::Text(json!({ "t": "hosted", "code": code }).to_string()));
-
-    let write_task = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            match m {
-                RelayMsgOut::Text(s) => {
-                    if sink.send(Message::Text(s.into())).await.is_err() {
-                        break;
-                    }
-                }
-                RelayMsgOut::Binary(b) => {
-                    if sink.send(Message::Binary(b.into())).await.is_err() {
-                        break;
-                    }
-                }
-                RelayMsgOut::Close(c, r) => {
-                    let _ = sink
-                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                            code: c,
-                            reason: r.into(),
-                        })))
-                        .await;
-                    break;
-                }
-            }
-        }
-    });
+    tx.send_control(RelayMsgOut::Text(json!({ "t": "hosted", "code": code }).to_string()));
 
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
@@ -482,7 +545,7 @@ async fn handle_relay_host(sock: WebSocket, st: RelayState) {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                     let t = v.get("t").and_then(|x| x.as_str()).unwrap_or("");
                     if t == "_ping" {
-                        let _ = tx.send(RelayMsgOut::Text(
+                        tx.send_control(RelayMsgOut::Text(
                             json!({ "t": "_pong", "at": v.get("at").cloned().unwrap_or(Value::Null) }).to_string(),
                         ));
                     } else if t == "_close" {
@@ -497,7 +560,7 @@ async fn handle_relay_host(sock: WebSocket, st: RelayState) {
                             .and_then(|room| room.joiners.remove(&cid))
                         {
                             let valid = if c == 1000 || (3000..=4999).contains(&c) { c } else { 1000 };
-                            let _ = jtx.send(RelayMsgOut::Close(valid, r.chars().take(120).collect()));
+                            jtx.send_control(RelayMsgOut::Close(valid, r.chars().take(120).collect()));
                         }
                     }
                 }
@@ -517,10 +580,10 @@ async fn handle_relay_host(sock: WebSocket, st: RelayState) {
                     {
                         if kind == TYPE_TEXT {
                             if let Ok(s) = std::str::from_utf8(payload) {
-                                let _ = jtx.send(RelayMsgOut::Text(s.to_string()));
+                                jtx.send_control(RelayMsgOut::Text(s.to_string()));
                             }
                         } else if kind == TYPE_BINARY {
-                            let _ = jtx.send(RelayMsgOut::Binary(payload.to_vec()));
+                            jtx.send_binary(payload.to_vec());
                         }
                     }
                 }
@@ -532,7 +595,7 @@ async fn handle_relay_host(sock: WebSocket, st: RelayState) {
 
     if let Some(room) = st.rooms.lock().unwrap().remove(&code) {
         for (_, jtx) in room.joiners {
-            let _ = jtx.send(RelayMsgOut::Close(1001, "Host closed room".to_string()));
+            jtx.send_control(RelayMsgOut::Close(1001, "Host closed room".to_string()));
         }
     }
     drop(tx);
@@ -553,7 +616,25 @@ async fn relay_join_ws(
 async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: String) {
     let (mut sink, mut stream) = sock.split();
     let code = normalize_code(&raw);
-    let (tx, mut rx) = mpsc::unbounded_channel::<RelayMsgOut>();
+    let mut setup_err = None;
+    {
+        let guard = st.rooms.lock().unwrap();
+        if code.is_empty() || !guard.contains_key(&code) {
+            setup_err = Some((4404u16, "Room not found"));
+        } else if guard.get(&code).map(|r| r.joiners.len() >= MAX_JOINERS).unwrap_or(true) {
+            setup_err = Some((4403u16, "Room full"));
+        }
+    }
+    if let Some((close_code, reason)) = setup_err {
+        let _ = sink
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: close_code,
+                reason: reason.into(),
+            })))
+            .await;
+        return;
+    }
+    let (tx, write_task) = spawn_relay_writer(sink);
     let setup = 'setup: {
         let mut guard = st.rooms.lock().unwrap();
         let Some(room) = guard.get_mut(&code) else {
@@ -577,7 +658,7 @@ async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: Stri
                 room.joiners.insert(assigned, tx.clone());
                 let host_tx = room.host_tx.clone();
                 let query = if q.is_empty() { String::new() } else { format!("?{}", q) };
-                let _ = host_tx.send(RelayMsgOut::Text(
+                host_tx.send_control(RelayMsgOut::Text(
                     json!({ "t": "_open", "cid": assigned, "query": query }).to_string(),
                 ));
                 Some((assigned, host_tx))
@@ -593,40 +674,11 @@ async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: Stri
                 (4403, "Room full")
             }
         };
-        let _ = sink
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: close_code,
-                reason: reason.into(),
-            })))
-            .await;
+        tx.send_control(RelayMsgOut::Close(close_code, reason.to_string()));
+        drop(tx);
+        let _ = write_task.await;
         return;
     };
-
-    let write_task = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            match m {
-                RelayMsgOut::Text(s) => {
-                    if sink.send(Message::Text(s.into())).await.is_err() {
-                        break;
-                    }
-                }
-                RelayMsgOut::Binary(b) => {
-                    if sink.send(Message::Binary(b.into())).await.is_err() {
-                        break;
-                    }
-                }
-                RelayMsgOut::Close(c, r) => {
-                    let _ = sink
-                        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                            code: c,
-                            reason: r.into(),
-                        })))
-                        .await;
-                    break;
-                }
-            }
-        }
-    });
 
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
@@ -636,14 +688,14 @@ async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: Stri
                 out.push(TYPE_TEXT);
                 out.push(cid);
                 out.extend_from_slice(bytes);
-                let _ = host_tx.send(RelayMsgOut::Binary(out));
+                host_tx.send_control(RelayMsgOut::Binary(out));
             }
             Message::Binary(buf) => {
                 let mut out = Vec::with_capacity(2 + buf.len());
                 out.push(TYPE_BINARY);
                 out.push(cid);
                 out.extend_from_slice(&buf);
-                let _ = host_tx.send(RelayMsgOut::Binary(out));
+                host_tx.send_binary(out);
             }
             Message::Close(frame) => {
                 let (c, r) = frame
@@ -652,7 +704,7 @@ async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: Stri
                 if let Some(room) = st.rooms.lock().unwrap().get_mut(&code) {
                     room.joiners.remove(&cid);
                 }
-                let _ = host_tx.send(RelayMsgOut::Text(
+                host_tx.send_control(RelayMsgOut::Text(
                     json!({ "t": "_close", "cid": cid, "code": c, "reason": r }).to_string(),
                 ));
                 break;
@@ -663,7 +715,7 @@ async fn handle_relay_join(sock: WebSocket, st: RelayState, raw: String, q: Stri
 
     if let Some(room) = st.rooms.lock().unwrap().get_mut(&code) {
         if room.joiners.remove(&cid).is_some() {
-            let _ = host_tx.send(RelayMsgOut::Text(
+            host_tx.send_control(RelayMsgOut::Text(
                 json!({ "t": "_close", "cid": cid, "code": 1006, "reason": "closed" }).to_string(),
             ));
         }
@@ -741,5 +793,91 @@ mod tests {
         assert!(parse_target("", "").is_err());
         assert!(parse_target("ftp://example.com", "").is_err());
         assert!(parse_target("ab-cd23", "").is_err());
+    }
+
+    #[test]
+    fn virtual_socket_caps_binary_and_keeps_text_separate() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayOut>();
+        let (bin_tx, mut bin_rx) = mpsc::channel::<(Vec<u8>, usize)>(RELAY_BINARY_QUEUE);
+        let bin_queued = Arc::new(AtomicUsize::new(0));
+        let vs = VirtualSocket {
+            cid: 3,
+            host_tx: out_tx,
+            bin_tx,
+            bin_queued: bin_queued.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let frame = vec![7u8; 40_000];
+        for _ in 0..32 {
+            vs.send_binary(&frame);
+        }
+        // Byte cap drops excess frames without blocking or leaking bin_queued.
+        let queued_bytes = bin_queued.load(Ordering::Relaxed);
+        assert!(queued_bytes <= RELAY_BINARY_LIMIT + frame.len() + 2);
+        let mut count = 0;
+        let mut sum = 0;
+        while let Ok((b, sz)) = bin_rx.try_recv() {
+            assert_eq!(b[0], TYPE_BINARY);
+            assert_eq!(b[1], 3);
+            assert_eq!(sz, b.len());
+            sum += sz;
+            count += 1;
+        }
+        assert!(count > 0 && count <= RELAY_BINARY_QUEUE);
+        assert_eq!(sum, queued_bytes);
+        // 100 small 2.5 KB video frames (~250 KB < 512 KB) must all enqueue without slot drops.
+        bin_queued.store(0, Ordering::Relaxed);
+        let small = vec![5u8; 2_500];
+        for _ in 0..100 {
+            vs.send_binary(&small);
+        }
+        let mut small_count = 0;
+        while bin_rx.try_recv().is_ok() {
+            small_count += 1;
+        }
+        assert_eq!(small_count, 100);
+        // Control text always goes on the prioritized host_tx channel, never blocked by video.
+        vs.send_text("{\"t\":\"ping\"}".to_string());
+        match out_rx.try_recv().unwrap() {
+            RelayOut::Binary(b) => {
+                assert_eq!(b[0], TYPE_TEXT);
+                assert_eq!(b[1], 3);
+                assert_eq!(&b[2..], b"{\"t\":\"ping\"}");
+            }
+            other => panic!("expected TYPE_TEXT frame on control queue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relay_sender_drops_video_past_budget_and_keeps_control() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<RelayMsgOut>();
+        let (bin_tx, mut bin_rx) = mpsc::channel::<(Vec<u8>, usize)>(RELAY_BINARY_QUEUE);
+        let bin_queued = Arc::new(AtomicUsize::new(0));
+        let sender = RelaySender { control: ctrl_tx, binary: bin_tx, bin_queued: bin_queued.clone() };
+        for _ in 0..32 {
+            sender.send_binary(vec![9u8; 40_000]);
+        }
+        let queued = bin_queued.load(Ordering::Relaxed);
+        assert!(queued <= RELAY_BINARY_LIMIT + 40_000);
+        let mut count = 0;
+        let mut sum = 0;
+        while let Ok((b, sz)) = bin_rx.try_recv() {
+            assert_eq!(sz, b.len());
+            sum += sz;
+            count += 1;
+        }
+        assert!(count > 0 && count <= RELAY_BINARY_QUEUE);
+        assert_eq!(sum, queued);
+        bin_queued.store(0, Ordering::Relaxed);
+        for _ in 0..100 {
+            sender.send_binary(vec![4u8; 2_500]);
+        }
+        let mut small_count = 0;
+        while bin_rx.try_recv().is_ok() {
+            small_count += 1;
+        }
+        assert_eq!(small_count, 100);
+        sender.send_control(RelayMsgOut::Text("ctrl".to_string()));
+        assert!(matches!(ctrl_rx.try_recv().unwrap(), RelayMsgOut::Text(s) if s == "ctrl"));
     }
 }

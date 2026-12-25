@@ -8,13 +8,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const ALL = ['lint', 'server', 'v2-e2e', 'relaydefault', 'join', 'hostrun', 'loot', 'four', 'app', 'boot', 'skillmotion', 'title', 'intro', 'two', 'events', 'kept', 'loadfade', 'frontdoor', 'lobbyroom', 'lobby', 'lobbysave', 'lobbyswitch', 'lobbysoak', 'doorway', 'inputs', 'olderjoin', 'tunneldrop', 'uifix', 'roomfix', 'ghost', 'crow', 'hounds', 'houndhold', 'smashpit', 'crossed', 'holds', 'refight', 'reports', 'scenes', 'slips', 'lift', 'walk', 'meterline', 'transfer', 'follow', 'paste', 'differs', 'strange', 'midfight', 'dropfight', 'slowlink', 'deafwatch', 'streamopt', 'humans', 'publish', 'pointer', 'pad', 'deck', 'import', 'buckman', 'oldsaves', 'party', 'carry', 'followers', 'battle', 'encounter', 'death', 'ending', 'endpartner', 'mahabre', 'sleep', 'rules', 'traps', 'hexen', 'hunger', 'trade', 'cast', 'talk', 'chat', 'scroll', 'softlocks', 'doors', 'gaps', 'playback', 'hostresume', 'lifecycle', 'resume', 'recovery', 'stamps', 'reconnect', 'gpulost', 'quietline', 'bot', 'ai', 'plain', 'minds', 'codex', 'ai-resume', 'recall', 'partner', 'pit', 'pitc', 'setup', 'plays', 'soak'];
+const ALL = ['lint', 'server', 'v2-e2e', 'relaydefault', 'join', 'hostrun', 'loot', 'four', 'app', 'boot', 'skillmotion', 'title', 'intro', 'two', 'events', 'kept', 'loadfade', 'frontdoor', 'lobbyroom', 'lobby', 'lobbysave', 'lobbyswitch', 'lobbysoak', 'doorway', 'inputs', 'olderjoin', 'tunneldrop', 'uifix', 'roomfix', 'ghost', 'crow', 'hounds', 'houndhold', 'smashpit', 'crossed', 'holds', 'refight', 'reports', 'playthrough', 'scenes', 'slips', 'lift', 'walk', 'meterline', 'transfer', 'follow', 'paste', 'differs', 'strange', 'midfight', 'dropfight', 'slowlink', 'deafwatch', 'streamopt', 'humans', 'publish', 'pointer', 'pad', 'deck', 'import', 'buckman', 'oldsaves', 'party', 'carry', 'followers', 'battle', 'encounter', 'death', 'ending', 'endpartner', 'mahabre', 'sleep', 'rules', 'traps', 'hexen', 'hunger', 'trade', 'cast', 'talk', 'chat', 'scroll', 'softlocks', 'doors', 'gaps', 'playback', 'hostresume', 'lifecycle', 'resume', 'recovery', 'stamps', 'reconnect', 'gpulost', 'quietline', 'bot', 'ai', 'plain', 'minds', 'codex', 'ai-resume', 'recall', 'partner', 'pit', 'pitc', 'setup', 'plays', 'soak'];
 // The suites where how the players are connected can change the outcome: joining, moving
 // between maps, fights and their picture, dropped lines, what is carried over the line.
 // The gate runs every suite as shipped, and only these in its other ways of connecting
 // (FH_TEST_LINE=1). The rest (the partner's own play, menus, the launcher, start-up) do the
 // same thing on any line: four full passes of them were an hour of the gate's 80 minutes.
-const LINE = new Set(['join', 'hostrun', 'loot', 'four', 'title', 'two', 'events', 'kept', 'loadfade', 'frontdoor', 'lobby', 'lobbysave', 'lobbyswitch', 'lobbysoak', 'doorway', 'olderjoin', 'ghost', 'crow', 'hounds', 'houndhold', 'smashpit', 'crossed', 'holds', 'refight', 'scenes', 'lift',
+const LINE = new Set(['join', 'hostrun', 'loot', 'four', 'title', 'two', 'events', 'kept', 'loadfade', 'frontdoor', 'lobby', 'lobbysave', 'lobbyswitch', 'lobbysoak', 'doorway', 'olderjoin', 'ghost', 'crow', 'hounds', 'houndhold', 'smashpit', 'crossed', 'holds', 'refight', 'playthrough', 'scenes', 'lift',
     'meterline', 'transfer', 'follow', 'paste', 'differs', 'midfight', 'dropfight', 'slowlink', 'deafwatch', 'streamopt', 'import', 'buckman', 'party', 'carry', 'followers', 'battle',
     'encounter', 'death', 'ending', 'trade', 'cast', 'talk', 'chat', 'doors', 'playback', 'hostresume', 'lifecycle', 'resume', 'recovery', 'stamps', 'reconnect', 'gpulost', 'quietline', 'soak']);
 for (const n of LINE) if (ALL.indexOf(n) < 0) throw new Error('LINE names a suite that is not in ALL: ' + n);
@@ -80,12 +80,32 @@ function runOne(name, again) {
 
 (async () => {
     const started = Date.now();
+    const total = queue.length;
+    let done = 0;
+    const active = new Set();
     const failed = [];
+    const writeProgress = (phase) => {
+        const file = process.env.FH_GATE_PROGRESS;
+        if (!file) return;
+        const gateStart = Number(process.env.FH_GATE_START) || started;
+        const mode = process.env.FH_GATE_MODE || 'run';
+        const sec = Math.round((Date.now() - gateStart) / 1000);
+        const mins = Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
+        const line = `[${mode}] ${done}/${total} done (${failed.length} failed, ${mins} elapsed)${phase ? ' · ' + phase : ''}${active.size ? ' · running: ' + [...active].join(', ') : ''}\n`;
+        try { fs.writeFileSync(file, line); } catch (e) { /* best-effort status */ }
+    };
+    writeProgress();
     await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => {
         // Never kill active browsers. Drain them before the usual solo retries.
         while (queue.length && !(process.env.FH_TEST_BAIL === '1' && failed.length)) {
             const name = queue.shift();
-            if (!(await runOne(name))) failed.push(name);
+            active.add(name);
+            writeProgress();
+            const ok = await runOne(name);
+            active.delete(name);
+            done++;
+            if (!ok) failed.push(name);
+            writeProgress();
         }
     }));
     const skipped = queue.length;
@@ -100,6 +120,7 @@ function runOne(name, again) {
     for (const name of failed) {
         let passes = 0;
         for (let i = 0; i < 3; i++) {
+            writeProgress(`retrying ${name} (${i + 1}/3)`);
             console.log(`again, alone (${i + 1} of 3): ${name}`);
             if (!(await runOne(name, true))) break;
             passes++;

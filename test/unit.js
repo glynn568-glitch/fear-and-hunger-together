@@ -629,3 +629,57 @@ test('cloud staging refuses unaudited paths and bytes from a different build', (
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('census excludes troop-only switches, throne/Trortur private switches, and TerraxLighting D lights', () => {
+    const census = JSON.parse(fs.readFileSync(path.join(ROOT, 'client', 'census.json'), 'utf8'));
+    const sw = new Set(census.sw);
+    const ssPrivate = new Set(census.ssPrivate || []);
+    // Bug #7: battle-only switches touched exclusively in Troops.json must never sync.
+    for (const id of [1807, 1808, 2002, 2003, 2185]) {
+        assert.equal(sw.has(id), false, `troop-only switch ${id} must not be shared`);
+    }
+    // Bug #9 / #2: local throne sitting/cutscene switches and Trortur hide latch must stay private.
+    for (const id of [1839, 1845, 2286, 2968]) {
+        assert.equal(sw.has(id), false, `local cutscene switch ${id} must not be shared`);
+    }
+    // Overworld-referenced progression switches must remain shared.
+    for (const id of [652, 1847, 2748, 2965, 2967]) {
+        assert.equal(sw.has(id), true, `progression switch ${id} must remain shared`);
+    }
+    // Bug #12a: TerraxLighting conditional lights (including Map 125 EV360..371 D) must be ssPrivate.
+    for (let ev = 360; ev <= 371; ev++) {
+        assert.equal(ssPrivate.has(`125,${ev},D`), true, `Map 125 EV${ev} TerraxLighting D must be ssPrivate`);
+    }
+    assert.ok(ssPrivate.size >= 700, `expected >= 700 ssPrivate entries, got ${ssPrivate.size}`);
+});
+
+test('room.js drops binary video frames once receiver buffer exceeds 512 KB while keeping text', () => {
+    const tmp = makeTempDir('backpressure');
+    const { Room } = require('../room');
+    try {
+        const room = new Room(tmp);
+        const ws1 = createMockSocket();
+        const ws2 = createMockSocket();
+        room.accept(ws1, true);
+        room.accept(ws2, false);
+        ws1.pushJson({ t: 'name', name: 'Ann', token: 't1' });
+        ws2.pushJson({ t: 'name', name: 'Bo', token: 't2' });
+
+        // Above 512 KB, video drops; text control still gets delivered.
+        ws2.bufferedAmount = 600000;
+        const binBefore = ws2.sent.filter((m) => Buffer.isBuffer(m)).length;
+        room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0xaa, 0xbb]));
+        room.onBinary(room.peers.get(1), Buffer.from([3, 1, 2, 0xcc, 0xdd]));
+        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binBefore, 'binary frames dropped past 512 KB');
+        const textBefore = ws2.all('chat').length;
+        ws1.pushJson({ t: 'chat', id: 'bp1', text: 'still gets through' });
+        assert.equal(ws2.all('chat').length, textBefore + 1, 'text control passes even when video drops');
+
+        // Below 512 KB, video flows normally.
+        ws2.bufferedAmount = 100000;
+        room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0xaa, 0xbb]));
+        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binBefore + 1, 'binary frame delivered below 512 KB');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

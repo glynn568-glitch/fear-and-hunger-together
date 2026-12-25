@@ -117,6 +117,7 @@ async function press(page, code) {
         const back = await a.evaluate(() => ({ soul: /Crow Mauler soul/.test(document.getElementById('coop-sheets').textContent), name: (Coop.others().find((p) => p.bot) || {}).name }));
         await a.keyboard.up('Tab');
         check('called back, it is the same body, gear and all', back.soul && back.name === who.name, JSON.stringify(back));
+        await waitHomeSpent(server.saves);
         check('the kept body is spent once it is back', keptHome(server.saves).length === 0, keptHome(server.saves).join(','));
 
         //--- the last person leaving ends the run; a dropped line does not ---
@@ -249,6 +250,7 @@ async function press(page, code) {
             await waitFor(a, () => { const t = document.getElementById('coop-sheets').textContent; return t.length > 40 && !/Nobody else/.test(t); }, 8000, 'the third run\'s partner\'s sheet');
             const third = await a.evaluate(() => /Crow Mauler soul/.test(document.getElementById('coop-sheets').textContent));
             await a.keyboard.up('Tab');
+            await waitHomeSpent(server.saves);
             check('a body kept in one run is not called into the next', !third && keptHome(server.saves).length === 0, String(third) + ' / ' + keptHome(server.saves).join(','));
             const thirdWho = await a.evaluate(() => { const p = Coop.others().find((q) => q.bot); return { name: p.name, ini: (p.ini || [])[0] }; });
             await press(a, 'F8');
@@ -465,6 +467,12 @@ async function press(page, code) {
 function keptHome(saves) {
     const dir = require('path').join(saves, 'parked', 'home');
     try { return require('fs').readdirSync(dir).filter((n) => /\.json$/i.test(n)); } catch (e) { return []; }
+}
+
+// The kept body is retired once the partner completes its first safe chunked
+// checkpoint in the run, which can exceed a fixed 3 s sleep under 6-way load.
+async function waitHomeSpent(saves, ms = 15000) {
+    for (const end = Date.now() + ms; Date.now() < end && keptHome(saves).length > 0;) await sleep(200);
 }
 
 // How the body kept from F8 under this name comes back (droppedAs: '' as it stands, 'guest' or 'owner' of a fight).

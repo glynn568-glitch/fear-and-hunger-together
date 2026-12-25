@@ -678,7 +678,7 @@ impl Room {
                 seen[seen_len] = target_id;
                 seen_len += 1;
                 let Some(target) = g.peers.get(&target_id) else { continue };
-                if target.buffered.load(Ordering::Relaxed) > 3_000_000 {
+                if target.buffered.load(Ordering::Relaxed) > 512_000 {
                     continue;
                 }
                 g.deliver_id(target_id, out.clone(), true, &self.inner);
@@ -687,7 +687,7 @@ impl Room {
         }
         let target_id = raw[1];
         let Some(target) = g.peers.get(&target_id) else { return };
-        if target.buffered.load(Ordering::Relaxed) > 3_000_000 {
+        if target.buffered.load(Ordering::Relaxed) > 512_000 {
             return;
         }
         raw[1] = peer_id;

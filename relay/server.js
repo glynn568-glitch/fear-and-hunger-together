@@ -100,7 +100,7 @@ function startRelay(port) {
                 if (!j || j.readyState !== WebSocket.OPEN) return;
                 const payload = buf.subarray(2);
                 if (kind === TYPE_TEXT) j.send(payload.toString('utf8'));
-                else if (kind === TYPE_BINARY) j.send(payload, { binary: true });
+                else if (kind === TYPE_BINARY && j.bufferedAmount <= 512 * 1024) j.send(payload, { binary: true });
             });
 
             const closeRoom = () => {
@@ -130,6 +130,7 @@ function startRelay(port) {
 
             ws.on('message', (data, isBinary) => {
                 if (room.host.readyState !== WebSocket.OPEN) return;
+                if (isBinary && room.host.bufferedAmount > 512 * 1024) return;
                 const body = Buffer.isBuffer(data) ? data : Buffer.from(data);
                 const out = Buffer.allocUnsafe(2 + body.length);
                 out[0] = isBinary ? TYPE_BINARY : TYPE_TEXT;

@@ -136,6 +136,74 @@
         }
     });
 
+    // A shared switch can flip tiles underneath a partner from walkable to solid
+    // (Salmonsnake head on Map 11, 12/24), entombing them. Detect solid-event or
+    // 4-way tile traps and step them to the nearest free walkable tile.
+    function solidEventAt(x, y) {
+        return $gameMap.eventsXyNt(x, y).some((ev) => !ev._erased && ev.isNormalPriority());
+    }
+    function playerCanStep(x, y) {
+        return [2, 4, 6, 8].some((d) => $gamePlayer.canPass(x, y, d));
+    }
+    function walkableEscapeTile(x, y) {
+        if (!$gameMap.isValid(x, y) || solidEventAt(x, y)) return false;
+        return [2, 4, 6, 8].some((d) => {
+            if (!$gamePlayer.canPass(x, y, d)) return false;
+            const nx = $gameMap.roundXWithDirection(x, d);
+            const ny = $gameMap.roundYWithDirection(y, d);
+            return $gamePlayer.canPass(nx, ny, $gamePlayer.reverseDir(d));
+        });
+    }
+    Coop.playerTrappedInSolid = function () {
+        if (!window.$gameMap || !window.$gamePlayer || $gamePlayer.isThrough()) return false;
+        const px = $gamePlayer.x, py = $gamePlayer.y;
+        return solidEventAt(px, py) || !playerCanStep(px, py);
+    };
+    Coop.nudgeOutOfSolid = function (manual) {
+        if (!(SceneManager._scene instanceof Scene_Map) || !window.$gameMap || !window.$gamePlayer) return false;
+        const mapId = $gameMap.mapId();
+        if (!manual && (mapId === 10 || mapId === 86 || $gamePlayer.isTransferring() || $gamePlayer.isThrough()
+            || $gamePlayer.isTransparent() || $gamePlayer.isMoveRouteForcing() || $gameMap.isEventRunning()
+            || Coop.dead || Coop.battle)) return false;
+        if (!Coop.playerTrappedInSolid()) return false;
+        const px = $gamePlayer.x, py = $gamePlayer.y;
+        const seen = new Set([px + ',' + py]);
+        const queue = [[px, py, 0]];
+        const peers = Coop.peersHere ? Coop.peersHere() : [];
+        const safe = (x, y) => !$gameMap.eventsXy(x, y).some((ev) => !ev._erased && ev.isTriggerIn([1, 2]))
+            && !(Coop.trapAt && Coop.trapAt(x, y));
+        let best = null, bestDist = Infinity, fallback = null;
+        while (queue.length) {
+            const [x, y, dist] = queue.shift();
+            if (dist > bestDist) break;
+            if (dist > 0 && walkableEscapeTile(x, y)) {
+                if (safe(x, y)) {
+                    const peerScore = peers.length ? Math.min.apply(null, peers.map((p) => Math.abs(p.x - x) + Math.abs(p.y - y))) : 0;
+                    if (!best || peerScore < best.peerScore) { best = { x, y, peerScore }; bestDist = dist; }
+                } else if (!fallback) {
+                    fallback = { x, y };
+                }
+            }
+            if (dist >= 10) continue;
+            for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+                const nx = x + dx, ny = y + dy;
+                if (!$gameMap.isValid(nx, ny)) continue;
+                const key = nx + ',' + ny;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                queue.push([nx, ny, dist + 1]);
+            }
+        }
+        const dest = best || fallback;
+        if (!dest) return false;
+        $gamePlayer.locate(dest.x, dest.y);
+        $gamePlayer.refreshBushDepth();
+        if (Coop.reportPresence) Coop.reportPresence(true);
+        if (Coop.note) Coop.note('nudged out of solid tile (' + px + ',' + py + ') -> (' + dest.x + ',' + dest.y + ') on map ' + mapId);
+        if (!manual && Coop.toast) Coop.toast('Moved clear of a newly blocked tile.', 4000);
+        return true;
+    };
+
     // The game has scripts that can leave the player locked in place with
     // nothing running that will ever release them. Ctrl+Shift+U drops
     // whatever script is holding the map and hands control back.
@@ -157,7 +225,8 @@
         if (tone && tone[0] <= -200 && tone[1] <= -200 && tone[2] <= -200) $gameScreen.startTint([0, 0, 0, 0], 30);
         if ($gamePlayer.isTransparent()) $gamePlayer.setTransparent(false);
         if (window.$gameSystem && !$gameSystem.isMenuEnabled()) $gameSystem.enableMenu();
-        if (window.Coop && Coop.toast) Coop.toast('Unstuck: the running script was dropped.');
+        const nudged = Coop.nudgeOutOfSolid(true);
+        if (window.Coop && Coop.toast) Coop.toast(nudged ? 'Unstuck: moved clear of a blocked tile and dropped the running script.' : 'Unstuck: the running script was dropped.');
     });
 
     // The engine's error line is an empty strip across the middle of the
@@ -876,6 +945,38 @@
         if ((cmd === 'CREATEFILTER' || cmd === 'SETFILTER') && window.$gameSwitches && !$gameSwitches.value(3520)) return;
         _pluginCommand.call(this, command, args);
     };
+
+    // Optimize starts bestPerformance at -1000, so 0-stat cursed items carrying
+    // TRAIT_EQUIP_LOCK (code 53: Ring of the still-blood, Thorned ring, Penance armor)
+    // beat an empty slot and lock it permanently. Skip them during Optimize while
+    // keeping manual equip and TRAIT_EQUIP_SEAL (54, two-handed weapons) intact.
+    function isEquipLocked(item) {
+        return !!(item && item.traits && item.traits.some((t) => t.code === Game_BattlerBase.TRAIT_EQUIP_LOCK));
+    }
+    const _bestEquipItem = Game_Actor.prototype.bestEquipItem;
+    Game_Actor.prototype.bestEquipItem = function (slotId) {
+        const hadOwn = Object.prototype.hasOwnProperty.call($gameParty, 'equipItems');
+        const orig = $gameParty.equipItems;
+        $gameParty.equipItems = function () {
+            return orig.call(this).filter((item) => !isEquipLocked(item));
+        };
+        try { return _bestEquipItem.call(this, slotId); } finally {
+            if (hadOwn) $gameParty.equipItems = orig; else delete $gameParty.equipItems;
+        }
+    };
+    if (Game_Actor.prototype.bestEquipWeapon) {
+        const _bestEquipWeapon = Game_Actor.prototype.bestEquipWeapon;
+        Game_Actor.prototype.bestEquipWeapon = function (wtypeId) {
+            const hadOwn = Object.prototype.hasOwnProperty.call($gameParty, 'weapons');
+            const orig = $gameParty.weapons;
+            $gameParty.weapons = function () {
+                return orig.call(this).filter((item) => !isEquipLocked(item));
+            };
+            try { return _bestEquipWeapon.call(this, wtypeId); } finally {
+                if (hadOwn) $gameParty.weapons = orig; else delete $gameParty.weapons;
+            }
+        };
+    }
 
     // A troop-wide lethal wipe (command 331: -1, decrease, >= 9999, allow KO)
     // skips hidden members because changeHp checks isAlive(), and

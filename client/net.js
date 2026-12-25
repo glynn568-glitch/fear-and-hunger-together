@@ -73,7 +73,7 @@ Coop.send = function (msg) {
 
 // Message for one player only.
 Coop.sendTo = function (id, kind, body) {
-    Coop.send(Object.assign({ t: 'to', to: id, k: kind }, body));
+    Coop.send(Object.assign({}, body, { t: 'to', to: id, k: kind }));
 };
 
 // Binary payloads (battle frames) carry a two-byte header: kind, target id.
@@ -81,7 +81,7 @@ Coop.sendTo = function (id, kind, body) {
 Coop.sendBinary = function (kind, targetId, buffer) {
     const ws = Coop._ws;
     if (!ws || ws.readyState !== 1) return false;
-    if (ws.bufferedAmount > 1500000) return false; // link is behind; drop this one
+    if (ws.bufferedAmount > 262144) return false; // link is behind; drop this one
     const out = new Uint8Array(buffer.byteLength + 2);
     out[0] = kind;
     out[1] = targetId;
@@ -95,7 +95,7 @@ Coop.sendBinary = function (kind, targetId, buffer) {
 Coop.sendBinaryMulti = function (kind, targetIds, buffer) {
     const ws = Coop._ws;
     if (!ws || ws.readyState !== 1 || !targetIds || !targetIds.length) return false;
-    if (ws.bufferedAmount > 1500000) return false;
+    if (ws.bufferedAmount > 262144) return false;
     const n = Math.min(8, targetIds.length);
     const out = new Uint8Array(buffer.byteLength + 2 + n);
     out[0] = kind;

@@ -352,14 +352,14 @@ class Room {
                 seen.add(tid);
                 const target = this.peers.get(tid);
                 if (!target || target.ws.readyState !== 1) continue;
-                if (target.ws.bufferedAmount > 3000000) continue; // receiver is behind; drop
+                if (target.ws.bufferedAmount > 512000) continue; // receiver is behind; drop video before bloating control traffic
                 this.deliver(target, out, true);
             }
             return;
         }
         const target = this.peers.get(raw[1]);
         if (!target || target.ws.readyState !== 1) return;
-        if (target.ws.bufferedAmount > 3000000) return; // receiver is behind; drop
+        if (target.ws.bufferedAmount > 512000) return; // receiver is behind; drop video before bloating control traffic
         raw[1] = peer.id;
         this.deliver(target, raw, true);
     }

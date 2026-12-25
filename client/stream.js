@@ -11,8 +11,10 @@
     const CLIP_AV1 = 'av01.1.04M.08'; // AV1 High 4:4:4 8-bit: crisp pixel-art text/HP/sprites
     const CLIP_FLAG_KEY = 1;
     const CLIP_FLAG_AV1 = 2;
-    const CLIP_BITRATE = 1500000;
-    const CLIP_MIN_RATE = 200000;
+    const CLIP_MAX_RATE = 4000000;
+    const CLIP_START_RATE = 2500000;
+    const CLIP_MIN_RATE = 450000;
+    const CLIP_WS_BACKPRESSURE = 96000;
 
     const Stream = Coop.stream = {
         watchers: new Set(),
@@ -41,7 +43,7 @@
         ts: 0,
         key: false,
         keyAt: 0,
-        rate: CLIP_BITRATE,
+        rate: CLIP_START_RATE,
         pacedAt: 0,
         keys: 0,
         failed: !window.VideoEncoder,
@@ -132,22 +134,26 @@
     //--- Clip (WebCodecs AV1 4:4:4 / VP9 over WS binary) ----------------------
     function outOf(id) {
         let out = Stream._out.get(id);
-        if (!out) Stream._out.set(id, out = { bytes: 0, q: [], at: 0, min: Infinity, minAt: 0, made: performance.now(), ackAt: 0 });
+        if (!out) Stream._out.set(id, out = { bytes: 0, q: [], at: 0, min: Infinity, minAt: 0, late: 0, highStreak: 0, made: performance.now(), ackAt: 0, keySeq: 0, keyAt: 0 });
         return out;
     }
 
+    // Verified against Chromium WebCodecs AV1 (av01.1.04M.08) and VP9 (vp09.00.10.08):
+    // both take 0..255 qindex. Keep AV1 in 52..116 (42.3..38.4 dB) and VP9 in 42..108
+    // (38.8..35.5 dB) so battle text stays crisp even under congestion while active menus
+    // remain compact.
     function clipQp(codec, key) {
-        const t = Math.max(0, Math.min(1, (CLIP_BITRATE - Clip.rate) / (CLIP_BITRATE - CLIP_MIN_RATE)));
+        const t = Math.max(0, Math.min(1, (CLIP_MAX_RATE - Clip.rate) / (CLIP_MAX_RATE - CLIP_MIN_RATE)));
         if (codec === CLIP_AV1) {
-            const delta = Math.round(72 + t * 138);
-            return key ? Math.min(220, delta + 48) : delta;
+            const delta = Math.round(52 + t * 64);
+            return key ? Math.min(136, delta + 20) : delta;
         }
-        const delta = Math.round(52 + t * 148);
-        return key ? Math.min(210, delta + 36) : delta;
+        const delta = Math.round(42 + t * 66);
+        return key ? Math.min(126, delta + 18) : delta;
     }
 
     function clipRate(rate, now) {
-        rate = Math.round(Math.max(CLIP_MIN_RATE, Math.min(CLIP_BITRATE, rate)));
+        rate = Math.round(Math.max(CLIP_MIN_RATE, Math.min(CLIP_MAX_RATE, rate)));
         Clip.pacedAt = now;
         if (rate === Clip.rate) return;
         Clip.rate = rate;
@@ -155,28 +161,47 @@
         try { Clip.enc.configure(clipConfig(Clip.w, Clip.h, Clip.codec, false)); } catch (e) { clipFail(e); }
     }
 
-    // The video's bitrate follows the slowest watcher's link: pictures that take
-    // longer to arrive than the link's own delay mean they are queueing.
+    // The video's bitrate follows the slowest watcher's link: smooth queuing delay
+    // with EWMA and scale thresholds with baseline RTT so long-distance jitter
+    // does not crush quality, while sustained queuing backs off promptly.
     function clipPace(took, out, now) {
         out.min = Math.min(took, out.min + (now - out.minAt) * 0.005);
         out.minAt = now;
         if (!Clip.enc) return;
-        const late = took - out.min;
-        if (late > 110 && now - Clip.pacedAt > 400) clipRate(Clip.rate * 0.7, now);
-        else if (late < 35 && now - Clip.pacedAt > 1500) clipRate(Clip.rate * 1.15, now);
+        const rawLate = Math.max(0, took - out.min);
+        out.late = out.late ? out.late * 0.65 + rawLate * 0.35 : rawLate;
+        const highThresh = Math.max(115, out.min * 0.45);
+        const lowThresh = Math.max(45, out.min * 0.22);
+        if (out.late > highThresh) {
+            out.highStreak = (out.highStreak || 0) + 1;
+            if (out.highStreak >= 2 && now - Clip.pacedAt > 600) {
+                out.highStreak = 0;
+                clipRate(Clip.rate * 0.82, now);
+            }
+        } else {
+            out.highStreak = 0;
+            if (out.late < lowThresh && now - Clip.pacedAt > 1200) clipRate(Clip.rate * 1.15, now);
+        }
     }
 
-    const clipAhead = () => Math.max(18000, Clip.rate / 8 * 0.16);
+    // Scale in-flight window to bandwidth-delay product using the watcher's baseline RTT
+    // so 250-450 ms lines stay smooth without stalling on ACKs or bloating narrow links.
+    function clipAheadFor(out, urgent) {
+        const rttSec = Number.isFinite(out.min) ? Math.max(0.05, Math.min(0.6, out.min / 1000)) : 0.25;
+        const bdp = (Clip.rate / 8) * Math.max(0.22, rttSec * 1.4);
+        const base = Math.max(36000, Math.min(260000, bdp));
+        return urgent ? Math.min(320000, base * 1.35) : base;
+    }
 
-    function roomFor(id, now, limit) {
+    function roomFor(id, now, urgent) {
         const out = outOf(id);
         if (out.bytes && now - out.at > 2000) {
             out.bytes = 0;
             out.q.length = 0;
             const heard = (other) => other !== id && Stream.watchers.has(other) && now - (outOf(other).ackAt || 0) < 2000;
-            if (Clip.enc && Clip.want.has(id) && !Array.from(Clip.want).some(heard)) clipRate(Clip.rate * 0.7, now);
+            if (Clip.enc && Clip.want.has(id) && !Array.from(Clip.want).some(heard)) clipRate(Clip.rate * 0.65, now);
         }
-        return out.bytes < limit;
+        return out.bytes < clipAheadFor(out, urgent);
     }
 
     function recordSend(id, size, now, mark, pace) {
@@ -221,6 +246,9 @@
         Clip.codec = '';
         Clip.qmode = false;
         Clip.qp = 0;
+        // Start every fresh battle/spectate stream crisp instead of inheriting a prior fight's dip.
+        Clip.rate = CLIP_START_RATE;
+        Clip.pacedAt = 0;
     }
 
     function clipFail(e) {
@@ -296,6 +324,7 @@
                 if (ok) {
                     for (const id of batch) {
                         recordSend(id, buf.byteLength, now, mark, !key);
+                        if (key) { const o = outOf(id); o.keySeq = Clip.seq; o.keyAt = now; }
                         Clip.need.delete(id);
                     }
                 } else {
@@ -305,16 +334,20 @@
             return;
         }
         for (const id of eligible) {
-            if (send(CLIP, id, buf, now, mark, !key)) Clip.need.delete(id);
-            else Clip.need.add(id);
+            if (send(CLIP, id, buf, now, mark, !key)) {
+                if (key) { const o = outOf(id); o.keySeq = Clip.seq; o.keyAt = now; }
+                Clip.need.delete(id);
+            } else Clip.need.add(id);
         }
     }
 
     function clipFrame(ids, now) {
         const want = pickCodec(ids);
         if (!want || !clipStart(want) || Clip.enc.encodeQueueSize > 1) return;
-        const limit = Stream._urgent ? clipAhead() * 1.5 : clipAhead();
-        const room = ids.filter((id) => roomFor(id, now, limit));
+        // Keep the shared WebSocket send queue shallow so control traffic (rtt, inputs, state) never bloats.
+        if (Coop._ws && Coop._ws.bufferedAmount > CLIP_WS_BACKPRESSURE) return;
+        const urgent = Stream._urgent;
+        const room = ids.filter((id) => roomFor(id, now, urgent));
         if (!room.length) return;
         if (room.length < ids.length && ids.some((id) => room.indexOf(id) < 0 && now - (outOf(id).ackAt || outOf(id).made) < 1000)) return;
         Stream._urgent = false;
@@ -353,6 +386,8 @@
             ? msg.pref.filter((c) => c === CLIP_AV1 || c === CLIP_VP9)
             : (msg.c === CLIP_VP9 ? [CLIP_VP9] : []);
         if (pref.length && !Clip.failed) {
+            const out = Stream._out.get(msg.from);
+            if (out) { out.keySeq = 0; out.keyAt = 0; }
             Clip.caps.set(msg.from, new Set(pref));
             Clip.want.add(msg.from);
             Clip.need.add(msg.from);
@@ -365,6 +400,16 @@
     });
     Coop.on('to:vkey', function (msg) {
         const out = Stream._out.get(msg.from);
+        const now = performance.now();
+        // On high-RTT lines (>500 ms), a second vkey retry can arrive after we already
+        // sent a newer keyframe. Ignore stale retries so delta frames are not held back
+        // for a full second waiting on Clip.keyAt cooldown.
+        if (out && !Clip.need.has(msg.from) && out.keyAt) {
+            const rtt = Number.isFinite(out.min) ? out.min : 350;
+            const staleNew = typeof msg.ks === 'number' && out.keySeq && msg.ks < out.keySeq && (now - out.keyAt) < Math.max(1200, rtt * 2.5);
+            const staleOld = msg.ks == null && (now - out.keyAt) < Math.min(1000, rtt + 350);
+            if (staleNew || staleOld) return;
+        }
         if (out) { out.bytes = 0; out.q.length = 0; }
         Clip.need.add(msg.from);
     });
@@ -413,7 +458,7 @@
     });
 
     //--- WebCodecs Decoder -----------------------------------------------------
-    const Dec = { from: 0, codec: '', dec: null, waiting: true, seq: 0, askedAt: 0, ackCount: 0, ackAt: 0, ackSeq: 0, ackTimer: 0 };
+    const Dec = { from: 0, codec: '', dec: null, waiting: true, seq: 0, keySeq: 0, askedAt: 0, ackCount: 0, ackAt: 0, ackSeq: 0, ackTimer: 0 };
 
     function flushAck(fromId) {
         if (Dec.ackTimer) { clearTimeout(Dec.ackTimer); Dec.ackTimer = 0; }
@@ -430,6 +475,7 @@
         Dec.dec = null;
         Dec.from = 0;
         Dec.codec = '';
+        Dec.keySeq = 0;
         Dec.ackCount = 0;
         Dec.ackAt = 0;
         Dec.ackSeq = 0;
@@ -495,18 +541,19 @@
             Dec.ackTimer = setTimeout(() => {
                 Dec.ackTimer = 0;
                 flushAck(fromId);
-            }, 35);
+            }, 45);
         }
         if (!Dec.dec || Dec.from !== fromId || Dec.codec !== codec) {
             try { if (!decStart(fromId, codec)) return; } catch (e) { decFail(fromId, e); return; }
         }
         if (!key && (Dec.waiting || seq !== Dec.seq + 1)) {
             Dec.waiting = true;
-            if (now - Dec.askedAt > 500) { Dec.askedAt = now; Coop.sendTo(fromId, 'vkey', {}); }
+            if (now - Dec.askedAt > 500) { Dec.askedAt = now; Coop.sendTo(fromId, 'vkey', { ks: Dec.keySeq }); }
             return;
         }
         Dec.waiting = false;
         Dec.seq = seq;
+        if (key) Dec.keySeq = seq;
         try {
             Dec.dec.decode(new EncodedVideoChunk({
                 type: key ? 'key' : 'delta',

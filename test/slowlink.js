@@ -3,9 +3,13 @@
 // relay, and it, the owner's messages and the guest's keys stay fresh instead
 // of queueing up behind pictures for seconds.
 const { twoPlayers, checker, sleep, waitFor } = require('./common');
+const { shot } = require('./lib');
 
-async function link(check, port, rate, lag, label) {
-    const w = await twoPlayers(port, { env: { FH_RELAY: null, FH_RATE: String(rate), FH_LAG: String(lag) } });
+async function link(check, port, rate, lag, label, opts = {}) {
+    const jitter = opts.jitter || 0;
+    const env = { FH_RELAY: null, FH_RATE: String(rate), FH_LAG: String(lag) };
+    if (jitter) env.FH_JITTER = String(jitter);
+    const w = await twoPlayers(port, { env });
     const { a, b } = w;
     try {
         check(label + ': pictures go through the host', await a.evaluate(() => Coop.relayOnly));
@@ -31,14 +35,82 @@ async function link(check, port, rate, lag, label) {
         const got = await b.evaluate(() => ({ ages: Coop.viewer.ages.slice(), pings: PINGS.slice(), frames: Coop.viewer.frames - F0, clip: Coop.viewer.clip }));
         const keys = await a.evaluate(() => KEYLAG.slice());
         const up = await a.evaluate(() => UP);
+        const clipState = await a.evaluate(() => ({ codec: Coop.stream.clip.codec, qmode: Coop.stream.clip.qmode, qp: Coop.stream.clip.qp, rate: Coop.stream.clip.rate }));
         const q = (list, p) => { const s = list.slice().sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(s.length * p))] : Infinity; };
-        const detail = `${got.clip ? 'video' : 'stills'} ${Math.round(up * 8 / secs / 1000)} kbit/s, ${(got.frames / secs).toFixed(1)} pictures/s, age typical ${q(got.ages, 0.5)} p95 ${q(got.ages, 0.95)} ms; messages typical ${q(got.pings, 0.5)} p95 ${q(got.pings, 0.95)} ms; keys worst ${q(keys, 1)} ms`;
+        const detail = `${got.clip ? 'video' : 'stills'} ${Math.round(up * 8 / secs / 1000)} kbit/s, ${(got.frames / secs).toFixed(1)} pictures/s, qp=${clipState.qp}, rate=${Math.round(clipState.rate / 1000)}k, age typical ${q(got.ages, 0.5)} p95 ${q(got.ages, 0.95)} ms; messages typical ${q(got.pings, 0.5)} p95 ${q(got.pings, 0.95)} ms; keys worst ${q(keys, 1)} ms`;
         console.log(label + ': ' + detail);
         check(label + ': the picture is video, not stills', got.clip, detail);
         check(label + ': pictures keep coming', got.frames / secs >= 25, detail);
-        check(label + ': pictures are fresh', q(got.ages, 0.5) < 300 + lag && q(got.ages, 0.95) < 700 + lag, detail);
-        check(label + ': the owner\'s messages do not wait behind pictures', got.pings.length >= 20 && q(got.pings, 0.95) < 700 + lag, detail);
-        check(label + ': the guest\'s keys reach the owner at once', keys.length >= 6 && q(keys, 1) < 300 + lag * 2, detail);
+        check(label + ': pictures are fresh', q(got.ages, 0.5) < 300 + lag + jitter && q(got.ages, 0.95) < 700 + lag + jitter * 2, detail);
+        check(label + ': the owner\'s messages do not wait behind pictures', got.pings.length >= 20 && q(got.pings, 0.95) < 700 + lag + jitter * 2, detail);
+        check(label + ': the guest\'s keys reach the owner at once', keys.length >= 6 && q(keys, 1) < 300 + (lag + jitter) * 2, detail);
+        if (opts.checkQuality) {
+            await sleep(700);
+            const imgA = await a.evaluate(() => new Promise((resolve) => {
+                const orig = Graphics.render;
+                Graphics.render = function (stage) {
+                    orig.call(this, stage);
+                    if (!this._rendered) return;
+                    Graphics.render = orig;
+                    const c = document.createElement('canvas'); c.width = 204; c.height = 156;
+                    const x = c.getContext('2d'); x.drawImage(Graphics._canvas, 0, 0, 204, 156);
+                    resolve(Array.from(x.getImageData(0, 0, 204, 156).data));
+                };
+            }));
+            await sleep(600);
+            const imgB = await b.evaluate(() => {
+                const c = document.createElement('canvas'); c.width = 204; c.height = 156;
+                const x = c.getContext('2d'); x.drawImage(Coop.viewer.el, 0, 0, 204, 156);
+                return Array.from(x.getImageData(0, 0, 204, 156).data);
+            });
+            let absSum = 0, lit = 0;
+            for (let i = 0; i < imgA.length; i += 4) {
+                absSum += Math.abs(imgA[i] - imgB[i]) + Math.abs(imgA[i + 1] - imgB[i + 1]) + Math.abs(imgA[i + 2] - imgB[i + 2]);
+                if (imgB[i] + imgB[i + 1] + imgB[i + 2] > 60) lit++;
+            }
+            const meanDiff = absSum / (imgA.length * 0.75);
+            await shot(b, 'slowlink-320ms-viewer');
+            check(label + ': quantizer stays crisp (no high-RTT mush)',
+                clipState.qmode && clipState.qp > 0 && clipState.qp <= 136 && lit > 200 && meanDiff < 12,
+                `qp=${clipState.qp}, lit=${lit}, meanChannelDiff=${meanDiff.toFixed(2)}`);
+
+            // Stale vkey retry from before the latest keyframe must not stall delta frames;
+            // a current vkey (matching the last keyframe) must still request recovery.
+            const vkeyCheck = await a.evaluate((guestId) => {
+                const out = Coop.stream._out.get(guestId);
+                if (!out) return { ok: false, why: 'no out' };
+                const seq = out.keySeq || Coop.stream.clip.seq || 10;
+                out.keySeq = seq;
+                out.keyAt = performance.now();
+                Coop.stream.clip.need.delete(guestId);
+                Coop.emit('to:vkey', { from: guestId, ks: seq - 1 });
+                const staleAdded = Coop.stream.clip.need.has(guestId);
+                Coop.emit('to:vkey', { from: guestId, ks: seq });
+                const freshAdded = Coop.stream.clip.need.has(guestId);
+                Coop.stream.clip.need.delete(guestId);
+                // Also verify the real viewer wire send (Coop.sendTo(..., 'vkey', ...)) preserves the
+                // routing envelope { t: 'to', to, k: 'vkey' } even if a payload collides on t/to/k.
+                const sent = [];
+                const origSend = Coop.send;
+                Coop.send = function (m) { if (m) sent.push(m); };
+                try {
+                    Coop.sendTo(guestId, 'vkey', { ks: seq });
+                    Coop.sendTo(guestId, 'vkey', { k: 99, to: 999, t: 'bad', ks: seq });
+                } finally { Coop.send = origSend; }
+                const wireOk = sent.length === 2
+                    && sent.every((m) => m.t === 'to' && m.to === guestId && m.k === 'vkey' && m.ks === seq);
+                return { ok: !staleAdded && freshAdded && wireOk, staleAdded, freshAdded, wireOk, sent, seq };
+            }, w.idB);
+            check(label + ': stale high-RTT vkey retry does not stall delta frames while fresh vkey recovers',
+                vkeyCheck.ok, JSON.stringify(vkeyCheck));
+
+            // Ending the fight must reset Clip.rate to CLIP_START_RATE so the next fight starts crisp.
+            await a.evaluate(() => { Coop.stream.clip.rate = 500000; BattleManager.abort(); });
+            await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'fight ended');
+            await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'guest returned');
+            const resetRate = await a.evaluate(() => Coop.stream.clip.rate);
+            check(label + ': ending a fight resets stream rate for the next battle', resetRate >= 2000000, 'rate=' + resetRate);
+        }
     } catch (e) { console.error(e); check(label + ': ran to the end', false); }
     const errs = [a, b].map((p) => p.errors);
     check(label + ': no script errors', !errs[0].length && !errs[1].length, [...errs[0], ...errs[1]].slice(0, 3).join(' || ').slice(0, 500));
@@ -49,5 +121,6 @@ async function link(check, port, rate, lag, label) {
     const check = checker();
     await link(check, 8495, 500000, 40, '4 Mbit/s');
     await link(check, 8496, 130000, 80, '1 Mbit/s');
+    await link(check, 8495, 220000, 160, '320 ms RTT + jitter', { jitter: 70, checkQuality: true });
     process.exit(check.finish([]));
 })();

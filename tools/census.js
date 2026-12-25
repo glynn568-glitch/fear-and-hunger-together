@@ -55,6 +55,12 @@ const SW_PRIVATE_IDS = new Set([
     695, 800, 802, 813, 814, 815, 816, 837, 863, 1041, 1042, 1043, 1044, 1045, 1530, 3151,
     // Map 160 EV483 opening fade-in: each player arriving transparent/black-screened must run p0/p1 locally.
     2644,
+    // Throne of Ascension sitting/cutscene states (Maps 125/146): sharing 1839 switched EV338 to an
+    // empty sitting page for the partner and locked them out of Map 160; 1845/2286 are the local
+    // Le'garde throne cutscene latches leading to shared outcome 1847 (Legarde_throne3).
+    1839, 1845, 2286,
+    // Trortur cutscene hiding autorun latch (Maps 3/31/53 EV286 p1): local to the player who hid.
+    2968,
 ]);
 // A playable character's own limbs (CE 240 and the HUNGER_of_* events write
 // them) belong to whoever plays that character and travel in their save.
@@ -118,9 +124,13 @@ for (const s of Object.values(usage.sw)) {
     const on = (s.wVals.on || 0) + (s.wVals.script || 0);
     const off = s.wVals.off || 0;
     const twoWay = on > 0 && off > 0;
+    const allWhere = [...keys(s.w), ...keys(s.r)];
+    // Switches touched only inside Troops.json (boss phase latches, limb/steal state) are
+    // battle-internal; sharing them lets one fight corrupt another (Skin granny 1807, 12/24).
+    const troopOnly = allWhere.length > 0 && allWhere.every((k) => k.startsWith('troop:'));
     let world;
     if (SW_WORLD_IDS.has(s.id)) world = true;
-    else if (SW_PRIVATE_IDS.has(s.id)) world = false;
+    else if (SW_PRIVATE_IDS.has(s.id) || troopOnly) world = false;
     else if (!on && !off) world = false; // never written: nothing to share
     else if (twoWay) world = SW_WORLD_TWO_WAY.test(s.name) && !SW_PRIVATE_NAME.test(s.name);
     else world = !SW_PRIVATE_NAME.test(s.name);
@@ -172,6 +182,25 @@ for (const key of keys(self)) {
 // Map 160 EV483 p1 restores transparency, followers, menu access and screen tone
 // for the arriving player; shared, the first player to finish left the other black-screened.
 ssPrivate['160,483,A'] = 1;
+// TerraxLighting toggles self-switch D locally at runtime for conditional light/fire/flashlight
+// events (e.g. Map 125 EV360..371 flickering on lightid 79). Scan map event notes so they never
+// sync or trip the flap limiter.
+function terraxConditionalLight(note) {
+    if (!note) return false;
+    const args = String(note).split(' ');
+    const cmd = (args.shift() || '').toLowerCase();
+    if (cmd !== 'light' && cmd !== 'fire' && cmd !== 'flashlight') return false;
+    if (cmd === 'flashlight') { args.shift(); args.shift(); }
+    else if (!(Number(args.shift()) >= 0)) return false;
+    args.shift(); // color
+    let next = args.shift();
+    if (typeof next !== 'undefined') {
+        let k = next.substring(0, 1);
+        if (k === 'b' || k === 'B') { next = args.shift(); if (typeof next !== 'undefined') k = next.substring(0, 1); }
+        if (k === 'd' || k === 'D') next = args.shift();
+    }
+    return Number(next) > 0;
+}
 
 // LEVEL1-3_random1..3 decide which enemies and items stand on a dozen maps.
 // A parallel event throws them, which is why the general rule left them
@@ -205,6 +234,18 @@ va[61] = 1;
 const { findGame, readGameJson } = require('./find-game');
 const DATA = path.join(process.env.FH_GAME || findGame(), 'data');
 const commonEvents = readGameJson(path.join(DATA, 'CommonEvents.json'));
+const mapFiles = fs.readdirSync(DATA).filter((f) => /^Map\d+\.json$/.test(f));
+for (const file of mapFiles) {
+    const map = readGameJson(path.join(DATA, file));
+    if (!map || !Array.isArray(map.events)) continue;
+    const mapId = Number(file.slice(3, 6));
+    for (const ev of map.events) {
+        if (!ev || !terraxConditionalLight(ev.note)) continue;
+        const usesD = ev.pages && ev.pages.some((p) => (p.conditions && p.conditions.selfSwitchValid && p.conditions.selfSwitchCh === 'D')
+            || (p.list && p.list.some((c) => c.code === 123 && c.parameters[0] === 'D')));
+        if (!usesD) ssPrivate[mapId + ',' + ev.id + ',D'] = 1;
+    }
+}
 const kept = {};
 const recruits = {};
 function writesShared(list, seen, key) {

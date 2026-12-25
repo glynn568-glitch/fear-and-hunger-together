@@ -53,6 +53,37 @@ const PORT = 8542;
 
         //--- 1. carrying a save on -------------------------------------------------
         check('the run ended: the host chooses again', await lobbyIs(a) && (await lobbyState(a)).saves.some((s) => s.slot === '1'), JSON.stringify(await lobbyState(a)));
+        // Bug #11: newest save shows a Latest badge, playtime, and clock time; Map 73 intro saves are labeled Intro.
+        const pickerInfo = await a.evaluate(() => {
+            const raw1 = StorageManager.load(1);
+            const c = JsonEx.parse(raw1);
+            c.map._mapId = 73;
+            c.coop = Object.assign({}, c.coop || {}, { runId: '', stamp: 0 });
+            StorageManager.save(6, JsonEx.stringify(c));
+            const info = DataManager.loadGlobalInfo() || [];
+            const now = Date.now();
+            info[1] = Object.assign({}, info[1], { timestamp: now, playtime: '03:12:40' });
+            info[6] = Object.assign({}, info[1], { timestamp: now - 3600000, playtime: '00:00:54', coopRun: '' });
+            DataManager.saveGlobalInfo(info);
+            Coop.lobby.render();
+            const btns = Array.from(document.querySelectorAll('#coop-lobby [data-save-slot]')).map((b) => ({
+                slot: b.dataset.saveSlot,
+                latest: !!b.querySelector('.save-latest'),
+                main: (b.querySelector('.save-main') || {}).textContent || '',
+                meta: (b.querySelector('.save-meta') || {}).textContent || '',
+            }));
+            StorageManager.remove(6);
+            info[6] = null;
+            DataManager.saveGlobalInfo(info);
+            Coop.lobby.render();
+            return btns;
+        });
+        check('host save picker marks newest save Latest with playtime/clock and labels Map 73 Intro',
+            pickerInfo.length >= 2 && pickerInfo[0].slot === '1' && pickerInfo[0].latest
+            && /03:12:40/.test(pickerInfo[0].meta) && /\d{1,2}:\d{2}\s[AP]M/.test(pickerInfo[0].meta)
+            && pickerInfo[1].slot === '6' && !pickerInfo[1].latest
+            && /Intro/.test(pickerInfo[1].main) && /00:00:54/.test(pickerInfo[1].meta),
+            JSON.stringify(pickerInfo));
         // A save with no character in it yet, the newest, so it lists at the front (11/24 review: only a buzz).
         await a.evaluate(() => {
             const chars = [661, 662, 663, 664], was = chars.map((s) => $gameSwitches._data[s]);

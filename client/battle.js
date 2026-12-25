@@ -197,7 +197,7 @@
         }
         const snap = partySnapshot();
         Coop.battle = { role: 'guest', owner: msg.from, ownerName: peerName(msg.from), fight: msg.fight || '', backup: JSON.stringify(snap), since: Date.now(), mine: [] };
-        Coop.sendTo(msg.from, 'bjoin', snap);
+        Coop.sendTo(msg.from, 'bjoin', Object.assign({ fight: msg.fight || '' }, snap));
         SceneManager.push(Scene_CoopSpectate);
         Coop.reportPresence(true);
     }
@@ -243,9 +243,51 @@
         $gamePlayer.refresh();
     }
 
+    // Pre-battle events across F&H tint the screen pitch black (or white on Map 160)
+    // right before command301 and rely on the Troop Turn 0 event to restore brightness.
+    // Intercepting command301 or aborting a duplicate fight skips Troop Turn 0 and IF_WIN/IF_ESCAPE
+    // cleanup (CE 66, private switches like 410/202), so restore both safely.
+    function restorePreBattleScreen() {
+        if (!window.$gameScreen) return;
+        const tone = $gameScreen.tone ? $gameScreen.tone() : null;
+        const target = $gameScreen._toneTarget;
+        const extreme = (t) => t && ((t[0] <= -200 && t[1] <= -200 && t[2] <= -200) || (t[0] >= 200 && t[1] >= 200 && t[2] >= 200));
+        if (extreme(tone) || extreme(target)) $gameScreen.startTint([0, 0, 0, 0], 15);
+        if ($gameScreen.brightness && $gameScreen.brightness() < 255) $gameScreen.startFadeIn(15);
+    }
+
+    function cleanupSkippedBattle(interp, fromIndex) {
+        restorePreBattleScreen();
+        if (!interp || !interp._list) return;
+        const list = interp._list;
+        const baseIndent = interp._indent;
+        const start = fromIndex == null ? interp._index + 1 : fromIndex;
+        let inCleanup = false;
+        let needsCe66 = false;
+        for (let i = start; i < list.length; i++) {
+            const c = list[i];
+            if (!c || c.indent < baseIndent) break;
+            if (c.indent === baseIndent) {
+                if (c.code === 601 || c.code === 602) { inCleanup = true; continue; }
+                if (c.code === 603 || c.code === 604) { inCleanup = false; if (c.code === 604) break; continue; }
+                break;
+            }
+            if (!inCleanup || c.indent !== baseIndent + 1) continue;
+            if (c.code === 117 && c.parameters[0] === 66) needsCe66 = true;
+            if (c.code === 121 && c.parameters[2] === 1) {
+                for (let id = c.parameters[0]; id <= c.parameters[1]; id++) {
+                    if (!Coop.world.isShared('sw', id)) $gameSwitches.setValue(id, false);
+                }
+            }
+        }
+        if (needsCe66 && window.$gameTemp) $gameTemp.reserveCommonEvent(66);
+    }
+
+    let postSpectateCleanup = false;
     function leaveSpectate() {
         showTurn('');
         Coop.battle = null;
+        postSpectateCleanup = true;
         Coop.reportPresence(true);
     }
 
@@ -284,13 +326,24 @@
         // A late copy of an earlier fight's result never ends this one.
         if (msg.fight && b.fight && msg.fight !== b.fight) return;
         if (msg.aborted) {
+            if (msg.won && msg.ev) {
+                Coop.events.markBeaten(msg.evMap, msg.ev, msg.tr || 0);
+                Coop.events.setPostWinGuard(msg.from, msg.evMap);
+            } else if ((msg.fled || msg.end === 'fled') && msg.ev) {
+                Coop.events.grantFleeImmunity(msg.evMap, msg.ev, 2000);
+            }
             settled.add(b.fight);
             restoreParty(JSON.parse(b.backup));
             if (msg.reason) Coop.toast(msg.reason);
             leaveSpectate();
             return;
         }
-        if (msg.won && msg.ev) Coop.events.markBeaten(msg.evMap, msg.ev);
+        if (msg.won && msg.ev) {
+            Coop.events.markBeaten(msg.evMap, msg.ev, msg.tr || 0);
+            Coop.events.setPostWinGuard(msg.from, msg.evMap);
+        } else if ((msg.fled || msg.end === 'fled') && msg.ev) {
+            Coop.events.grantFleeImmunity(msg.evMap, msg.ev, 2000);
+        }
         comeHome(b, msg);
         if (msg.won) Coop.toast('The fight is won. Anything it dropped went to ' + msg.by + ', who started it.', 5000);
     });
@@ -321,6 +374,10 @@
     const _mapStart = Scene_Map.prototype.start;
     Scene_Map.prototype.start = function () {
         _mapStart.call(this);
+        if (postSpectateCleanup) {
+            postSpectateCleanup = false;
+            if (!$gameMap.isEventRunning()) restorePreBattleScreen();
+        }
         if (Coop.afterSpectate) {
             const fn = Coop.afterSpectate;
             Coop.afterSpectate = null;
@@ -351,10 +408,25 @@
         const leader = $gameParty.leader();
         if (!leader || leader.isDead()) SceneManager.goto(Scene_Gameover);
     };
+    let pendingWinTransfer = null;
+    Coop.on('to:btransfer', function (msg) {
+        if (!Coop.world.live || Coop.dead || !(msg.m > 0) || msg.m === 86) return;
+        pendingWinTransfer = { from: msg.from, fromMap: msg.fromMap, m: msg.m, x: msg.x, y: msg.y, d: msg.d || 2, until: Date.now() + 10000 };
+    });
+
     const _mapUpdateOwed = Scene_Map.prototype.update;
     Scene_Map.prototype.update = function () {
         _mapUpdateOwed.call(this);
         if (owed.length) Coop.settleOwed();
+        if (pendingWinTransfer && this.isActive() && !SceneManager.isSceneChanging() && !Coop.battle && !Coop.dead && !$gamePlayer.isTransferring()) {
+            const t = pendingWinTransfer;
+            if (Date.now() > t.until || $gameMap.mapId() !== t.fromMap) pendingWinTransfer = null;
+            else if (!$gameMap.isEventRunning() && !$gameMessage.isBusy()) {
+                pendingWinTransfer = null;
+                Coop.events.clearPostWinGuard();
+                Coop.transferTo({ id: t.from, m: t.m, x: t.x, y: t.y, d: t.d }, t.d);
+            }
+        }
     };
 
     // The owner gone from here, or this player's own line down: their
@@ -430,15 +502,17 @@
             guests: new Map(), // player id -> { actors: [ids], inv, input }
             invited: new Map(), // player id -> deadline
             pending: [],
+            winLate: [], // guests whose late bjoin arrived during battleEnd after a win
             invOf: 0, // whose inventory $gameParty is holding right now (0 = mine)
             myInv: null,
             ctl: '',
             eventId: $gameMap._interpreter.eventId(),
             mapId: $gameMap.mapId(),
+            troopId: troopId,
         };
         b.offline = !Coop.world.live;
         b.scenery = !troopHasFoe(troopId);
-        if (b.eventId) Coop.events.sendHold(b.eventId, 'battle');
+        if (b.eventId) Coop.events.sendHold(b.eventId, 'battle', false, { troopId });
         Coop.note('fight: troop ' + troopId + (b.eventId ? ' from event ' + b.eventId : '') + ' on map ' + b.mapId);
         for (const peer of Coop.peersHere()) {
             if (b.scenery && peer.bot && !(Coop.inMyParty && Coop.inMyParty(peer.id))) continue;
@@ -465,20 +539,35 @@
     }
 
     // Two players in the same enemy's scene at once (both talking to the
-    // priests): the one whose scene reaches the fight second goes into the
-    // first one's fight, not into a second, separate fight with the same enemy.
+    // priests, or stepping on sibling tiles of a multi-tile boss trigger): the one
+    // whose scene reaches the fight second goes into the first one's fight, not into
+    // a second, separate fight with the same enemy.
     let joinAfter = null; // { id, until }: whose fight to ask into once this scene is over
     const _command301 = Game_Interpreter.prototype.command301;
     Game_Interpreter.prototype.command301 = function () {
-        const hold = Coop.world.live && this._eventId && this._mapId === $gameMap.mapId() ? Coop.events.holdOf(this._eventId) : null;
+        const troopId = this._params[0] === 0 ? this._params[1] : (this._params[0] === 1 ? $gameVariables.value(this._params[1]) : 0);
+        const onMap = Coop.world.live && this._eventId && this._mapId === $gameMap.mapId();
+        // Hold parallel/auto ambush battles on this map while a winning partner's post-boss cutscene runs.
+        if (onMap && Coop.events.postWinProtected()) {
+            const ev = $gameMap.event(this._eventId);
+            if (ev && ev._trigger >= 3) {
+                this._branch[this._indent] = -1;
+                restorePreBattleScreen();
+                return true;
+            }
+        }
+        const hold = onMap ? Coop.events.battleHoldFor(this._eventId, troopId) : null;
         if (hold && hold.k === 'battle') {
             if (Coop.peers.has(hold.by)) joinAfter = { id: hold.by, until: Date.now() + 15000 };
             Coop.note('event ' + this._eventId + ' is already in ' + (hold.name || 'someone') + "'s fight: going into that one");
+            this._branch[this._indent] = -1;
+            cleanupSkippedBattle(this);
             // A fight with no won/lost branches goes straight on to what follows it, and at the end of the
             // game that is an ending (the new gods, the Void): this scene waits to see how that fight ends.
             const next = this._list[this._index + 1];
             if (!next || [601, 602, 603].indexOf(next.code) < 0) {
                 this._coopFightSince = Date.now();
+                this._coopFightTroop = troopId;
                 this.setWaitMode('coopFight');
             }
             return true; // its won/fled/lost branches are skipped; the fight's owner plays them
@@ -486,9 +575,11 @@
         // This scene was under way before the enemy was beaten in someone else's
         // fight (its player was pulled into that fight mid-scene, or stood in it
         // meanwhile): the fight it was heading for is over.
-        const beaten = Coop.world.live && this._eventId && this._mapId === $gameMap.mapId() ? Coop.events.beatenAt(this._eventId) : 0;
+        const beaten = onMap ? Coop.events.beatenFor(this._eventId, troopId) : 0;
         if (beaten && this._coopSince && this._coopSince <= beaten) {
             Coop.note('event ' + this._eventId + ' was beaten in another fight: not fought again');
+            this._branch[this._indent] = -1;
+            cleanupSkippedBattle(this);
             return true;
         }
         return _command301.call(this);
@@ -496,11 +587,11 @@
     const _updateWaitMode = Game_Interpreter.prototype.updateWaitMode;
     Game_Interpreter.prototype.updateWaitMode = function () {
         if (this._waitMode !== 'coopFight') return _updateWaitMode.call(this);
-        const hold = Coop.world.live ? Coop.events.holdOf(this._eventId) : null;
+        const hold = Coop.world.live ? Coop.events.battleHoldFor(this._eventId, this._coopFightTroop || 0) : null;
         if (hold && hold.k === 'battle') return true;
         this._waitMode = '';
         // Not beaten after all: nothing of what comes after the fight is earned. The scene ends here.
-        if (Coop.events.beatenAt(this._eventId) < this._coopFightSince) this.command115();
+        if (Coop.events.beatenFor(this._eventId, this._coopFightTroop || 0) < this._coopFightSince) this.command115();
         return false;
     };
     // When each scene began, so a fight won meanwhile can be told apart. A
@@ -515,10 +606,17 @@
         _setupChild.call(this, list, eventId);
         this._childInterpreter._coopSince = this._coopSince;
     };
+    function peerStillFighting(id) {
+        const peer = Coop.peers.get(id);
+        if (!peer) return false;
+        if (peer.st === 'battle') return true;
+        for (const hold of Coop.events.holds.values()) if (hold.by === id && hold.k === 'battle') return true;
+        return false;
+    }
     setInterval(function () {
         if (!joinAfter) return;
-        const peer = Coop.peers.get(joinAfter.id);
-        if (Coop.battle || Date.now() > joinAfter.until || !peer || peer.st !== 'battle') { joinAfter = null; return; }
+        if (Coop.battle && Coop.battle.mergingTo) return;
+        if (Coop.battle || Date.now() > joinAfter.until || !peerStillFighting(joinAfter.id)) { joinAfter = null; return; }
         if (canJoin()) Coop.askToJoinBattle(joinAfter.id);
     }, 200);
 
@@ -526,7 +624,7 @@
     // just come back, or this one, back after its own line dropped.
     function holdAgain() {
         const b = Coop.battle;
-        if (b && b.role === 'owner' && b.eventId && b.mapId === $gameMap.mapId() && !b.over) Coop.events.sendHold(b.eventId, 'battle');
+        if (b && b.role === 'owner' && b.eventId && b.mapId === $gameMap.mapId() && !b.over) Coop.events.sendHold(b.eventId, 'battle', false, { troopId: b.troopId });
     }
     Coop.on('join', holdAgain);
     Coop.on('entered', holdAgain);
@@ -536,22 +634,71 @@
         if (b && b.role === 'owner' && b.offline) setTimeout(function () { if (Coop.battle === b) b.offline = false; }, 10000);
     });
 
-    // Begun while this player's line was down, on an enemy someone else was
-    // already fighting: theirs is the fight the others knew of, so this one is
-    // called off (as if fled) rather than both killing it and both taking its loot.
+    // Two players entered the same enemy (or sibling boss trigger) before hearing
+    // each other's evh: an offline fight always yields; on an online collision before
+    // combat progresses, the higher player ID cleanly aborts its duplicate local fight
+    // (without flee/lose/tint side effects) and joins the lower ID's fight.
     Coop.on('evh', function (msg) {
         const b = Coop.battle;
-        if (!b || b.role !== 'owner' || !b.offline || b.over || msg.k !== 'battle' || msg.m !== b.mapId || msg.e !== b.eventId) return;
-        b.offline = false;
-        Coop.note('fight called off: ' + peerName(msg.from) + ' was already fighting this enemy');
-        Coop.toast(peerName(msg.from) + ' was already fighting this enemy while your line was down. Your fight is called off.', 7000);
-        BattleManager.abort();
+        if (!b || b.role !== 'owner' || b.over || b.mergingTo || msg.k !== 'battle' || msg.m !== b.mapId) return;
+        const sameEv = msg.e === b.eventId;
+        const sameCluster = !sameEv && b.eventId && b.troopId && msg.tr === b.troopId && Coop.events.sameCluster(b.eventId, msg.e, b.troopId);
+        if (!sameEv && !sameCluster) return;
+        if (b.offline) {
+            b.offline = false;
+            Coop.note('fight called off: ' + peerName(msg.from) + ' was already fighting this enemy');
+            Coop.toast(peerName(msg.from) + ' was already fighting this enemy while your line was down. Your fight is called off.', 7000);
+            BattleManager.abort();
+            return;
+        }
+        const early = !b.guests.size && $gameTroop.turnCount() === 0 && BattleManager._phase !== 'turn' && BattleManager._phase !== 'action';
+        if (Coop.id > msg.from && early) {
+            b.mergingTo = msg.from;
+            b.over = true;
+            b.end = 'merged';
+            if (BattleManager._eventCallback) BattleManager._eventCallback(-1);
+            BattleManager._eventCallback = null;
+            joinAfter = { id: msg.from, until: Date.now() + 15000 };
+            Coop.note('fight collision on event ' + b.eventId + ': merging into ' + peerName(msg.from) + "'s fight");
+            BattleManager.abort();
+        } else if (Coop.id < msg.from) {
+            // Reassert the winning hold so 3rd players never lose the battle lock when the collider aborts.
+            holdAgain();
+        }
     });
+
+    function abortedEndMeta(b) {
+        const fled = !b.won && !b.mergingTo && (!!BattleManager._escaped || b.end === 'fled');
+        return {
+            aborted: true,
+            won: !!b.won,
+            end: b.end || '',
+            fled: !!fled,
+            fight: b.fight || '',
+            ev: b.eventId || 0,
+            evMap: b.mapId || 0,
+            tr: b.troopId || 0,
+        };
+    }
 
     Coop.on('to:bjoin', function (msg) {
         const b = Coop.battle;
         if (!b || b.role !== 'owner' || !BattleManager._phase || BattleManager._phase === 'battleEnd') {
-            Coop.sendTo(msg.from, 'bend', { aborted: true });
+            if (b && b.role === 'owner') {
+                b.invited.delete(msg.from);
+                if (b.won && b.winLate && b.winLate.indexOf(msg.from) < 0) b.winLate.push(msg.from);
+                Coop.sendTo(msg.from, 'bend', abortedEndMeta(b));
+                return;
+            }
+            const recent = lastEnded && Date.now() - lastEnded.at < 15000 && (!msg.fight || msg.fight === lastEnded.fight) ? lastEnded : null;
+            if (recent && recent.meta.won) {
+                if (postWinTransfer && postWinTransfer.fight === recent.fight && Date.now() < postWinTransfer.until) {
+                    if (postWinTransfer.guests.indexOf(msg.from) < 0) postWinTransfer.guests.push(msg.from);
+                } else if (recent.transfer && Date.now() - recent.transfer.at < 8000 && Coop.peers.has(msg.from)) {
+                    Coop.sendTo(msg.from, 'btransfer', recent.transfer.msg);
+                }
+            }
+            Coop.sendTo(msg.from, 'bend', recent ? recent.meta : { aborted: true });
             return;
         }
         b.invited.delete(msg.from);
@@ -959,6 +1106,12 @@
     const _battleStart = BattleManager.startBattle;
     BattleManager.startBattle = function () {
         battleLog.length = 0;
+        const b = Coop.battle;
+        if (b && b.role === 'owner' && b.mergingTo) {
+            // Collision resolved before Scene_Battle.start ran: abort cleanly without running Turn 0.
+            this._phase = 'aborting';
+            return;
+        }
         _battleStart.call(this);
     };
 
@@ -1202,6 +1355,9 @@
     const _sceneBattleUpdate = Scene_Battle.prototype.update;
     Scene_Battle.prototype.update = function () {
         const b = Coop.battle;
+        if (b && b.role === 'owner' && b.mergingTo && BattleManager._phase !== 'aborting' && BattleManager._phase !== 'battleEnd') {
+            BattleManager.abort();
+        }
         if (b && b.role === 'owner' && b.guests.size) {
             holdInventory(b, inventoryOwner(b));
             // Which action is being chosen: a character with two actions a turn chooses twice.
@@ -1240,6 +1396,31 @@
 
     //--- the end ------------------------------------------------------------
 
+    // Post-win IF_WIN map transfer (e.g. Map 136 EV6 -> Map 137): bring joined guests across cleanly.
+    // Only fires for the winning battle event itself or an autorun (_trigger === 3), never normal doors.
+    let postWinTransfer = null;
+    let lastEnded = null;
+    const _winReserveTransfer = Game_Player.prototype.reserveTransfer;
+    Game_Player.prototype.reserveTransfer = function (mapId, x, y, d, fadeType) {
+        if (postWinTransfer && Coop.world.live && Date.now() < postWinTransfer.until && window.$gameMap
+            && $gameMap.mapId() === postWinTransfer.mapId && mapId > 0 && mapId !== postWinTransfer.mapId && mapId !== 86
+            && $gameMap.isEventRunning()) {
+            const activeId = $gameMap._interpreter && $gameMap._interpreter.eventId ? $gameMap._interpreter.eventId() : 0;
+            const activeEv = activeId ? $gameMap.event(activeId) : null;
+            const fromBattleOrAuto = activeId === postWinTransfer.eventId || (activeEv && activeEv._trigger === 3);
+            if (fromBattleOrAuto) {
+                const pwt = postWinTransfer;
+                postWinTransfer = null;
+                const transferMsg = { fromMap: pwt.mapId, m: mapId, x, y, d: d || 2 };
+                if (lastEnded && lastEnded.fight === pwt.fight) lastEnded.transfer = { at: Date.now(), msg: transferMsg };
+                for (const gid of pwt.guests) {
+                    if (Coop.peers.has(gid)) Coop.sendTo(gid, 'btransfer', transferMsg);
+                }
+            }
+        }
+        return _winReserveTransfer.call(this, mapId, x, y, d, fadeType);
+    };
+
     // Runs after the engine has cleaned up the battle, so the characters go
     // home in the state the fight left them.
     const _terminate = Scene_Battle.prototype.terminate;
@@ -1249,10 +1430,14 @@
         if (!b || b.role !== 'owner') return;
         if (b.guests.size) holdInventory(b, 0);
         const foes = $gameTroop.members().map((e) => e.name().replace(/ \[.*\]$/, '')).filter((n, i, a) => a.indexOf(n) === i).slice(0, 4).join(', ');
+        const fled = !b.won && !b.mergingTo && (!!BattleManager._escaped || b.end === 'fled');
+        const endKind = b.end || '';
+        const winGuests = [];
         for (const [id, g] of b.guests) {
             if (g.quit) continue;
+            if (b.won) winGuests.push(id);
             const state = guestState(b, id, g);
-            const end = Object.assign({ won: !!b.won, end: b.end || '', foes, by: Coop.name, fight: b.fight, ev: b.eventId || 0, evMap: b.mapId || 0 }, state);
+            const end = Object.assign({ won: !!b.won, end: endKind, fled: !!fled, foes, by: Coop.name, fight: b.fight, ev: b.eventId || 0, evMap: b.mapId || 0, tr: b.troopId || 0 }, state);
             if (Coop.peers.has(id)) Coop.sendTo(id, 'bend', end);
             else {
                 keepHandedOff(b.fight, g.name, end);
@@ -1268,15 +1453,43 @@
                 if (g.prior[aid] === undefined) delete $gameActors._data[aid]; else $gameActors._data[aid] = g.prior[aid];
             }
         }
-        for (const id of b.invited.keys()) Coop.sendTo(id, 'bend', { aborted: true });
-        for (const msg of b.pending) { Coop.sendTo(msg.from, 'bend', { aborted: true }); Stream.remove(msg.from); }
+        const abortEnd = abortedEndMeta(b);
+        for (const id of b.invited.keys()) Coop.sendTo(id, 'bend', abortEnd);
+        for (const msg of b.pending) {
+            if (b.won && winGuests.indexOf(msg.from) < 0) winGuests.push(msg.from);
+            Coop.sendTo(msg.from, 'bend', abortEnd);
+            Stream.remove(msg.from);
+        }
+        if (b.won && b.winLate) for (const id of b.winLate) if (winGuests.indexOf(id) < 0) winGuests.push(id);
+        if (b.won && winGuests.length && b.mapId && b.eventId) {
+            postWinTransfer = { fight: b.fight, mapId: b.mapId, eventId: b.eventId, guests: winGuests, until: Date.now() + 15000 };
+        }
+        lastEnded = { fight: b.fight, meta: abortEnd, at: Date.now(), transfer: null };
         if (lent.size) {
             $gameParty._actors = $gameParty._actors.filter((id) => !lent.has(id));
             $gamePlayer.refresh();
         }
-        if (b.eventId && b.mapId === $gameMap.mapId()) {
+        if (b.mergingTo) {
+            // Merged into peer's fight: release our own colliding hold (never the winner's),
+            // undo pre-battle tint/local flags, and wait on branchless events just like command301.
+            if (b.eventId && b.mapId === $gameMap.mapId()) Coop.events.sendHold(b.eventId, null);
+            let interp = $gameMap && $gameMap._interpreter;
+            while (interp && interp._childInterpreter) interp = interp._childInterpreter;
+            if (interp && interp._list) {
+                cleanupSkippedBattle(interp, interp._index);
+                const next = interp._list[interp._index];
+                if (!next || [601, 602, 603].indexOf(next.code) < 0) {
+                    interp._coopFightSince = Date.now();
+                    interp._coopFightTroop = b.troopId || 0;
+                    interp.setWaitMode('coopFight');
+                }
+            } else {
+                restorePreBattleScreen();
+            }
+        } else if (b.eventId && b.mapId === $gameMap.mapId()) {
             const ev = $gameMap.event(b.eventId);
-            Coop.events.sendHold(b.eventId, ev && ev._locked ? 'talk' : null, !!b.won);
+            if (fled) Coop.events.grantFleeImmunity(b.mapId, b.eventId, 2000);
+            Coop.events.sendHold(b.eventId, ev && ev._locked ? 'talk' : null, !!b.won, { troopId: b.troopId, fled });
         }
         Coop.battle = null;
         showTurn('');

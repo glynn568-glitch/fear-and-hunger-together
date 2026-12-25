@@ -42,7 +42,7 @@ use tokio_tungstenite::tungstenite::Message as TungMsg;
 
 const DOWNLOAD_URL: &str =
     "https://github.com/glynn568-glitch/fear-and-hunger-together/releases/latest";
-const BEHIND_LIMIT: usize = 1_500_000;
+const BEHIND_LIMIT: usize = 512_000;
 const MAX_WS_PAYLOAD: usize = 32 * 1024 * 1024;
 const MAX_STORE_BODY: usize = 64 * 1024 * 1024;
 const PING_EVERY_MS: u64 = 3000;
@@ -2598,7 +2598,9 @@ async fn run_pass_on(
 }
 
 /// Video frames queued per side of a join proxy before more are dropped.
-const PROXY_BINARY_QUEUE: usize = 8;
+/// Sized well above BEHIND_LIMIT / typical frame size so the 512 KB byte cap
+/// (not an 8-frame slot ceiling) governs bursts on 200-450 ms RTT lines.
+const PROXY_BINARY_QUEUE: usize = 1024;
 
 /// The sending half of a join-proxy side, written by its own task (spawn_proxy_writer).
 struct ProxyWriter<M> {
@@ -3045,7 +3047,7 @@ mod tests {
         assert!(w.binary("b0".into(), 10));
         tokio::time::sleep(Duration::from_millis(20)).await;
         // None of these may wait: a full queue drops the frame instead.
-        for i in 1..20 {
+        for i in 1..(PROXY_BINARY_QUEUE + 12) {
             assert!(w.binary(format!("b{i}"), 10));
         }
         assert_eq!(w.behind.load(Ordering::SeqCst), 10 * (1 + PROXY_BINARY_QUEUE));
@@ -3063,6 +3065,33 @@ mod tests {
         want.extend((1..=PROXY_BINARY_QUEUE).map(|i| format!("b{i}")));
         assert_eq!(*took.lock().unwrap(), want);
         assert_eq!(w.behind.load(Ordering::SeqCst), 0, "sent frames are counted back");
+        drop(w);
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_writer_accepts_full_bdp_burst_before_byte_limit() {
+        let open = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(Mutex::new(None));
+        let took = Arc::new(Mutex::new(Vec::new()));
+        let sink = GateSink { open: open.clone(), waker: waker.clone(), took: took.clone() };
+        let (w, task) = spawn_proxy_writer::<_, String>(sink);
+
+        // 100 small 2.5 KB video frames (~250 KB < 512 KB BEHIND_LIMIT) must all queue
+        // without dropping on slot count, matching JS byte-only capping on 200-450 ms RTT lines.
+        assert!(w.binary("b0".into(), 2_500));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for i in 1..100 {
+            assert!(w.binary(format!("b{i}"), 2_500));
+        }
+        assert_eq!(w.behind.load(Ordering::SeqCst), 100 * 2_500);
+        open.store(true, Ordering::SeqCst);
+        if let Some(wk) = waker.lock().unwrap().take() {
+            wk.wake();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(took.lock().unwrap().len(), 100);
+        assert_eq!(w.behind.load(Ordering::SeqCst), 0);
         drop(w);
         tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
     }

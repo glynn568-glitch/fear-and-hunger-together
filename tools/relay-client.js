@@ -70,6 +70,7 @@ class VirtualSocket extends EventEmitter {
     send(data, opts) {
         if (this.readyState !== WebSocket.OPEN) return;
         const isBinary = !!(opts && opts.binary) || (typeof data !== 'string');
+        if (isBinary && this._host.ws && this._host.ws.bufferedAmount > 512 * 1024) return;
         const body = Buffer.isBuffer(data) ? data : (typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data));
         const out = Buffer.allocUnsafe(2 + body.length);
         out[0] = isBinary ? TYPE_BINARY : TYPE_TEXT;

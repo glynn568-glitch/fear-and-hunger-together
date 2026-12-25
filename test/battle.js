@@ -148,12 +148,20 @@ async function grabFight(a, o, drop) {
         check('B was pulled in and A commands first', st.guests === 1 && st.actor === 1 && st.party.join() === '1,3', JSON.stringify(st));
         await waitFor(b, () => Coop.viewer.frames > 3, 10000, 'B receives frames');
         check('B is watching a live picture', await b.evaluate(() => Coop.viewer.active && Coop.viewer.frames > 3));
-        const lit = await b.evaluate(() => {
+        // On a lagged link (badlink), the first few frames received can still be Scene_Battle's
+        // 24-frame fade-in from black even after A reaches command input; wait briefly for a lit frame.
+        const brightSamples = () => b.evaluate(() => {
             const d = Coop.viewer.ctx.getImageData(0, 0, 816, 624).data;
             let n = 0;
             for (let i = 0; i < d.length; i += 4000) if (d[i] + d[i + 1] + d[i + 2] > 60) n++;
             return n;
         });
+        const fadeDeadline = Date.now() + 5000;
+        let lit = await brightSamples();
+        while (lit <= 20 && Date.now() < fadeDeadline) {
+            await sleep(100);
+            lit = await brightSamples();
+        }
         check('the picture is not blank', lit > 20, 'bright samples ' + lit);
         console.log('screenshot', await shot(b, 'battle-guest'));
         // The stills are only the opening act. With Hide my IP off the two

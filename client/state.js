@@ -456,8 +456,50 @@
 
     //--- outgoing: watch every write ----------------------------------------
 
+    function teammateHasLegarde() {
+        if (!World.live) return null;
+        return Coop.others().find((p) => p.st && p.st !== 'title' && p.st !== 'dead' && Array.isArray(p.pa) && p.pa.indexOf(6) >= 0) || null;
+    }
+
+    let voidNoLegardeSince = 0;
+    let voidCheckedAt = 0;
+    // If a player sat on the throne while a teammate held Le'garde, 2748 was kept off
+    // so Ending C stays open. If that teammate later dies, loses Le'garde, or leaves
+    // before ascending, restore 2748 on Map 160/185 so the player in the Void is never
+    // softlocked with both 1847 and 2748 off.
+    function checkVoidLegarde() {
+        const now = Date.now();
+        if (now - voidCheckedAt < 500) return;
+        voidCheckedAt = now;
+        const mapId = window.$gameMap ? $gameMap.mapId() : 0;
+        const selfHas = !!(window.$gameParty && $gameParty._actors && $gameParty._actors.indexOf(6) >= 0);
+        if (!World.live || (mapId !== 160 && mapId !== 185) || !window.$gameSwitches
+            || $gameSwitches._data[1847] || $gameSwitches._data[2748] || selfHas || teammateHasLegarde()) {
+            voidNoLegardeSince = 0;
+            return;
+        }
+        if (!voidNoLegardeSince) { voidNoLegardeSince = now; return; }
+        if (now - voidNoLegardeSince >= (World._voidLegardeWaitMs || 10000)) {
+            voidNoLegardeSince = 0;
+            Coop.note('turning switch 2748 on in the Void: no living teammate has Le\'garde');
+            $gameSwitches.setValue(2748, true);
+        }
+    }
+
     const _swSet = Game_Switches.prototype.setValue;
     Game_Switches.prototype.setValue = function (id, value) {
+        // Map 146 EV004 sets 2748 (No_Legarde) if the sitting player does not carry Le'garde
+        // (actor 6), overriding Ending C (1847) with Ending D (2748). Do not set 2748 when a
+        // living teammate holds Le'garde or Le'garde has already ascended (1847).
+        if (id === 2748 && value && World.live) {
+            if (this._data[1847]) return;
+            const holder = teammateHasLegarde();
+            if (holder) {
+                Coop.note('kept switch 2748 off: ' + holder.name + ' has Le\'garde');
+                if (Coop.toast) Coop.toast(holder.name + ' has Le\'garde. Let them approach the throne so Le\'garde can ascend.', 7000);
+                return;
+            }
+        }
         const before = !!this._data[id];
         _swSet.call(this, id, value);
         const after = !!this._data[id];
@@ -465,6 +507,11 @@
             if (after) World.mine.add('sw' + id); else World.mine.delete('sw' + id);
             if (after && byHand()) claim(id); else if (!after) claims.delete(id);
             if (floorSw.has(id)) writeFloor(id, after); else queue('sw', id, after ? 1 : 0);
+            if (id === 1847 && after && this._data[2748]) {
+                _swSet.call(this, 2748, false);
+                World.mine.delete('sw2748');
+                queue('sw', 2748, 0);
+            }
             if (id === START && after) World.enter();
         } else if (after && byHand() && World.isShared('sw', id)) {
             // Already on, by someone who did the same a moment ago: this player's scene
@@ -711,8 +758,10 @@
     function apply(kind, key, value) {
         if (kind === 'sw') {
             if (!swShared(key) || World.demoted.has('sw' + key)) return false;
+            if (key === 2748 && value && $gameSwitches._data[1847]) return false;
             if (!!$gameSwitches._data[key] === !!value) return false;
             $gameSwitches._data[key] = !!value;
+            if (key === 1847 && value && $gameSwitches._data[2748]) $gameSwitches._data[2748] = false;
         } else if (kind === 'va') {
             if (!worldVa.has(key) || World.demoted.has('va' + key)) return false;
             if (($gameVariables._data[key] || 0) === value) return false;
@@ -747,8 +796,50 @@
             // Only a write that changed it makes it theirs: both pulling the lever at once, both ride.
             if (apply(kind, key, value)) { changed = true; World.mine.delete(mineKey(kind, key)); }
         }
-        if (changed) $gameMap.requestRefresh();
+        if (changed) {
+            World._remoteChanged = true;
+            $gameMap.requestRefresh();
+        }
     });
+
+    // If a remote switch/self-switch turns the local player's tile solid (or boxes
+    // them in) after a map refresh, nudge them to the nearest free walkable tile.
+    let pendingNudgeMap = 0;
+    let wasFreeOnMap = false;
+    const _nudgeMapTerminate = Scene_Map.prototype.terminate;
+    Scene_Map.prototype.terminate = function () {
+        wasFreeOnMap = !!(World.live && window.$gameMap && window.$gamePlayer && Coop.playerTrappedInSolid && !Coop.playerTrappedInSolid());
+        _nudgeMapTerminate.call(this);
+    };
+    const _nudgeMapSetup = Game_Map.prototype.setup;
+    Game_Map.prototype.setup = function (mapId) {
+        World._remoteChanged = false;
+        _nudgeMapSetup.call(this, mapId);
+    };
+    const _nudgeMapRefresh = Game_Map.prototype.refresh;
+    Game_Map.prototype.refresh = function () {
+        const remote = !!World._remoteChanged;
+        World._remoteChanged = false;
+        const onMap = remote && World.live && SceneManager._scene instanceof Scene_Map && window.$gamePlayer && Coop.playerTrappedInSolid;
+        const wasFree = onMap && !Coop.playerTrappedInSolid();
+        _nudgeMapRefresh.call(this);
+        if (wasFree && Coop.playerTrappedInSolid()) {
+            if (!Coop.nudgeOutOfSolid(false)) pendingNudgeMap = this.mapId();
+        } else if (remote && World.live && !(SceneManager._scene instanceof Scene_Map) && wasFreeOnMap && this.mapId()) {
+            pendingNudgeMap = this.mapId();
+        }
+    };
+    const _nudgeMapUpdate = Scene_Map.prototype.update;
+    Scene_Map.prototype.update = function () {
+        _nudgeMapUpdate.call(this);
+        if (pendingNudgeMap && window.$gameMap && pendingNudgeMap !== $gameMap.mapId()) pendingNudgeMap = 0;
+        if (pendingNudgeMap && World.live && this.isActive() && !SceneManager.isSceneChanging()
+            && !Coop.battle && !Coop.dead && !$gamePlayer.isTransferring() && !$gameMap.isEventRunning()
+            && !$gamePlayer.isMoveRouteForcing()) {
+            pendingNudgeMap = 0;
+            if (Coop.nudgeOutOfSolid) Coop.nudgeOutOfSolid(false);
+        }
+    };
 
     Coop.on('demote', function (msg) {
         World.demoted.add(msg.key);
@@ -1263,7 +1354,10 @@
         if (window.$gameMap && showFloor($gameMap.mapId())) changed = true;
         World.live = true;
         World.cut = false;
-        if (changed && window.$gameMap) $gameMap.requestRefresh();
+        if (changed && window.$gameMap) {
+            World._remoteChanged = true;
+            $gameMap.requestRefresh();
+        }
         Coop.note((msg.founded ? 'founded the world' : 'joined the world') + ' (' + mine.length + ' facts contributed)' + (msg.other ? ', brought from another run' : ''));
         // Where they stood was in the other run's world: they come in beside the others (bringOver).
         if (msg.other) {
@@ -1336,6 +1430,7 @@
         World.waiting = false;
         World._entering = false;
         World._out = [];
+        voidNoLegardeSince = 0;
     };
 
     // A fresh game or a loaded one starts unsynced.
@@ -1415,6 +1510,7 @@
     SceneManager.updateScene = function () {
         _sceneUpdate.call(this);
         World.flush();
+        checkVoidLegarde();
         if (World._bounce && this.isCurrentSceneStarted() && !this.isSceneChanging()) {
             World._bounce = false;
             if (!(this._scene instanceof Scene_Title)) this.goto(Scene_Title);

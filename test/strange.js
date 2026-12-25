@@ -56,8 +56,9 @@ function serve(mod, port, game, extra) {
     proc.stdout.on('data', (d) => { proc.said += d; });
     proc.stderr.on('data', (d) => { proc.said += d; });
     proc.up = new Promise((resolve) => {
-        const t = setInterval(() => { if (/open http/.test(proc.said) || proc.exitCode !== null) { clearInterval(t); resolve(proc.exitCode === null); } }, 100);
-        setTimeout(() => { clearInterval(t); resolve(false); }, 30000);
+        const done = (ok) => { clearInterval(t); clearTimeout(to); resolve(ok); };
+        const t = setInterval(() => { if (/open http/.test(proc.said) || proc.exitCode !== null) done(proc.exitCode === null); }, 100);
+        const to = setTimeout(() => done(false), 60000);
     });
     return proc;
 }

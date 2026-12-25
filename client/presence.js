@@ -104,6 +104,7 @@
             mhp: leader ? leader.mhp : 0,
             an: leader ? leader.name() : '',
             ai: leader ? leader.actorId() : 0,
+            pa: Coop.ownMembers ? Coop.ownMembers().map((a) => a.actorId()) : $gameParty._actors.slice(0, 8),
             assist: canAssist(leader, state),
             ini: STARTED_AS.filter((id) => $gameSwitches.value(id)),
             ps: $gameParty.size(),
