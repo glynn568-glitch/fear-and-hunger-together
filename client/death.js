@@ -18,6 +18,9 @@
     // Fire-trap deaths (sw 1811/1812/2086/202/410) disable the menu, set a $burning
     // sprite, and trigger an autorun death loop on 13 maps until cleared.
     const BURN_FLAGS = [202, 410, 1811, 1812, 2086];
+    // Bed-ambush resting state (997) and per-player death-trap latches (Trortur torture,
+    // Lizardman skinning, Francois burn, Alone_in_dorm, boulder crush) cleared on revival.
+    const DEATH_TRAP_FLAGS = [997, 136, 286, 287, 288, 289, 350, 351, 2103, 2104, 2105, 2794, 3038];
     // How the game takes a limb: a "cut" state, then its dismemberment event.
     const CUT = { arm: 3, leg: 14 };
     const HELPLESS = 13; // "Can't do shit", put on a protagonist with nothing left
@@ -387,10 +390,10 @@
         offer = null;
         if (!o) return;
         const ev = $gameMap.event(o.eventId);
-        if (n === 0) {
-            const peer = Coop.peers.get(o.peerId);
+        if (n >= 0 && n < o.peers.length) {
+            const peer = Coop.peers.get(o.peers[n]);
             if (peer && peer.st === 'dead' && (o.stone ? soulStone() : !$gameSwitches.value(o.switchId))) revive(peer, o.switchId, { m: $gameMap.mapId(), x: $gamePlayer.x, y: $gamePlayer.y }, null, null, o.stone);
-        } else if (n === 1 && ev) {
+        } else if (n === o.peers.length && ev) {
             bypass = true;
             ev.start();
             bypass = false;
@@ -404,10 +407,16 @@
             const switchId = dead.length ? circleSwitch(this) : 0;
             const stone = !!(switchId && soulStone());
             if (switchId && (stone || !$gameSwitches.value(switchId))) {
-                offer = { peerId: dead[0].id, eventId: this._eventId, switchId, stone };
+                offer = { peerId: dead[0].id, peers: dead.map((p) => p.id), eventId: this._eventId, switchId, stone };
                 const name = dead[0].name;
-                $gameMap._interpreter.setup(choiceList(['The circle could call ' + name + ' back from the dark.', stone ? 'Two of your soul stones would be spent in its place.' : 'It would be spent.'],
-                    [['Call ' + name + ' back', 'Coop.circleAnswer(0)'], ['Use the circle yourself', 'Coop.circleAnswer(1)'], ['Step away', null]]), 0);
+                const callChoices = dead.length === 1
+                    ? [['Call ' + name + ' back', 'Coop.circleAnswer(0)']]
+                    : dead.map((p, i) => ['Call ' + p.name + ' back', 'Coop.circleAnswer(' + i + ')']);
+                const prompt = dead.length === 1
+                    ? 'The circle could call ' + name + ' back from the dark.'
+                    : 'The circle could call someone back from the dark.';
+                $gameMap._interpreter.setup(choiceList([prompt, stone ? 'Two of your soul stones would be spent in its place.' : 'It would be spent.'],
+                    callChoices.concat([['Use the circle yourself', 'Coop.circleAnswer(' + dead.length + ')'], ['Step away', null]])), 0);
                 return;
             }
         }
@@ -422,6 +431,8 @@
         Coop.dead = false;
         Coop.deadFromSave = false;
         for (const id of BURN_FLAGS) $gameSwitches.setValue(id, false);
+        for (const id of DEATH_TRAP_FLAGS) if ($gameSwitches.value(id)) $gameSwitches.setValue(id, false);
+        if (Coop.world.live && !$gameSwitches.value(79)) $gameSwitches.setValue(79, true);
         $gameSystem.enableMenu();
         const leader = $gameParty.leader();
         if (leader) {
@@ -452,6 +463,7 @@
         $gameScreen.clear();
         $gameTimer.stop();
         Coop.transferTo(msg, 2); // with the caller's tileset there
+        $gamePlayer.setTransparent(false);
         $gamePlayer.setWalkAnime(true);
         $gamePlayer.setStepAnime(false);
         $gamePlayer.setMoveSpeed(4);

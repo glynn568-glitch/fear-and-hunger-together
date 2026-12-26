@@ -67,16 +67,20 @@ class VirtualSocket extends EventEmitter {
         return this._host.ws ? this._host.ws.bufferedAmount : 0;
     }
 
+    get binaryBufferedAmount() {
+        return this._host.binaryBufferedAmount;
+    }
+
     send(data, opts) {
         if (this.readyState !== WebSocket.OPEN) return;
         const isBinary = !!(opts && opts.binary) || (typeof data !== 'string');
-        if (isBinary && this._host.ws && this._host.ws.bufferedAmount > 512 * 1024) return;
+        if (isBinary && this._host.binaryBufferedAmount > 512 * 1024) return;
         const body = Buffer.isBuffer(data) ? data : (typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data));
         const out = Buffer.allocUnsafe(2 + body.length);
         out[0] = isBinary ? TYPE_BINARY : TYPE_TEXT;
         out[1] = this._cid;
         body.copy(out, 2);
-        if (this._host.ws && this._host.ws.readyState === WebSocket.OPEN) this._host.ws.send(out, { binary: true });
+        this._host._sendFramed(out, isBinary);
     }
 
     ping() {
@@ -113,6 +117,29 @@ class RelayHost {
         this.clients = new Map(); // cid -> VirtualSocket
         this.onDrop = null;
         this._beat = null;
+    }
+
+    get binaryBufferedAmount() {
+        return this.ws ? (this.ws._fhBinBytes || 0) : 0;
+    }
+
+    _sendFramed(out, isBinary) {
+        const ws = this.ws;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!isBinary) { ws.send(out, { binary: true }); return; }
+        if (!ws._fhBinBound) {
+            ws._fhBinBound = true;
+            ws.once('close', () => { ws._fhBinBytes = 0; });
+        }
+        const n = out.length;
+        ws._fhBinBytes = (ws._fhBinBytes || 0) + n;
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            ws._fhBinBytes = Math.max(0, (ws._fhBinBytes || 0) - n);
+        };
+        try { ws.send(out, { binary: true }, finish); } catch (e) { finish(); throw e; }
     }
 
     start() {
@@ -240,4 +267,4 @@ class RelayHost {
     }
 }
 
-module.exports = { RelayHost, parseTarget, formatCode };
+module.exports = { RelayHost, VirtualSocket, parseTarget, formatCode };

@@ -149,6 +149,43 @@ const got = (ws, t) => ws.inbox.filter((m) => m.t === t);
         check('a save from a different run comes into this run, not its own', got(c, 'worldbusy').length === 0 && came && came.other && came.runId === founded.runId, JSON.stringify(came && { runId: came.runId, other: came.other }));
         for (const ws of [a2, b, c]) ws.close();
 
+        // Full download backpressure on one socket must never stall reading that socket's own
+        // upstream messages (battle keys, ACKs, pongs).
+        const bp1 = await client(), bp2 = await client();
+        await sleep(150);
+        say(bp1, { t: 'name', name: 'BpHost', token: 'bp-1' });
+        say(bp2, { t: 'name', name: 'BpSlow', token: 'bp-2' });
+        await sleep(150);
+        bp2._socket.pause();
+        const bigChunk = 'x'.repeat(60000);
+        for (let i = 0; i < 320; i++) say(bp1, { t: 'chat', id: 'bp-flood-' + i, text: bigChunk });
+        await sleep(250);
+        const upStart = Date.now();
+        say(bp2, { t: 'chat', id: 'bp-upstream', text: 'keys-still-read' });
+        const upLatency = await new Promise((resolve) => {
+            const done = (raw, isBinary) => {
+                if (isBinary) return;
+                const m = JSON.parse(raw);
+                if (m.t === 'chat' && m.id === 'bp-upstream') {
+                    clearTimeout(timer);
+                    bp1.off('message', done);
+                    resolve(Date.now() - upStart);
+                }
+            };
+            const timer = setTimeout(() => { bp1.off('message', done); resolve(99999); }, 2500);
+            bp1.on('message', done);
+            if (got(bp1, 'chat').some((m) => m.id === 'bp-upstream')) {
+                clearTimeout(timer);
+                bp1.off('message', done);
+                resolve(Date.now() - upStart);
+            }
+        });
+        bp2._socket.resume();
+        check('congested download on a socket does not stall reading upstream messages from it',
+            upLatency < 1000, 'upstream latency=' + upLatency + 'ms');
+        bp1.terminate();
+        bp2.terminate();
+
         // A friend without the mod is told where to get it if the button opens nothing.
         check('the join page says what to do when the button opens nothing', /id="hint"[^>]*display:none/.test(page) && /releases\/latest/.test(page) && /addEventListener\('click'/.test(page));
 

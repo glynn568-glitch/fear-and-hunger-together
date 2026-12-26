@@ -45,8 +45,8 @@ const SW_WORLD_TWO_WAY = new RegExp([
     // turned off, by the one autorun on map 165 that brings them all back): one
     // player's kill has to stand for everyone, or it comes back to fight the other.
     'Dead$', '_dead$',
-    '_(arm|leg|paw)[RL12345]?$', '_(arm|leg)\\d', '_leg[RL]$', '_arm[RL]$', 'anal_?bleed', 'KILLED', '_curse$',
-    '^Blood_golem', '^blood_golem$', '^guard1$', '^Night_[Ll]urch\\d$', '^door\\d', '^elevator_', '^MECHANISM',
+    '_(arm|leg|paw)[RL12345]?$', '_(arm|leg)\\d', '_leg[RL]$', '_arm[RL]$', 'anal_?bleed', 'KILLED',
+    '^guard1$', '^Night_[Ll]urch\\d$', '^door\\d', '^elevator_', '^MECHANISM',
     '^ballista', '^BUCKMAN_OFF$', '^Portal\\d_ON$',
 ].join('|'));
 
@@ -61,6 +61,21 @@ const SW_PRIVATE_IDS = new Set([
     1839, 1845, 2286,
     // Trortur cutscene hiding autorun latch (Maps 3/31/53 EV286 p1): local to the player who hid.
     2968,
+    // Nas'hrah ritual-circle burn death latch (already in death.js BURN_FLAGS): gates parallel instant-death
+    // events on 11 maps via private switch 1812 (DEATH!). Sharing it burns and kills the partner.
+    2086,
+    // Per-player god prayer/affinity reward latches (CE 223 God_prayers, CE 252 Alll-mer_affinity) guarding
+    // private affinity variables (162/163/164) when shared prayer counts hit 3. Sharing blocks the 2nd player.
+    2169, 2170, 2172, 2747,
+    // Dead CE 66 (AFTER BATTLE) write (1534 Wooden_door1, never read anywhere).
+    1534,
+    // Permanent per-player death-trap latches that gate autorun/parallel Game Over events and are never
+    // cleared: sharing them permanently kills teammates (and revived players) entering those maps:
+    // Trortur torture follow-ups (286..289 on Maps 3/31/53/181; 136 stays shared for othersScene
+    // tracking in test/scenes.js & test/kept.js), Lizardman skinning (350/351 on Maps 12/40),
+    // Francois burn (2103..2105 on Maps 127/158/173/178/179), Alone_in_dorm (2794 on Map 169),
+    // boulder ROLL_CRUSH (3038 on Map 65).
+    286, 287, 288, 289, 350, 351, 2103, 2104, 2105, 2794, 3038,
 ]);
 // A playable character's own limbs (CE 240 and the HUNGER_of_* events write
 // them) belong to whoever plays that character and travel in their save.
@@ -125,12 +140,14 @@ for (const s of Object.values(usage.sw)) {
     const off = s.wVals.off || 0;
     const twoWay = on > 0 && off > 0;
     const allWhere = [...keys(s.w), ...keys(s.r)];
-    // Switches touched only inside Troops.json (boss phase latches, limb/steal state) are
-    // battle-internal; sharing them lets one fight corrupt another (Skin granny 1807, 12/24).
-    const troopOnly = allWhere.length > 0 && allWhere.every((k) => k.startsWith('troop:'));
+    // Switches touched only inside Troops.json (plus battle-only CommonEvents like Blood Golem,
+    // wizard_summon, Escape_plan!, never any map) are battle-internal; sharing them lets one fight
+    // corrupt another (Skin granny 1807, Blood Golem 373/374/376-379, Escape Plan 2766).
+    const battleOnly = allWhere.length > 0 && allWhere.some((k) => k.startsWith('troop:'))
+        && allWhere.every((k) => k.startsWith('troop:') || k.startsWith('ce:'));
     let world;
     if (SW_WORLD_IDS.has(s.id)) world = true;
-    else if (SW_PRIVATE_IDS.has(s.id) || troopOnly) world = false;
+    else if (SW_PRIVATE_IDS.has(s.id) || battleOnly) world = false;
     else if (!on && !off) world = false; // never written: nothing to share
     else if (twoWay) world = SW_WORLD_TWO_WAY.test(s.name) && !SW_PRIVATE_NAME.test(s.name);
     else world = !SW_PRIVATE_NAME.test(s.name);
@@ -155,9 +172,13 @@ const VA_PRIVATE_NAME = new RegExp([
 ].join('|'));
 // Counters only the host's clock should drive are handled in state.js; the
 // dungeon layout rolls are plain world variables.
-const VA_WORLD_NAME = /^LEVEL|^Level\d|^level\d|^RanLevel|^RanThicket|^RanMahabre|^RanStaircase|^VILLAGE_random|^BlackSteelRandom|VARIABLE$|^AFFECTION|affection(_2)?$|infection|_curse$|^DAY_/;
+const VA_WORLD_NAME = /^LEVEL|^Level\d|^level\d|^RanLevel|^RanThicket|^RanMahabre|^RanStaircase|^VILLAGE_random|^BlackSteelRandom|VARIABLE$|^AFFECTION|affection(_2)?$|^DAY_/;
 const VA_WORLD_IDS = new Set([35, 36, 37, 38, 79, 81, 2]);
 const VA_PRIVATE_IDS = new Set([33, 60, 359, 401, 403]);
+// Per-party actor infection step timers (CE 192 Infection_SYSTEM, 230..250) and Valteil/Gro-goroth
+// in-battle curse timers cleared on every CE 66 AFTER BATTLE (261..278).
+for (let id = 230; id <= 250; id++) VA_PRIVATE_IDS.add(id);
+for (let id = 261; id <= 278; id++) VA_PRIVATE_IDS.add(id);
 
 const va = {};
 for (const v of Object.values(usage.va)) {
@@ -182,6 +203,11 @@ for (const key of keys(self)) {
 // Map 160 EV483 p1 restores transparency, followers, menu access and screen tone
 // for the arriving player; shared, the first player to finish left the other black-screened.
 ssPrivate['160,483,A'] = 1;
+// Lizardman skinning cutscene steps on Map 12/40 EV12 (local death sequence, must not advance for partners).
+ssPrivate['12,12,A'] = 1;
+ssPrivate['12,12,B'] = 1;
+ssPrivate['40,12,A'] = 1;
+ssPrivate['40,12,B'] = 1;
 // TerraxLighting toggles self-switch D locally at runtime for conditional light/fire/flashlight
 // events (e.g. Map 125 EV360..371 flickering on lightid 79). Scan map event notes so they never
 // sync or trip the flap limiter.

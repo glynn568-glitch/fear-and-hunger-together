@@ -120,8 +120,9 @@ async function press(page, code) {
         // (Ragnvaldr: Ann plays Cahara, and a pick someone already plays falls back to a free one).
         const first = await a.evaluate(() => document.querySelector('#coop-setup .plays button.on').getAttribute('data-plays'));
         await a.evaluate(() => document.querySelector('#coop-setup [data-plays=outlander]').click());
-        for (let i = 0; i < 20 && JSON.parse(fs.readFileSync(process.env.FH_MIND_FILE, 'utf8')).plays !== 'outlander'; i++) await sleep(100);
-        const picked = JSON.parse(fs.readFileSync(process.env.FH_MIND_FILE, 'utf8'));
+        const readMind = () => { try { return JSON.parse(fs.readFileSync(process.env.FH_MIND_FILE, 'utf8')); } catch (e) { return {}; } };
+        for (let i = 0; i < 30 && readMind().plays !== 'outlander'; i++) await sleep(100);
+        const picked = readMind();
         check('"Plays as" starts on any free one, and a pick is kept beside the mind and its key',
             first === '' && picked.plays === 'outlander' && picked.brain === 'openai' && picked.keys['openai-url'] === 'good-key-123',
             JSON.stringify({ first, plays: picked.plays, brain: picked.brain }));

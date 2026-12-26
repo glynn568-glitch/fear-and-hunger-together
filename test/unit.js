@@ -242,13 +242,16 @@ function createMockSocket() {
     const ws = new EventEmitter();
     ws.readyState = 1;
     ws.bufferedAmount = 0;
+    ws.binaryBufferedAmount = 0;
     ws.sent = [];
-    ws.send = (raw, opts) => {
+    ws.send = (raw, opts, cb) => {
+        if (typeof opts === 'function') { cb = opts; opts = null; }
         if (!(opts && opts.binary) && typeof raw === 'string') {
             ws.sent.push(JSON.parse(raw));
         } else {
             ws.sent.push(raw);
         }
+        if (typeof cb === 'function') cb();
     };
     ws.close = () => {
         ws.readyState = 3;
@@ -630,17 +633,29 @@ test('cloud staging refuses unaudited paths and bytes from a different build', (
     }
 });
 
-test('census excludes troop-only switches, throne/Trortur private switches, and TerraxLighting D lights', () => {
+test('census excludes troop-only switches, throne/Trortur/death-trap/curse/infection entries, and TerraxLighting D lights', () => {
     const census = JSON.parse(fs.readFileSync(path.join(ROOT, 'client', 'census.json'), 'utf8'));
     const sw = new Set(census.sw);
+    const va = new Set(census.va);
     const ssPrivate = new Set(census.ssPrivate || []);
-    // Bug #7: battle-only switches touched exclusively in Troops.json must never sync.
-    for (const id of [1807, 1808, 2002, 2003, 2185]) {
-        assert.equal(sw.has(id), false, `troop-only switch ${id} must not be shared`);
+    // Bug #7: battle-only switches touched exclusively in Troops.json (plus battle-only CommonEvents
+    // like Blood Golem, wizard_summon, Escape_plan!) must never sync.
+    for (const id of [80, 373, 374, 376, 377, 378, 379, 1807, 1808, 2002, 2003, 2185, 2766]) {
+        assert.equal(sw.has(id), false, `battle-only switch ${id} must not be shared`);
     }
-    // Bug #9 / #2: local throne sitting/cutscene switches and Trortur hide latch must stay private.
-    for (const id of [1839, 1845, 2286, 2968]) {
-        assert.equal(sw.has(id), false, `local cutscene switch ${id} must not be shared`);
+    // Bug #9 / #2 / 0.2.8: local throne, Trortur hide, Nas'hrah personal burn (2086), per-player
+    // god prayer/affinity reward latches (2169/2170/2172/2747), dead CE 66 write (1534),
+    // Valteil/Gro-goroth boss curse switches (1728..1746), and permanent death-trap latches must stay private.
+    for (const id of [1839, 1845, 2286, 2968, 2086, 2169, 2170, 2172, 2747, 1534,
+        286, 287, 288, 289, 350, 351, 2103, 2104, 2105, 2794, 3038,
+        1728, 1729, 1730, 1731, 1733, 1734, 1735, 1736, 1737, 1739, 1740, 1741, 1742, 1743, 1744, 1745, 1746]) {
+        assert.equal(sw.has(id), false, `local/battle/death-trap switch ${id} must not be shared`);
+    }
+    for (let id = 230; id <= 250; id++) assert.equal(va.has(id), false, `infection var ${id} must not be shared`);
+    for (let id = 261; id <= 278; id++) assert.equal(va.has(id), false, `boss curse var ${id} must not be shared`);
+    assert.equal(va.has(251), true, 'va 251 (table_arms) must remain shared');
+    for (const k of ['12,12,A', '12,12,B', '40,12,A', '40,12,B']) {
+        assert.equal(ssPrivate.has(k), true, `Lizardman skinning self-switch ${k} must be ssPrivate`);
     }
     // Overworld-referenced progression switches must remain shared.
     for (const id of [652, 1847, 2748, 2965, 2967]) {
@@ -653,7 +668,7 @@ test('census excludes troop-only switches, throne/Trortur private switches, and 
     assert.ok(ssPrivate.size >= 700, `expected >= 700 ssPrivate entries, got ${ssPrivate.size}`);
 });
 
-test('room.js drops binary video frames once receiver buffer exceeds 512 KB while keeping text', () => {
+test('room.js drops binary video frames once receiver binary buffer exceeds 512 KB without letting large text drop video', () => {
     const tmp = makeTempDir('backpressure');
     const { Room } = require('../room');
     try {
@@ -665,21 +680,173 @@ test('room.js drops binary video frames once receiver buffer exceeds 512 KB whil
         ws1.pushJson({ t: 'name', name: 'Ann', token: 't1' });
         ws2.pushJson({ t: 'name', name: 'Bo', token: 't2' });
 
-        // Above 512 KB, video drops; text control still gets delivered.
+        // 600 KB of queued text (world snapshot / save chunk) must NOT drop video when binary backlog is 0.
         ws2.bufferedAmount = 600000;
+        ws2.binaryBufferedAmount = 0;
+        const binStart = ws2.sent.filter((m) => Buffer.isBuffer(m)).length;
+        room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0x10, 0x20]));
+        room.onBinary(room.peers.get(1), Buffer.from([3, 1, 2, 0x30, 0x40]));
+        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binStart + 2, 'large queued text must not drop video frames');
+
+        // Above 512 KB of queued binary, video drops; text control still gets delivered.
+        ws2.binaryBufferedAmount = 600000;
         const binBefore = ws2.sent.filter((m) => Buffer.isBuffer(m)).length;
         room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0xaa, 0xbb]));
         room.onBinary(room.peers.get(1), Buffer.from([3, 1, 2, 0xcc, 0xdd]));
-        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binBefore, 'binary frames dropped past 512 KB');
+        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binBefore, 'binary frames dropped past 512 KB binary backlog');
         const textBefore = ws2.all('chat').length;
         ws1.pushJson({ t: 'chat', id: 'bp1', text: 'still gets through' });
         assert.equal(ws2.all('chat').length, textBefore + 1, 'text control passes even when video drops');
 
-        // Below 512 KB, video flows normally.
-        ws2.bufferedAmount = 100000;
+        // Below 512 KB of queued binary, video flows normally.
+        ws2.binaryBufferedAmount = 100000;
         room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0xaa, 0xbb]));
-        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binBefore + 1, 'binary frame delivered below 512 KB');
+        assert.equal(ws2.sent.filter((m) => Buffer.isBuffer(m)).length, binBefore + 1, 'binary frame delivered below 512 KB binary backlog');
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('VirtualSocket binaryBufferedAmount ignores TYPE_TEXT backlog and tracks only TYPE_BINARY frames', () => {
+    const { VirtualSocket, RelayHost } = require('../tools/relay-client');
+    const host = new RelayHost('ws://127.0.0.1:1', () => {});
+    const pendingCbs = [];
+    const rawWs = new EventEmitter();
+    rawWs.readyState = WebSocket.OPEN;
+    rawWs.bufferedAmount = 700000; // simulated huge queued text snapshot
+    rawWs.sent = [];
+    rawWs.send = (buf, opts, cb) => {
+        rawWs.sent.push(Buffer.from(buf));
+        if (typeof cb === 'function') pendingCbs.push(cb);
+    };
+    host.ws = rawWs;
+    const vs = new VirtualSocket(host, 1);
+
+    // Sending text never inflates binaryBufferedAmount even when ws.bufferedAmount is 700 KB.
+    vs.send(JSON.stringify({ t: 'world', big: 'x'.repeat(20000) }), { binary: false });
+    assert.equal(vs.binaryBufferedAmount, 0);
+    // Binary video still sends because binary backlog is 0 (despite 700 KB total bufferedAmount).
+    vs.send(Buffer.alloc(300000, 1), { binary: true });
+    assert.equal(vs.binaryBufferedAmount, 300002);
+    vs.send(Buffer.alloc(300000, 2), { binary: true });
+    assert.equal(vs.binaryBufferedAmount, 600004);
+    // Now past 512 KB of queued binary, additional video drops while text still passes!
+    const beforeDrop = rawWs.sent.length;
+    vs.send(Buffer.alloc(1000, 3), { binary: true });
+    assert.equal(rawWs.sent.length, beforeDrop, 'binary dropped past 512 KB binary backlog');
+    vs.send(JSON.stringify({ t: 'chat', text: 'ok' }), { binary: false });
+    assert.equal(rawWs.sent.length, beforeDrop + 1, 'text passes past 512 KB binary backlog');
+    // Completing the binary sends clears binaryBufferedAmount back to 0.
+    while (pendingCbs.length) pendingCbs.shift()();
+    assert.equal(vs.binaryBufferedAmount, 0);
+});
+
+test('room.js tracks real ws._fhBinBytes via send callbacks independently of ws.bufferedAmount', () => {
+    const tmp = makeTempDir('fh-bin-bytes');
+    const { Room } = require('../room');
+    try {
+        const room = new Room(tmp);
+        const makeRawWs = () => {
+            const ws = new EventEmitter();
+            ws.readyState = WebSocket.OPEN;
+            ws.bufferedAmount = 0;
+            ws._socket = {}; // matches real ws.WebSocket shape (no binaryBufferedAmount getter)
+            ws.sentBin = [];
+            ws.sentText = [];
+            ws.cbs = [];
+            ws.send = (data, opts, cb) => {
+                if (opts && opts.binary) {
+                    ws.sentBin.push(Buffer.from(data));
+                    if (typeof cb === 'function') ws.cbs.push(cb);
+                } else {
+                    ws.sentText.push(String(data));
+                }
+            };
+            ws.ping = () => {};
+            ws.close = () => { ws.readyState = WebSocket.CLOSED; ws.emit('close', 1000); };
+            ws.terminate = () => ws.close();
+            ws.pushJson = (msg) => ws.emit('message', Buffer.from(JSON.stringify(msg)), false);
+            return ws;
+        };
+        const ws1 = makeRawWs(), ws2 = makeRawWs();
+        room.accept(ws1, true);
+        room.accept(ws2, false);
+        ws1.pushJson({ t: 'name', name: 'Ann', token: 'a1' });
+        ws2.pushJson({ t: 'name', name: 'Bo', token: 'b1' });
+
+        // Huge queued text (700 KB ws.bufferedAmount) must NOT drop video while _fhBinBytes is 0.
+        ws2.bufferedAmount = 700000;
+        room.onBinary(room.peers.get(1), Buffer.concat([Buffer.from([2, 2]), Buffer.alloc(300000, 1)]));
+        room.onBinary(room.peers.get(1), Buffer.concat([Buffer.from([2, 2]), Buffer.alloc(300000, 2)]));
+        assert.equal(ws2.sentBin.length, 2, 'two 300 KB video frames queued despite 700 KB text bufferedAmount');
+        assert.equal(ws2._fhBinBytes, 600004);
+        // Past 512 KB in _fhBinBytes, additional video drops while text still delivers.
+        room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0xaa, 0xbb]));
+        assert.equal(ws2.sentBin.length, 2, 'video frame dropped once _fhBinBytes > 512 KB');
+        const textBefore = ws2.sentText.length;
+        ws1.pushJson({ t: 'chat', id: 'raw-cb-text', text: 'passes' });
+        assert.equal(ws2.sentText.length, textBefore + 1);
+        // Draining the send callbacks resets _fhBinBytes and resumes video delivery.
+        while (ws2.cbs.length) ws2.cbs.shift()();
+        assert.equal(ws2._fhBinBytes, 0);
+        room.onBinary(room.peers.get(1), Buffer.from([2, 2, 0xee, 0xff]));
+        assert.equal(ws2.sentBin.length, 3, 'video resumes once _fhBinBytes drains');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('relay/server.js keeps text control flowing and drops excess binary frames independently on congested joiners', async () => {
+    const { startRelay, TYPE_TEXT, TYPE_BINARY } = require('../relay/server');
+    const relay = await startRelay(0);
+    const host = new WebSocket(relay.url + '/host');
+    let joiner = null;
+    try {
+        const hosted = await new Promise((resolve, reject) => {
+            host.once('error', reject);
+            host.on('message', (d, bin) => {
+                if (bin) return;
+                const m = JSON.parse(d);
+                if (m.t === 'hosted') resolve(m);
+            });
+        });
+        const openP = new Promise((resolve) => {
+            host.on('message', (d, bin) => {
+                if (bin) return;
+                const m = JSON.parse(d);
+                if (m.t === '_open') resolve(m.cid);
+            });
+        });
+        joiner = new WebSocket(`${relay.url}/join/${hosted.code}`);
+        const cid = await openP;
+        // Flood binary frames from host->joiner while joiner pauses TCP reads, then send text control.
+        joiner._socket.pause();
+        const bigBin = Buffer.concat([Buffer.from([TYPE_BINARY, cid]), Buffer.alloc(60000, 7)]);
+        for (let i = 0; i < 60; i++) host.send(bigBin, { binary: true });
+        const ctrl = Buffer.concat([Buffer.from([TYPE_TEXT, cid]), Buffer.from(JSON.stringify({ t: 'chat', id: 'relay-bp' }))]);
+        host.send(ctrl, { binary: true });
+        // Also verify joiner->host text control still arrives promptly while joiner download is paused!
+        const upGot = new Promise((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error('joiner->host text timed out under relay backpressure')), 2000);
+            host.on('message', (d, bin) => {
+                if (!bin || d.length < 2 || d[0] !== TYPE_TEXT || d[1] !== cid) return;
+                if (d.subarray(2).toString('utf8').includes('relay-up-ok')) { clearTimeout(t); resolve(true); }
+            });
+        });
+        joiner.send(JSON.stringify({ t: 'chat', id: 'relay-up-ok' }));
+        assert.equal(await upGot, true);
+        // Resume joiner and confirm the text control message was delivered cleanly.
+        const downGot = new Promise((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error('host->joiner text dropped by binary flood')), 3000);
+            joiner.on('message', (d, bin) => {
+                if (!bin && String(d).includes('relay-bp')) { clearTimeout(t); resolve(true); }
+            });
+        });
+        joiner._socket.resume();
+        assert.equal(await downGot, true);
+    } finally {
+        if (joiner) try { joiner.terminate(); } catch (e) {}
+        try { host.terminate(); } catch (e) {}
+        await relay.close();
     }
 });

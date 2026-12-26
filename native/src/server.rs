@@ -26,14 +26,14 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -174,8 +174,9 @@ impl Logger {
 // --- Security & path helpers -------------------------------------------------
 
 fn is_loopback_host(host: &str) -> bool {
-    let re = Regex::new(r"(?i)^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$").unwrap();
-    re.is_match(host.trim())
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$").unwrap())
+        .is_match(host.trim())
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
@@ -1589,7 +1590,7 @@ fn accept_virtual_socket(
             "yours": { "build": theirs_build, "version": theirs_ver }
         })
         .to_string();
-        vs.send_text(vmsg);
+        vs.send_text(&vmsg);
         st.room.broadcast_turned(&text);
         vs.close(4001, "version");
         return;
@@ -1605,7 +1606,8 @@ fn accept_virtual_socket(
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
     let buffered = Arc::new(AtomicUsize::new(0));
-    let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), false) else {
+    let binary_buffered = Arc::new(AtomicUsize::new(0));
+    let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), binary_buffered.clone(), false) else {
         vs.close(4005, "full");
         return;
     };
@@ -1613,7 +1615,7 @@ fn accept_virtual_socket(
     if differs {
         if let Some(bytes) = get_client_asset("census.json") {
             if let Ok(census) = serde_json::from_slice::<Value>(&bytes) {
-                vs.send_text(json!({ "t": "census", "census": census }).to_string());
+                vs.send_text(&json!({ "t": "census", "census": census }).to_string());
             }
         }
     }
@@ -1621,18 +1623,20 @@ fn accept_virtual_socket(
     let vs_send = vs.clone();
     let room_pong = st.room.clone();
     let buffered_out = buffered.clone();
+    let binary_buffered_out = binary_buffered.clone();
     tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             match msg {
                 OutMsg::Text(s) => {
                     let sz = s.len();
-                    vs_send.send_text(s);
+                    vs_send.send_text(&s);
                     buffered_out.fetch_sub(sz, Ordering::Relaxed);
                 }
                 OutMsg::Binary(b) => {
                     let sz = b.len();
                     vs_send.send_binary(&b);
                     buffered_out.fetch_sub(sz, Ordering::Relaxed);
+                    binary_buffered_out.fetch_sub(sz, Ordering::Relaxed);
                 }
                 OutMsg::Ping => {
                     if !vs_send.closed.load(Ordering::Relaxed) {
@@ -1993,7 +1997,8 @@ async fn http_handler(
     }
 
     if pathname.starts_with("/coop/store/") {
-        let re_who = Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/").unwrap();
+        static RE_WHO: OnceLock<Regex> = OnceLock::new();
+        let re_who = RE_WHO.get_or_init(|| Regex::new(r"^/coop/store/([A-Za-z0-9_ \-']{1,16})/").unwrap());
         if let Some(caps) = re_who.captures(&pathname) {
             let token = header_str(&headers, "x-fh-token");
             if !is_host && !st.room.owns_name(&caps[1], token) {
@@ -2076,7 +2081,8 @@ async fn http_handler(
         );
     }
 
-    let re_solo = Regex::new(r"^/coop/solo/(global|file\d{1,3})$").unwrap();
+    static RE_SOLO: OnceLock<Regex> = OnceLock::new();
+    let re_solo = RE_SOLO.get_or_init(|| Regex::new(r"^/coop/solo/(global|file\d{1,3})$").unwrap());
     if let Some(caps) = re_solo.captures(&pathname) {
         if !is_host {
             return StatusCode::FORBIDDEN.into_response();
@@ -2253,7 +2259,8 @@ async fn handle_ws_socket(
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutMsg>();
     let buffered = Arc::new(AtomicUsize::new(0));
-    let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), host_conn) else {
+    let binary_buffered = Arc::new(AtomicUsize::new(0));
+    let Some(peer_id) = st.room.accept(out_tx, buffered.clone(), binary_buffered.clone(), host_conn) else {
         let _ = socket
             .send(AxumWsMsg::Close(Some(CloseFrame {
                 code: 4005,
@@ -2273,53 +2280,154 @@ async fn handle_ws_socket(
     }
 
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let reason = loop {
-        tokio::select! {
-            cmd = out_rx.recv() => {
+    // Dedicated writer task so TCP send backpressure on a slow/congested guest download
+    // never blocks reading that guest's battle keys, ACKs, or pongs; control/text frames
+    // also jump ahead of queued video frames.
+    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<axum::body::Bytes>();
+    let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<String>();
+    let writer_buffered = buffered.clone();
+    let writer_bin_buffered = binary_buffered.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut bin_backlog: VecDeque<Arc<[u8]>> = VecDeque::new();
+        let mut ctrl_backlog: VecDeque<OutMsg> = VecDeque::new();
+        let mut out_closed = false;
+        let mut local_closed = false;
+        let exit_reason = loop {
+            while !out_closed {
+                match out_rx.try_recv() {
+                    Ok(OutMsg::Binary(b)) => bin_backlog.push_back(b),
+                    Ok(other) => ctrl_backlog.push_back(other),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        out_closed = true;
+                        break;
+                    }
+                }
+            }
+            match pong_rx.try_recv() {
+                Ok(p) => {
+                    if ws_tx.send(AxumWsMsg::Pong(p)).await.is_err() {
+                        break "send error".to_string();
+                    }
+                    continue;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break "closed".to_string(),
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            if !local_closed {
+                match local_rx.try_recv() {
+                    Ok(LocalSockCmd::Text(t)) => {
+                        if ws_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
+                            break "send error".to_string();
+                        }
+                        continue;
+                    }
+                    Ok(LocalSockCmd::Close(code, why)) => {
+                        let _ = ws_tx
+                            .send(AxumWsMsg::Close(Some(CloseFrame {
+                                code,
+                                reason: why.clone().into(),
+                            })))
+                            .await;
+                        break why;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        local_closed = true;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some(cmd) = ctrl_backlog.pop_front() {
                 match cmd {
-                    Some(OutMsg::Text(t)) => {
+                    OutMsg::Text(t) => {
                         let sz = t.len();
-                        let res = ws_tx.send(AxumWsMsg::Text(t.into())).await;
-                        buffered.fetch_sub(sz, Ordering::Relaxed);
+                        let res = ws_tx.send(AxumWsMsg::Text(t.as_ref().into())).await;
+                        writer_buffered.fetch_sub(sz, Ordering::Relaxed);
                         if res.is_err() {
                             break "send error".to_string();
                         }
                     }
-                    Some(OutMsg::Binary(b)) => {
-                        let sz = b.len();
-                        let res = ws_tx.send(AxumWsMsg::Binary(b.into())).await;
-                        buffered.fetch_sub(sz, Ordering::Relaxed);
-                        if res.is_err() {
-                            break "send error".to_string();
-                        }
-                    }
-                    Some(OutMsg::Ping) => {
+                    OutMsg::Ping => {
                         if ws_tx.send(AxumWsMsg::Ping(Vec::new().into())).await.is_err() {
                             break "ping error".to_string();
                         }
                     }
-                    Some(OutMsg::Close(code, why)) => {
-                        let _ = ws_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.clone().into() }))).await;
+                    OutMsg::Close(code, why) => {
+                        let _ = ws_tx
+                            .send(AxumWsMsg::Close(Some(CloseFrame {
+                                code,
+                                reason: why.clone().into(),
+                            })))
+                            .await;
                         break why;
                     }
-                    Some(OutMsg::Terminate) => {
+                    OutMsg::Terminate => {
                         break "terminated".to_string();
                     }
-                    None => break "room closed".to_string(),
+                    OutMsg::Binary(b) => bin_backlog.push_back(b),
+                }
+                continue;
+            }
+            if let Some(b) = bin_backlog.pop_front() {
+                let sz = b.len();
+                let res = ws_tx.send(AxumWsMsg::Binary(b.as_ref().to_vec().into())).await;
+                writer_buffered.fetch_sub(sz, Ordering::Relaxed);
+                writer_bin_buffered.fetch_sub(sz, Ordering::Relaxed);
+                if res.is_err() {
+                    break "send error".to_string();
+                }
+                continue;
+            }
+            if out_closed {
+                break "room closed".to_string();
+            }
+            tokio::select! {
+                biased;
+                p = pong_rx.recv() => {
+                    match p {
+                        Some(payload) => {
+                            if ws_tx.send(AxumWsMsg::Pong(payload)).await.is_err() {
+                                break "send error".to_string();
+                            }
+                        }
+                        None => break "closed".to_string(),
+                    }
+                }
+                lcmd = local_rx.recv(), if !local_closed => {
+                    match lcmd {
+                        Some(LocalSockCmd::Text(t)) => {
+                            if ws_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
+                                break "send error".to_string();
+                            }
+                        }
+                        Some(LocalSockCmd::Close(code, why)) => {
+                            let _ = ws_tx
+                                .send(AxumWsMsg::Close(Some(CloseFrame {
+                                    code,
+                                    reason: why.clone().into(),
+                                })))
+                                .await;
+                            break why;
+                        }
+                        None => { local_closed = true; }
+                    }
+                }
+                cmd = out_rx.recv() => {
+                    match cmd {
+                        Some(OutMsg::Binary(b)) => bin_backlog.push_back(b),
+                        Some(other) => ctrl_backlog.push_back(other),
+                        None => { out_closed = true; }
+                    }
                 }
             }
-            Some(lcmd) = local_rx.recv() => {
-                match lcmd {
-                    LocalSockCmd::Text(t) => {
-                        if ws_tx.send(AxumWsMsg::Text(t.into())).await.is_err() {
-                            break "send error".to_string();
-                        }
-                    }
-                    LocalSockCmd::Close(code, why) => {
-                        let _ = ws_tx.send(AxumWsMsg::Close(Some(CloseFrame { code, reason: why.clone().into() }))).await;
-                        break why;
-                    }
-                }
+        };
+        let _ = writer_done_tx.send(exit_reason);
+    });
+
+    let reason = loop {
+        tokio::select! {
+            res = &mut writer_done_rx => {
+                break res.unwrap_or_else(|_| "send error".to_string());
             }
             incoming = ws_rx.next() => {
                 match incoming {
@@ -2334,7 +2442,7 @@ async fn handle_ws_socket(
                     }
                     Some(Ok(AxumWsMsg::Ping(p))) => {
                         st.room.on_pong(peer_id);
-                        let _ = ws_tx.send(AxumWsMsg::Pong(p)).await;
+                        let _ = pong_tx.send(p);
                     }
                     Some(Ok(AxumWsMsg::Close(frame))) => {
                         let r = frame.map(|f| f.reason.to_string()).unwrap_or_default();
@@ -2347,7 +2455,12 @@ async fn handle_ws_socket(
         }
     };
 
+    drop(pong_tx);
     st.room.drop_peer(peer_id, &reason);
+    let writer_abort = writer_task.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(2), writer_task).await.is_err() {
+        writer_abort.abort();
+    }
 }
 
 async fn run_pass_on(

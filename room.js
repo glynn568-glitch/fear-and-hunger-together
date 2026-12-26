@@ -81,6 +81,38 @@ const RATE = Number(process.env.FH_RATE || 0);
 const JITTER = Number(process.env.FH_JITTER || 0);
 const METER_LOG_MS = Number(process.env.FH_METER_LOG_MS) || 60000; // how often a player's meter goes in the log
 const NOTES_PER_MIN = 120; // a player's notes kept in the host's log, at most, each minute
+
+// Track queued binary (video) bytes separately from text control/save traffic so a large
+// world snapshot or checkpoint upload does not trigger the 512 KB video drop threshold.
+function binaryBuffered(ws) {
+    if (!ws) return 0;
+    if (typeof ws.binaryBufferedAmount === 'number') return ws.binaryBufferedAmount;
+    return ws._fhBinBytes || 0;
+}
+function sendSocket(ws, data, binary) {
+    if (!ws || ws.readyState !== 1) return;
+    if (!binary) { ws.send(data, { binary: false }); return; }
+    if (typeof ws.binaryBufferedAmount === 'number') { ws.send(data, { binary: true }); return; }
+    if (!ws._socket && ws.send.length < 3) { ws.send(data, { binary: true }); return; }
+    if (!ws._fhBinBound && typeof ws.once === 'function') {
+        ws._fhBinBound = true;
+        ws.once('close', () => { ws._fhBinBytes = 0; });
+    }
+    const n = Buffer.byteLength(data);
+    ws._fhBinBytes = (ws._fhBinBytes || 0) + n;
+    let done = false;
+    const finish = () => {
+        if (done) return;
+        done = true;
+        ws._fhBinBytes = Math.max(0, (ws._fhBinBytes || 0) - n);
+    };
+    try {
+        ws.send(data, { binary: true }, finish);
+    } catch (e) {
+        finish();
+        throw e;
+    }
+}
 let ONCE = [];
 try { ONCE = JSON.parse(fs.readFileSync(path.join(__dirname, 'client', 'census.json'), 'utf8')).once || []; } catch (e) { /* no census yet */ }
 
@@ -302,7 +334,7 @@ class Room {
     // a line that is now and then late, as on Wi-Fi.
     deliver(peer, data, binary) {
         const ws = peer.ws;
-        if (!LAG && !RATE && !JITTER) { if (ws.readyState === 1) ws.send(data, { binary: !!binary }); return; }
+        if (!LAG && !RATE && !JITTER) { sendSocket(ws, data, !!binary); return; }
         let start = Date.now();
         if (RATE) start = peer.wire = Math.max(peer.wire || 0, start) + data.length / RATE * 1000;
         const due = Math.max(start + LAG * (0.67 + Math.random() * 0.66) + Math.random() * JITTER, (peer.lastDue || 0) + 1);
@@ -318,7 +350,7 @@ class Room {
         const q = peer.lagQ;
         while (q.length && q[0].due <= Date.now()) {
             const m = q.shift();
-            if (peer.ws.readyState === 1) peer.ws.send(m.data, { binary: !!m.binary });
+            sendSocket(peer.ws, m.data, !!m.binary);
         }
         if (q.length) setTimeout(() => this.drainLag(peer), Math.max(1, q[0].due - Date.now()));
     }
@@ -352,14 +384,14 @@ class Room {
                 seen.add(tid);
                 const target = this.peers.get(tid);
                 if (!target || target.ws.readyState !== 1) continue;
-                if (target.ws.bufferedAmount > 512000) continue; // receiver is behind; drop video before bloating control traffic
+                if (binaryBuffered(target.ws) > 512000) continue; // receiver is behind; drop video before bloating control traffic
                 this.deliver(target, out, true);
             }
             return;
         }
         const target = this.peers.get(raw[1]);
         if (!target || target.ws.readyState !== 1) return;
-        if (target.ws.bufferedAmount > 512000) return; // receiver is behind; drop video before bloating control traffic
+        if (binaryBuffered(target.ws) > 512000) return; // receiver is behind; drop video before bloating control traffic
         raw[1] = peer.id;
         this.deliver(target, raw, true);
     }

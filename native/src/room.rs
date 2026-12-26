@@ -232,8 +232,8 @@ pub fn has_parked_in(save_dir: &Path, name: &str, partner: bool) -> bool {
 
 #[derive(Debug, Clone)]
 pub enum OutMsg {
-    Text(String),
-    Binary(Vec<u8>),
+    Text(Arc<str>),
+    Binary(Arc<[u8]>),
     Ping,
     Close(u16, String),
     Terminate,
@@ -323,9 +323,22 @@ struct WritesTrace {
     key: String,
 }
 
+enum LagPayload {
+    Text(Arc<str>),
+    Binary(Arc<[u8]>),
+}
+
+impl LagPayload {
+    fn len(&self) -> usize {
+        match self {
+            LagPayload::Text(s) => s.len(),
+            LagPayload::Binary(b) => b.len(),
+        }
+    }
+}
+
 pub struct LagItem {
-    data: Vec<u8>,
-    is_binary: bool,
+    payload: LagPayload,
     due: i64,
 }
 
@@ -363,6 +376,7 @@ pub struct Peer {
     pub is_alive: bool,
     pub tx: mpsc::UnboundedSender<OutMsg>,
     pub buffered: Arc<AtomicUsize>,
+    pub binary_buffered: Arc<AtomicUsize>,
 }
 
 struct Inner {
@@ -398,6 +412,9 @@ struct Inner {
     partners: Option<Arc<Partners>>,
     log: Arc<dyn Fn(String) + Send + Sync>,
     recall_pending: bool,
+    lag: i64,
+    rate: i64,
+    jitter: i64,
     self_weak: Weak<Mutex<Inner>>,
 }
 
@@ -478,6 +495,9 @@ impl Room {
                     partners,
                     log,
                     recall_pending: false,
+                    lag: env_ms("FH_LAG", 0),
+                    rate: env_ms("FH_RATE", 0),
+                    jitter: env_ms("FH_JITTER", 0),
                     self_weak: weak.clone(),
                 })
             }),
@@ -568,6 +588,7 @@ impl Room {
         &self,
         tx: mpsc::UnboundedSender<OutMsg>,
         buffered: Arc<AtomicUsize>,
+        binary_buffered: Arc<AtomicUsize>,
         host: bool,
     ) -> Option<u8> {
         let mut g = self.inner.lock().unwrap();
@@ -613,6 +634,7 @@ impl Room {
             is_alive: true,
             tx,
             buffered,
+            binary_buffered,
         };
         g.peers.insert(id, peer);
         g.log(format!("player {} connected{}", id, if host { " (this PC)" } else { "" }));
@@ -668,6 +690,7 @@ impl Room {
             out.push(2);
             out.push(peer_id);
             out.extend_from_slice(&raw[2 + count..]);
+            let shared: Arc<[u8]> = out.into();
             let mut seen = [0u8; 8];
             let mut seen_len = 0usize;
             for i in 0..count {
@@ -678,20 +701,20 @@ impl Room {
                 seen[seen_len] = target_id;
                 seen_len += 1;
                 let Some(target) = g.peers.get(&target_id) else { continue };
-                if target.buffered.load(Ordering::Relaxed) > 512_000 {
+                if target.binary_buffered.load(Ordering::Relaxed) > 512_000 {
                     continue;
                 }
-                g.deliver_id(target_id, out.clone(), true, &self.inner);
+                g.deliver_id(target_id, LagPayload::Binary(Arc::clone(&shared)), &self.inner);
             }
             return;
         }
         let target_id = raw[1];
         let Some(target) = g.peers.get(&target_id) else { return };
-        if target.buffered.load(Ordering::Relaxed) > 512_000 {
+        if target.binary_buffered.load(Ordering::Relaxed) > 512_000 {
             return;
         }
         raw[1] = peer_id;
-        g.deliver_id(target_id, raw, true, &self.inner);
+        g.deliver_id(target_id, LagPayload::Binary(raw.into()), &self.inner);
     }
 
     pub fn on_text(&self, peer_id: u8, raw: &str) {
@@ -840,47 +863,51 @@ impl Inner {
             .collect()
     }
 
-    fn deliver(&mut self, id: u8, data: Vec<u8>, is_binary: bool) {
+    fn deliver(&mut self, id: u8, payload: LagPayload) {
         if let Some(arc) = self.self_weak.upgrade() {
-            self.deliver_id(id, data, is_binary, &arc);
+            self.deliver_id(id, payload, &arc);
         } else {
-            self.deliver_direct(id, data, is_binary);
+            self.deliver_direct(id, payload);
         }
     }
 
     fn send_id(&mut self, id: u8, msg: &Value) {
-        let s = serde_json::to_string(msg).unwrap_or_default();
-        self.deliver(id, s.into_bytes(), false);
+        let s: Arc<str> = serde_json::to_string(msg).unwrap_or_default().into();
+        self.deliver(id, LagPayload::Text(s));
     }
 
-    fn deliver_direct(&mut self, id: u8, data: Vec<u8>, is_binary: bool) {
+    fn deliver_direct(&mut self, id: u8, payload: LagPayload) {
         if let Some(p) = self.peers.get(&id) {
-            if is_binary {
-                let n = data.len();
-                p.buffered.fetch_add(n, Ordering::Relaxed);
-                if p.tx.send(OutMsg::Binary(data)).is_err() {
-                    p.buffered.fetch_sub(n, Ordering::Relaxed);
+            match payload {
+                LagPayload::Binary(data) => {
+                    let n = data.len();
+                    p.buffered.fetch_add(n, Ordering::Relaxed);
+                    p.binary_buffered.fetch_add(n, Ordering::Relaxed);
+                    if p.tx.send(OutMsg::Binary(data)).is_err() {
+                        p.buffered.fetch_sub(n, Ordering::Relaxed);
+                        p.binary_buffered.fetch_sub(n, Ordering::Relaxed);
+                    }
                 }
-            } else {
-                let s = String::from_utf8_lossy(&data).to_string();
-                let n = s.len();
-                p.buffered.fetch_add(n, Ordering::Relaxed);
-                if p.tx.send(OutMsg::Text(s)).is_err() {
-                    p.buffered.fetch_sub(n, Ordering::Relaxed);
+                LagPayload::Text(s) => {
+                    let n = s.len();
+                    p.buffered.fetch_add(n, Ordering::Relaxed);
+                    if p.tx.send(OutMsg::Text(s)).is_err() {
+                        p.buffered.fetch_sub(n, Ordering::Relaxed);
+                    }
                 }
             }
         }
     }
 
-    fn deliver_id(&mut self, id: u8, data: Vec<u8>, is_binary: bool, inner_arc: &Arc<Mutex<Inner>>) {
-        let lag = env_ms("FH_LAG", 0);
-        let rate = env_ms("FH_RATE", 0);
-        let jitter = env_ms("FH_JITTER", 0);
+    fn deliver_id(&mut self, id: u8, payload: LagPayload, inner_arc: &Arc<Mutex<Inner>>) {
+        let lag = self.lag;
+        let rate = self.rate;
+        let jitter = self.jitter;
         if lag == 0 && rate == 0 && jitter == 0 {
-            self.deliver_direct(id, data, is_binary);
+            self.deliver_direct(id, payload);
             return;
         }
-        let len = data.len() as i64;
+        let len = payload.len() as i64;
         let now = now_ms();
         let (schedule, first_due) = {
             let Some(p) = self.peers.get_mut(&id) else { return };
@@ -894,7 +921,7 @@ impl Inner {
             let l: f64 = if lag > 0 { (lag as f64) * (0.67 + rng.random::<f64>() * 0.66) } else { 0.0 };
             let due = ((start as f64 + l + j) as i64).max(p.last_due + 1);
             p.last_due = due;
-            p.lag_q.push_back(LagItem { data, is_binary, due });
+            p.lag_q.push_back(LagItem { payload, due });
             if !p.lag_scheduled {
                 p.lag_scheduled = true;
                 (true, due)
@@ -930,7 +957,7 @@ impl Inner {
                         break;
                     }
                     for item in ready {
-                        g.deliver_direct(id, item.data, item.is_binary);
+                        g.deliver_direct(id, item.payload);
                     }
                     match more {
                         Some(d) => next_due = d,
@@ -942,11 +969,10 @@ impl Inner {
     }
 
     fn broadcast(&mut self, msg: &Value, except_id: u8) {
-        let s = serde_json::to_string(msg).unwrap_or_default();
-        let bytes = s.into_bytes();
+        let s: Arc<str> = serde_json::to_string(msg).unwrap_or_default().into();
         let ids: Vec<u8> = self.peers.keys().copied().filter(|&id| id != except_id).collect();
         for id in ids {
-            self.deliver(id, bytes.clone(), false);
+            self.deliver(id, LagPayload::Text(Arc::clone(&s)));
         }
     }
 
@@ -1331,7 +1357,7 @@ impl Inner {
             if let Some(p) = self.peers.get_mut(&id) {
                 p.lobby_sent = msg.clone();
             }
-            self.deliver(id, msg.into_bytes(), false);
+            self.deliver(id, LagPayload::Text(msg.into()));
         }
     }
 
@@ -3037,9 +3063,9 @@ impl Inner {
                 self.dirty = true;
                 let fwd = json!({ "t": "w", "w": out_arr, "from": peer_id });
                 let recipients: Vec<u8> = self.peers.values().filter(|p| p.live && p.id != peer_id).map(|p| p.id).collect();
-                let raw_fwd = serde_json::to_string(&fwd).unwrap_or_default().into_bytes();
+                let raw_fwd: Arc<str> = serde_json::to_string(&fwd).unwrap_or_default().into();
                 for rid in recipients {
-                    self.deliver(rid, raw_fwd.clone(), false);
+                    self.deliver(rid, LagPayload::Text(Arc::clone(&raw_fwd)));
                 }
             }
             "savepoint" => {
@@ -3062,14 +3088,14 @@ impl Inner {
                 }
                 self.persist();
                 self.broadcast(&msg, peer_id);
-                let copy = json!({
+                let copy: Arc<str> = json!({
                     "t": "worldcopy",
                     "runId": self.run_id,
                     "stamp": stamp,
                     "world": self.world,
                 })
                 .to_string()
-                .into_bytes();
+                .into();
                 let targets: Vec<u8> = self
                     .peers
                     .values()
@@ -3077,7 +3103,7 @@ impl Inner {
                     .map(|p| p.id)
                     .collect();
                 for tid in targets {
-                    self.deliver_id(tid, copy.clone(), false, inner_arc);
+                    self.deliver_id(tid, LagPayload::Text(Arc::clone(&copy)), inner_arc);
                 }
             }
             "demote" => {
@@ -3329,8 +3355,8 @@ mod tests {
 
         let (tx1, mut rx1) = mpsc::unbounded_channel();
         let (tx2, mut rx2) = mpsc::unbounded_channel();
-        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), true).unwrap();
-        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), false).unwrap();
+        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false).unwrap();
 
         room.on_text(p1, r#"{"t":"name","name":"Ann","token":"tok1"}"#);
         room.on_text(p2, r#"{"t":"name","name":"Bo","token":"tok2"}"#);
@@ -3372,8 +3398,8 @@ mod tests {
         let room = Room::new(dir.clone(), None, Arc::new(|_| {}));
         let (tx1, _rx1) = mpsc::unbounded_channel();
         let (tx2, _rx2) = mpsc::unbounded_channel();
-        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), true).unwrap();
-        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), false).unwrap();
+        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false).unwrap();
 
         room.on_text(p1, r#"{"t":"name","name":"Ann","token":"t1"}"#);
         room.on_text(p2, r#"{"t":"name","name":"Bo","token":"t2"}"#);
@@ -3410,7 +3436,7 @@ mod tests {
         let room = Room::new(dir.clone(), None, Arc::new(|_| {}));
 
         let (tx1, mut rx1) = mpsc::unbounded_channel();
-        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), true).unwrap();
         let hello1: Value = match rx1.try_recv().unwrap() {
             OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
             _ => panic!("expected text hello"),
@@ -3418,7 +3444,7 @@ mod tests {
         assert_eq!(hello1.get("mayDecide"), Some(&json!(true)));
 
         let (tx2, mut rx2) = mpsc::unbounded_channel();
-        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), false).unwrap();
+        let p2 = room.accept(tx2, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), false).unwrap();
         let hello2: Value = match rx2.try_recv().unwrap() {
             OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
             _ => panic!("expected text hello"),
@@ -3428,7 +3454,7 @@ mod tests {
         room.on_text(p1, r#"{"t":"name","name":"Ann","token":"t1"}"#);
 
         let (tx3, mut rx3) = mpsc::unbounded_channel();
-        let p3 = room.accept(tx3, Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let p3 = room.accept(tx3, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), true).unwrap();
         let hello3: Value = match rx3.try_recv().unwrap() {
             OutMsg::Text(t) => serde_json::from_str(&t).unwrap(),
             _ => panic!("expected text hello"),
@@ -3449,7 +3475,7 @@ mod tests {
 
     fn join(room: &Room, host: bool) -> (u8, mpsc::UnboundedReceiver<OutMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (room.accept(tx, Arc::new(AtomicUsize::new(0)), host).unwrap(), rx)
+        (room.accept(tx, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), host).unwrap(), rx)
     }
 
     /// Every text message waiting for a peer, oldest first.
@@ -3775,11 +3801,11 @@ mod tests {
         room.on_binary(p1, vec![3, 5, p2, p3, p2, p1, 99, 0xaa, 0xbb, 0xcc]);
         assert!(r1.try_recv().is_err());
         match r2.try_recv().unwrap() {
-            OutMsg::Binary(b) => assert_eq!(b, vec![2, p1, 0xaa, 0xbb, 0xcc]),
+            OutMsg::Binary(b) => assert_eq!(b.as_ref(), &[2, p1, 0xaa, 0xbb, 0xcc]),
             _ => panic!("expected binary frame for p2"),
         }
         match r3.try_recv().unwrap() {
-            OutMsg::Binary(b) => assert_eq!(b, vec![2, p1, 0xaa, 0xbb, 0xcc]),
+            OutMsg::Binary(b) => assert_eq!(b.as_ref(), &[2, p1, 0xaa, 0xbb, 0xcc]),
             _ => panic!("expected binary frame for p3"),
         }
 
@@ -3793,13 +3819,52 @@ mod tests {
         // Legacy unicast kind=2 still passes through cleanly.
         room.on_binary(p2, vec![2, p3, 0x11, 0x22]);
         match r3.try_recv().unwrap() {
-            OutMsg::Binary(b) => assert_eq!(b, vec![2, p2, 0x11, 0x22]),
+            OutMsg::Binary(b) => assert_eq!(b.as_ref(), &[2, p2, 0x11, 0x22]),
             _ => panic!("expected unicast binary frame for p3"),
         }
 
         for p in [p1, p2, p3] {
             room.drop_peer(p, "done");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn on_binary_checks_binary_buffer_separately_from_text() {
+        let (room, dir) = test_room("bin-vs-text-bp");
+        let (tx1, mut r1) = mpsc::unbounded_channel();
+        let (tx2, mut r2) = mpsc::unbounded_channel();
+        let buf2 = Arc::new(AtomicUsize::new(0));
+        let bin2 = Arc::new(AtomicUsize::new(0));
+        let p1 = room.accept(tx1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), true).unwrap();
+        let p2 = room.accept(tx2, buf2.clone(), bin2.clone(), false).unwrap();
+        heard(&mut r1);
+        heard(&mut r2);
+
+        // 600 KB of queued text must NOT drop video frames when binary backlog is 0.
+        buf2.store(600_000, Ordering::Relaxed);
+        bin2.store(0, Ordering::Relaxed);
+        room.on_binary(p1, vec![2, p2, 0xaa, 0xbb]);
+        room.on_binary(p1, vec![3, 1, p2, 0xcc, 0xdd]);
+        let mut got = 0;
+        while let Ok(m) = r2.try_recv() {
+            if matches!(m, OutMsg::Binary(_)) {
+                got += 1;
+            }
+        }
+        assert_eq!(got, 2, "large queued text must not drop video frames");
+
+        // > 512 KB of queued binary DOES drop video while text still delivers.
+        bin2.store(600_000, Ordering::Relaxed);
+        room.on_binary(p1, vec![2, p2, 0x11, 0x22]);
+        room.on_binary(p1, vec![3, 1, p2, 0x33, 0x44]);
+        assert!(r2.try_recv().is_err(), "video must drop past 512 KB binary backlog");
+        room.on_text(p1, r#"{"t":"chat","id":"bp-rs","text":"still passes"}"#);
+        let texts = heard(&mut r2);
+        assert!(texts.iter().any(|v| v["t"] == "chat"), "text control passes while video drops");
+
+        room.drop_peer(p1, "done");
+        room.drop_peer(p2, "done");
         let _ = fs::remove_dir_all(&dir);
     }
 }

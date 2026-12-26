@@ -20,22 +20,38 @@
         _postWin: null, // { owner, mapId, grace, until, sawEnd }
     };
 
+    let sharedFrame = -1, sharedVal = false;
+    let ownerFrame = -1, ownerVal = true;
+    function invalidateFrameCache() { sharedFrame = -1; ownerFrame = -1; }
+
     Coop.on('owner', function (msg) {
         const prev = Ev.owners[msg.mapId];
         Ev.owners[msg.mapId] = msg.id;
+        invalidateFrameCache();
         if (window.$gameMap && msg.mapId === $gameMap.mapId() && prev !== msg.id) Ev._ownerHasBump = false;
     });
+    for (const evName of ['p', 'leave', 'to:files', 'entered', 'offline']) Coop.on(evName, invalidateFrameCache);
 
     Ev.sharedMap = function () {
         // A partner whose copy of this map differs has other events on it: not shared with them.
-        return Coop.world.live && Coop.peersHere().length > 0 && !Coop.peersHere().some((p) => Coop.mapDiffersWith(p, $gameMap.mapId()));
+        if (window.Graphics && sharedFrame === Graphics.frameCount) return sharedVal;
+        const peers = Coop.world.live ? Coop.peersHere() : null;
+        const mapId = peers && peers.length ? $gameMap.mapId() : 0;
+        const val = !!(mapId && !peers.some((p) => Coop.mapDiffersWith(p, mapId)));
+        if (window.Graphics) { sharedFrame = Graphics.frameCount; sharedVal = val; }
+        return val;
     };
 
     // True when this machine decides where the map's events wander.
     Ev.amOwner = function () {
-        if (!Ev.sharedMap()) return true;
-        const owner = Ev.owners[$gameMap.mapId()];
-        return !owner || owner === Coop.id || !Coop.peers.has(owner);
+        if (window.Graphics && ownerFrame === Graphics.frameCount) return ownerVal;
+        let val = true;
+        if (Ev.sharedMap()) {
+            const owner = Ev.owners[$gameMap.mapId()];
+            val = !owner || owner === Coop.id || !Coop.peers.has(owner);
+        }
+        if (window.Graphics) { ownerFrame = Graphics.frameCount; ownerVal = val; }
+        return val;
     };
 
     // A fight whose player's line dropped goes on on their machine: its
@@ -55,6 +71,7 @@
     }
 
     Ev.holdOf = function (eventId) {
+        if (!Ev.holds.size) return null;
         const key = $gameMap.mapId() + ':' + eventId;
         const hold = Ev.holds.get(key);
         if (!hold || !hold.gone) return hold || null;
@@ -92,13 +109,20 @@
     }
     Ev.troopHasFoe = troopHasFoe;
 
-    const pageInfoMemo = new WeakMap();
+    let pageInfoMemo = new WeakMap();
+    for (const evName of ['census', 'demote', 'rules']) Coop.on(evName, function () { pageInfoMemo = new WeakMap(); });
     function pageBattleMeta(page) {
         if (!page || !Array.isArray(page.list)) return null;
         if (pageInfoMemo.has(page)) return pageInfoMemo.get(page);
         const tids = [];
         const sharedWrites = [];
+        const sharedReads = [];
         let writesSs = false;
+        const cond = page.conditions || {};
+        if (Coop.world && Coop.world.isShared) {
+            if (cond.switch1Valid && Coop.world.isShared('sw', cond.switch1Id)) sharedReads.push(cond.switch1Id);
+            if (cond.switch2Valid && Coop.world.isShared('sw', cond.switch2Id) && sharedReads.indexOf(cond.switch2Id) < 0) sharedReads.push(cond.switch2Id);
+        }
         for (const c of page.list) {
             if (!c) continue;
             if (c.code === 301 && c.parameters[0] === 0 && c.parameters[1] > 0 && tids.indexOf(c.parameters[1]) < 0) tids.push(c.parameters[1]);
@@ -106,11 +130,33 @@
                 for (let id = c.parameters[0]; id <= c.parameters[1]; id++) {
                     if (Coop.world.isShared('sw', id) && sharedWrites.indexOf(id) < 0) sharedWrites.push(id);
                 }
+            } else if (c.code === 111 && c.parameters[0] === 0 && Coop.world && Coop.world.isShared
+                && Coop.world.isShared('sw', c.parameters[1]) && sharedReads.indexOf(c.parameters[1]) < 0) {
+                sharedReads.push(c.parameters[1]);
             } else if (c.code === 123 && c.parameters[1] === 0) writesSs = true;
         }
-        const meta = { move: page.moveType, tids, sharedWrites, writesSs };
+        const condKey = [cond.switch1Valid ? cond.switch1Id : 0, cond.switch2Valid ? cond.switch2Id : 0,
+            cond.variableValid ? cond.variableId + '=' + cond.variableValue : ''].join(',');
+        const img = (page.image && page.image.characterName) || '';
+        const meta = { move: page.moveType, trig: page.trigger, img, condKey, tids, sharedWrites, sharedReads, writesSs };
         pageInfoMemo.set(page, meta);
         return meta;
+    }
+
+    function eventSharedReads(evData) {
+        const reads = new Set();
+        for (const p of (evData && evData.pages) || []) {
+            const m = pageBattleMeta(p);
+            if (m) for (const id of m.sharedReads) reads.add(id);
+        }
+        return reads;
+    }
+
+    function battlePagesFor(id, evData, troopId) {
+        const live = window.$gameMap && $gameMap.event ? $gameMap.event(id) : null;
+        const active = live && live.page ? pageBattleMeta(live.page()) : null;
+        if (active && active.tids.indexOf(troopId) >= 0) return active.move === 0 ? [active] : [];
+        return (evData.pages || []).map(pageBattleMeta).filter((m) => m && m.move === 0 && m.tids.indexOf(troopId) >= 0);
     }
 
     Ev.sameCluster = function (idA, idB, troopId) {
@@ -120,12 +166,22 @@
         const a = $dataMap.events[idA], b = $dataMap.events[idB];
         if (!a || !b) return false;
         if (Math.abs(a.x - b.x) + Math.abs(a.y - b.y) > 12) return false;
-        const pa = (a.pages || []).map(pageBattleMeta).filter((m) => m && m.move === 0 && m.tids.indexOf(troopId) >= 0);
-        const pb = (b.pages || []).map(pageBattleMeta).filter((m) => m && m.move === 0 && m.tids.indexOf(troopId) >= 0);
+        const pa = battlePagesFor(idA, a, troopId);
+        const pb = battlePagesFor(idB, b, troopId);
+        if (!pa.length || !pb.length) return false;
+        const ra = eventSharedReads(a), rb = eventSharedReads(b);
         for (const ma of pa) {
             for (const mb of pb) {
-                if (ma.sharedWrites.some((sw) => mb.sharedWrites.indexOf(sw) >= 0)) return true;
-                if (!ma.writesSs && !mb.writesSs) return true;
+                const overlap = ma.sharedWrites.filter((sw) => mb.sharedWrites.indexOf(sw) >= 0);
+                if (overlap.length) {
+                    const aOnlyRead = ma.sharedWrites.some((sw) => mb.sharedWrites.indexOf(sw) < 0 && ra.has(sw));
+                    const bOnlyRead = mb.sharedWrites.some((sw) => ma.sharedWrites.indexOf(sw) < 0 && rb.has(sw));
+                    const sharedRead = overlap.some((sw) => ra.has(sw) && rb.has(sw));
+                    if (sharedRead && !(aOnlyRead && bOnlyRead)) return true;
+                    if (!aOnlyRead && !bOnlyRead && ma.sharedWrites.length === mb.sharedWrites.length && overlap.length === ma.sharedWrites.length) return true;
+                }
+                if (!ma.sharedWrites.length && !mb.sharedWrites.length && !ma.writesSs && !mb.writesSs
+                    && !ma.img && !mb.img && ma.trig === mb.trig && ma.condKey === mb.condKey) return true;
             }
         }
         return false;
@@ -165,6 +221,7 @@
 
     // Post-flee stun (owner pauses enemy after peer flees) and brief local flee immunity.
     Ev.isStunned = function (eventId) {
+        if (!Ev.stunUntil.size) return false;
         const key = $gameMap.mapId() + ':' + eventId;
         const until = Ev.stunUntil.get(key);
         if (!until) return false;
@@ -173,6 +230,7 @@
         return false;
     };
     Ev.isFleeImmune = function (eventId) {
+        if (!Ev.fleeImmunity.size) return false;
         const key = $gameMap.mapId() + ':' + eventId;
         const until = Ev.fleeImmunity.get(key);
         if (!until) return false;
@@ -421,6 +479,23 @@
     const _start = Game_Event.prototype.start;
     Game_Event.prototype.start = function () {
         if (Coop.world.live) {
+            // Map 142 EV25/27/29/30/31 trigger Ending A (1893) when carrying The Girl (actor 2)
+            // or Ending B (1899) otherwise, immediately locking the menu and tinting the screen.
+            // Hold the trigger when a living teammate carries The Girl so Ending A stays open.
+            if ($gameMap.mapId() === 142 && [25, 27, 29, 30, 31].indexOf(this._eventId) >= 0
+                && !$gameSwitches.value(1893) && !$gameSwitches.value(1899)
+                && $gameParty._actors.indexOf(2) < 0 && Coop.teammateHasActor) {
+                const holder = Coop.teammateHasActor(2);
+                if (holder) {
+                    const now = Date.now();
+                    if (now - (Ev._girlWarnAt || 0) > 4000) {
+                        Ev._girlWarnAt = now;
+                        Coop.note('held Map 142 altar trigger EV' + this._eventId + ': ' + holder.name + ' has the Girl');
+                        if (Coop.toast) Coop.toast(holder.name + ' has the Girl. Let them step forward first.', 7000);
+                    }
+                    return;
+                }
+            }
             const meta = pageBattleMeta(this.page && this.page());
             const tid = meta && meta.tids.length ? meta.tids[0] : 0;
             const hold = Ev.holdOf(this._eventId) || (meta && meta.tids.length ? Ev.battleHoldFor(this._eventId, tid) : null);
@@ -447,8 +522,11 @@
     //--- positions ----------------------------------------------------------
 
     function stamp(ev) {
-        return ev._x + ',' + ev._y + ',' + ev._direction;
+        return (((ev._x + 256) & 0x1fff) << 17) | (((ev._y + 256) & 0x1fff) << 4) | (ev._direction & 15);
     }
+    Ev.markKnown = function (ev) {
+        if (ev) Ev._known.set(ev._eventId, stamp(ev));
+    };
 
     function resetKnown() {
         Ev._known.clear();
@@ -589,7 +667,7 @@
             Ev._known.set(ev._eventId, now);
             // Followers only report real moves (a cutscene walked the event);
             // which way it faces is the owner's call.
-            if (!owner && before && before.slice(0, before.lastIndexOf(',')) === now.slice(0, now.lastIndexOf(','))) continue;
+            if (!owner && before !== undefined && (before >> 4) === (now >> 4)) continue;
             out.push([ev._eventId, ev._x, ev._y, ev._direction, ev._moveSpeed, ev._erased ? 1 : 0]);
         }
         if (out.length) Coop.send(owner ? { t: 'ev', m: $gameMap.mapId(), e: out, bump: 1 } : { t: 'ev', m: $gameMap.mapId(), e: out });
@@ -612,6 +690,7 @@
     const _setup = Game_Map.prototype.setup;
     Game_Map.prototype.setup = function (mapId) {
         _setup.call(this, mapId);
+        invalidateFrameCache();
         Ev._mapId = 0; // forces a fresh record on the first update
         Ev._touch.clear();
     };

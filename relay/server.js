@@ -60,6 +60,27 @@ function startRelay(port) {
         return 0;
     }
 
+    function binaryBuffered(ws) {
+        return (ws && ws._fhBinBytes) || 0;
+    }
+
+    function sendBin(ws, data) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!ws._fhBinBound) {
+            ws._fhBinBound = true;
+            ws.once('close', () => { ws._fhBinBytes = 0; });
+        }
+        const n = Buffer.byteLength(data);
+        ws._fhBinBytes = (ws._fhBinBytes || 0) + n;
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            ws._fhBinBytes = Math.max(0, (ws._fhBinBytes || 0) - n);
+        };
+        try { ws.send(data, { binary: true }, finish); } catch (e) { finish(); throw e; }
+    }
+
     function sendCtrl(ws, obj) {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
     }
@@ -100,7 +121,7 @@ function startRelay(port) {
                 if (!j || j.readyState !== WebSocket.OPEN) return;
                 const payload = buf.subarray(2);
                 if (kind === TYPE_TEXT) j.send(payload.toString('utf8'));
-                else if (kind === TYPE_BINARY && j.bufferedAmount <= 512 * 1024) j.send(payload, { binary: true });
+                else if (kind === TYPE_BINARY && binaryBuffered(j) <= 512 * 1024) sendBin(j, payload);
             });
 
             const closeRoom = () => {
@@ -130,13 +151,14 @@ function startRelay(port) {
 
             ws.on('message', (data, isBinary) => {
                 if (room.host.readyState !== WebSocket.OPEN) return;
-                if (isBinary && room.host.bufferedAmount > 512 * 1024) return;
+                if (isBinary && binaryBuffered(room.host) > 512 * 1024) return;
                 const body = Buffer.isBuffer(data) ? data : Buffer.from(data);
                 const out = Buffer.allocUnsafe(2 + body.length);
                 out[0] = isBinary ? TYPE_BINARY : TYPE_TEXT;
                 out[1] = cid;
                 body.copy(out, 2);
-                room.host.send(out, { binary: true });
+                if (isBinary) sendBin(room.host, out);
+                else room.host.send(out, { binary: true });
             });
 
             const dropJoiner = (codeArg, reason) => {

@@ -154,6 +154,11 @@
             return $gamePlayer.canPass(nx, ny, $gamePlayer.reverseDir(d));
         });
     }
+    function mapEdgePassable(x, y, d) {
+        const nx = $gameMap.roundXWithDirection(x, d);
+        const ny = $gameMap.roundYWithDirection(y, d);
+        return $gameMap.isValid(nx, ny) && $gameMap.isPassable(x, y, d) && $gameMap.isPassable(nx, ny, $gamePlayer.reverseDir(d));
+    }
     Coop.playerTrappedInSolid = function () {
         if (!window.$gameMap || !window.$gamePlayer || $gamePlayer.isThrough()) return false;
         const px = $gamePlayer.x, py = $gamePlayer.y;
@@ -167,34 +172,44 @@
             || Coop.dead || Coop.battle)) return false;
         if (!Coop.playerTrappedInSolid()) return false;
         const px = $gamePlayer.x, py = $gamePlayer.y;
-        const seen = new Set([px + ',' + py]);
-        const queue = [[px, py, 0]];
         const peers = Coop.peersHere ? Coop.peersHere() : [];
         const safe = (x, y) => !$gameMap.eventsXy(x, y).some((ev) => !ev._erased && ev.isTriggerIn([1, 2]))
             && !(Coop.trapAt && Coop.trapAt(x, y));
-        let best = null, bestDist = Infinity, fallback = null;
-        while (queue.length) {
-            const [x, y, dist] = queue.shift();
-            if (dist > bestDist) break;
-            if (dist > 0 && walkableEscapeTile(x, y)) {
-                if (safe(x, y)) {
-                    const peerScore = peers.length ? Math.min.apply(null, peers.map((p) => Math.abs(p.x - x) + Math.abs(p.y - y))) : 0;
-                    if (!best || peerScore < best.peerScore) { best = { x, y, peerScore }; bestDist = dist; }
-                } else if (!fallback) {
-                    fallback = { x, y };
+        // Phase 1 follows only map-passable edges (traversing solid events, never map walls)
+        // so solid events adjacent to walls (e.g. Map 111 EV269/270, Map 113 EV239) cannot
+        // nudge players across walls into locked rooms. Only fall back to unconstrained BFS
+        // for genuine 4-way map-tile traps (no map-passable exit) or manual unstuck.
+        function searchEscape(respectWalls) {
+            const seen = new Set([px + ',' + py]);
+            const queue = [[px, py, 0]];
+            let best = null, bestDist = Infinity, fallback = null;
+            while (queue.length) {
+                const [x, y, dist] = queue.shift();
+                if (dist > bestDist) break;
+                if (dist > 0 && walkableEscapeTile(x, y)) {
+                    if (safe(x, y)) {
+                        const peerScore = peers.length ? Math.min.apply(null, peers.map((p) => Math.abs(p.x - x) + Math.abs(p.y - y))) : 0;
+                        if (!best || peerScore < best.peerScore) { best = { x, y, peerScore }; bestDist = dist; }
+                    } else if (!fallback) {
+                        fallback = { x, y };
+                    }
+                }
+                if (dist >= 10) continue;
+                for (const d of [4, 6, 8, 2]) {
+                    const nx = $gameMap.roundXWithDirection(x, d);
+                    const ny = $gameMap.roundYWithDirection(y, d);
+                    if (!$gameMap.isValid(nx, ny)) continue;
+                    if (respectWalls && !mapEdgePassable(x, y, d)) continue;
+                    const key = nx + ',' + ny;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    queue.push([nx, ny, dist + 1]);
                 }
             }
-            if (dist >= 10) continue;
-            for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
-                const nx = x + dx, ny = y + dy;
-                if (!$gameMap.isValid(nx, ny)) continue;
-                const key = nx + ',' + ny;
-                if (seen.has(key)) continue;
-                seen.add(key);
-                queue.push([nx, ny, dist + 1]);
-            }
+            return best || fallback;
         }
-        const dest = best || fallback;
+        let dest = searchEscape(true);
+        if (!dest && (manual || ![2, 4, 6, 8].some((d) => mapEdgePassable(px, py, d)))) dest = searchEscape(false);
         if (!dest) return false;
         $gamePlayer.locate(dest.x, dest.y);
         $gamePlayer.refreshBushDepth();

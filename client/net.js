@@ -78,15 +78,32 @@ Coop.sendTo = function (id, kind, body) {
 
 // Binary payloads (battle frames) carry a two-byte header: kind, target id.
 // The relay swaps the target for the sender before passing it on.
+let binScratch = new Uint8Array(65536);
+function binBuf(size) {
+    if (binScratch.length < size) {
+        let cap = binScratch.length;
+        while (cap < size) cap *= 2;
+        binScratch = new Uint8Array(cap);
+    }
+    return binScratch;
+}
+function asBytes(buffer) {
+    return ArrayBuffer.isView(buffer)
+        ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+        : new Uint8Array(buffer);
+}
+
 Coop.sendBinary = function (kind, targetId, buffer) {
     const ws = Coop._ws;
     if (!ws || ws.readyState !== 1) return false;
     if (ws.bufferedAmount > 262144) return false; // link is behind; drop this one
-    const out = new Uint8Array(buffer.byteLength + 2);
+    const src = asBytes(buffer);
+    const total = src.byteLength + 2;
+    const out = binBuf(total);
     out[0] = kind;
     out[1] = targetId;
-    out.set(new Uint8Array(buffer), 2);
-    ws.send(out);
+    out.set(src, 2);
+    ws.send(out.subarray(0, total));
     return true;
 };
 
@@ -97,12 +114,14 @@ Coop.sendBinaryMulti = function (kind, targetIds, buffer) {
     if (!ws || ws.readyState !== 1 || !targetIds || !targetIds.length) return false;
     if (ws.bufferedAmount > 262144) return false;
     const n = Math.min(8, targetIds.length);
-    const out = new Uint8Array(buffer.byteLength + 2 + n);
+    const src = asBytes(buffer);
+    const total = src.byteLength + 2 + n;
+    const out = binBuf(total);
     out[0] = kind;
     out[1] = n;
     for (let i = 0; i < n; i++) out[2 + i] = targetIds[i];
-    out.set(new Uint8Array(buffer), 2 + n);
-    ws.send(out);
+    out.set(src, 2 + n);
+    ws.send(out.subarray(0, total));
     return true;
 };
 
@@ -192,9 +211,10 @@ Coop.connect = function () {
     ws.onmessage = function (ev) {
         if (Coop._ws !== ws) return;
         if (typeof ev.data !== 'string') {
+            if (ev.data.byteLength < 2) return;
             const head = new Uint8Array(ev.data, 0, 2);
             const fn = Coop._binaryHandlers[head[0]];
-            if (fn) fn(head[1], ev.data.slice(2));
+            if (fn) fn(head[1], new Uint8Array(ev.data, 2));
             return;
         }
         let msg;

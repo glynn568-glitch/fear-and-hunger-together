@@ -203,7 +203,22 @@ async function ownerTap(page, guest, key, expected, actor = 1, late = false) {
         for (const k of ['ArrowDown', 'ArrowUp']) {
             await a.keyboard.down(k); await sleep(80); await a.keyboard.up(k); await sleep(320);
         }
+        await waitFor(b, (f0) => Coop.viewer.frames - f0 >= 10, 5000, 'VP9 VBR fallback renders >= 10 frames', fb0).catch(() => {});
         const fb1 = await b.evaluate(() => Coop.viewer.frames);
+        // Verify VP9 VBR fallback enforces the 1.2 Mbps quality floor even under congestion backoff.
+        const vbrFloor = await a.evaluate(async (guestId) => {
+            Coop.stream.clip.rate = 1300000;
+            const out = Coop.stream._out.get(guestId);
+            if (out) {
+                out.bytes = 1000;
+                out.at = performance.now() - 2500;
+            }
+            const deadline = performance.now() + 2500;
+            while (performance.now() < deadline && Coop.stream.clip.rate === 1300000) {
+                await new Promise((r) => setTimeout(r, 40));
+            }
+            return Coop.stream.clip.rate;
+        }, idB);
         const aFallback = await a.evaluate(() => {
             if (window._origEncEncode) VideoEncoder.prototype.encode = window._origEncEncode;
             return {
@@ -214,14 +229,126 @@ async function ownerTap(page, guest, key, expected, actor = 1, late = false) {
                 vp9Throws: window._vp9QThrows,
             };
         });
-        check('runtime quantizer failure falls back from AV1/VP9 quantizer to VP9 VBR with live video',
+        check('runtime quantizer failure falls back from AV1/VP9 quantizer to VP9 VBR with live video and 1.2 Mbps quality floor',
             !aFallback.failed && aFallback.codec === 'vp09.00.10.08' && aFallback.qmode === false &&
-            aFallback.vp9Throws >= 1 && (wantCodec !== 'av01.1.04M.08' || aFallback.av1Throws >= 1) && (fb1 - fb0) >= 10,
-            JSON.stringify({ aFallback, frames: fb1 - fb0 }));
+            aFallback.vp9Throws >= 1 && (wantCodec !== 'av01.1.04M.08' || aFallback.av1Throws >= 1) && (fb1 - fb0) >= 10
+            && vbrFloor >= 1200000,
+            JSON.stringify({ aFallback, frames: fb1 - fb0, vbrFloor }));
 
         await a.evaluate(() => BattleManager.abort());
         await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'A back on map');
         await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'B back on map');
+
+        // After the transient quantizer error clears, the next battle recovers quantizer mode automatically.
+        await waitFor(a, () => Coop.peersHere().some((p) => p.st === 'map'), 8000, 'A sees B on map before recovery battle');
+        await a.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
+        await waitFor(a, () => BattleManager._phase === 'input', 20000, 'A input on recovery battle');
+        await waitFor(b, (wc) => SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer.frames > 5 && Coop.viewer.codec === wc, 15000, 'B receives recovered quantizer codec', wantCodec).catch(() => {});
+        const recovered = await Promise.all([
+            a.evaluate(() => ({ codec: Coop.stream.clip.codec, qmode: Coop.stream.clip.qmode, qp: Coop.stream.clip.qp })),
+            b.evaluate(() => ({ codec: Coop.viewer.codec, frames: Coop.viewer.frames })),
+        ]);
+        check('next battle recovers quantizer mode after a transient VP9 VBR fallback',
+            recovered[0].qmode === true && recovered[0].codec === wantCodec && recovered[1].codec === wantCodec && recovered[1].frames > 5,
+            JSON.stringify({ wantCodec, recovered }));
+        await a.evaluate(() => BattleManager.abort());
+        await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'A back on map after recovery');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'B back on map after recovery');
+        // A1 regression: if Fight 2 starts and the owner sends a pre-show keyframe (>36 KB) before
+        // guest B's Viewer.show opens, B's later to:vcan must clear out.bytes/out.q so Fight 2 renders
+        // immediately (< 1000 ms) instead of stalling 2 s behind the 36 KB startup ramp and slashing Clip.rate.
+        await waitFor(a, () => Coop.peersHere().some((p) => p.st === 'map'), 8000, 'A sees B on map before A1 test');
+        await b.evaluate(() => {
+            window._showOpenedAt = 0;
+            window._firstFrameAt = 0;
+            window._origViewerShow = Coop.viewer.show;
+            Coop.viewer.show = function (fromId) {
+                const self = this, args = Array.prototype.slice.call(arguments);
+                setTimeout(() => {
+                    Coop.viewer.show = window._origViewerShow;
+                    window._showOpenedAt = performance.now();
+                    window._origViewerShow.apply(self, args);
+                    const poll = setInterval(() => {
+                        if (Coop.viewer.frames > 0) {
+                            window._firstFrameAt = performance.now();
+                            clearInterval(poll);
+                        } else if (!Coop.viewer.active) clearInterval(poll);
+                    }, 10);
+                }, 180);
+            };
+        });
+        await a.evaluate((guestId) => {
+            Coop.stream._linkEst.clear();
+            // Seed a stale unacknowledged 64 KB pre-show burst sent right before guest's Viewer.show opened.
+            const origAdd = Coop.stream.add;
+            window._origStreamAddA1 = origAdd;
+            Coop.stream.add = function (id) {
+                origAdd.call(this, id);
+                if (id === guestId) {
+                    const out = { bytes: 64000, q: [{ size: 64000, at: performance.now(), mark: 'c99999', pace: false }], at: performance.now(), min: Infinity, minAt: 0, late: 0, highStreak: 0, acks: 0, made: performance.now(), ackAt: 0, keySeq: 99999, keyAt: performance.now() };
+                    Coop.stream._out.set(id, out);
+                }
+            };
+            BattleManager.setup(1, true, true);
+            SceneManager.push(Scene_Battle);
+        }, idB);
+        await waitFor(b, () => window._firstFrameAt > 0, 10000, 'B first picture on A1 test').catch(() => {});
+        await waitFor(a, () => BattleManager._phase === 'input', 20000, 'A input on A1 test');
+        const a1Res = await Promise.all([
+            b.evaluate(() => ({ frames: Coop.viewer.frames, firstMs: window._firstFrameAt && window._showOpenedAt ? Math.round(window._firstFrameAt - window._showOpenedAt) : 99999 })),
+            a.evaluate(() => {
+                if (window._origStreamAddA1) { Coop.stream.add = window._origStreamAddA1; window._origStreamAddA1 = null; }
+                return { rate: Coop.stream.clip.rate, linkEst: Coop.stream._linkEst.size };
+            }),
+        ]);
+        check('A1 delayed Viewer.show after pre-show keyframe clears in-flight bytes on vcan without 2 s stall or rate slash',
+            a1Res[0].frames > 0 && a1Res[0].firstMs < 1000 && a1Res[1].rate >= 2000000 && a1Res[1].linkEst === 0,
+            JSON.stringify(a1Res));
+        await a.evaluate(() => BattleManager.abort());
+        await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'A back after A1');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'B back after A1');
+
+        // B3 regression: if every decoder codec errors transiently during Fight 1 (setting canDecode=false),
+        // Fight 2's Viewer.show resets transient decoder failures and renders video again cleanly.
+        await b.evaluate(() => {
+            const OrigVD = window.VideoDecoder;
+            window._origVdB3 = OrigVD;
+            window._decErrsB3 = [];
+            window.VideoDecoder = function (init) {
+                if (init && init.error) window._decErrsB3.push(init.error);
+                return new OrigVD(init);
+            };
+            Object.assign(window.VideoDecoder, OrigVD);
+            window.VideoDecoder.prototype = OrigVD.prototype;
+        });
+        await waitFor(a, () => Coop.peersHere().some((p) => p.st === 'map'), 8000, 'A sees B on map before B3 fight 1');
+        await a.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
+        await waitFor(a, () => BattleManager._phase === 'input', 20000, 'A input B3 fight 1');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer.frames > 3, 15000, 'B sees B3 fight 1');
+        // Trip transient decoder errors for both AV1 and VP9 so canDecode becomes false in Fight 1.
+        await b.evaluate(() => {
+            const fn = window._decErrsB3 && window._decErrsB3[window._decErrsB3.length - 1];
+            if (fn) fn(new Error('transient decode error 1'));
+        });
+        await sleep(300);
+        await b.evaluate(() => {
+            const fn = window._decErrsB3 && window._decErrsB3[window._decErrsB3.length - 1];
+            if (fn) fn(new Error('transient decode error 2'));
+            if (window._origVdB3) { window.VideoDecoder = window._origVdB3; window._origVdB3 = null; }
+        });
+        await a.evaluate(() => BattleManager.abort());
+        await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'A back after B3 fight 1');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'B back after B3 fight 1');
+        await waitFor(a, () => Coop.peersHere().some((p) => p.st === 'map'), 8000, 'A sees B on map before B3 fight 2');
+        await a.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
+        await waitFor(a, () => BattleManager._phase === 'input', 20000, 'A input B3 fight 2');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer.frames > 5, 15000, 'B recovers video on B3 fight 2').catch(() => {});
+        const b3Frames = await b.evaluate(() => ({ frames: Coop.viewer.frames, clip: Coop.viewer.clip, codec: Coop.viewer.codec }));
+        check('B3 next battle recovers decoder after transient AV1+VP9 decode errors',
+            b3Frames.clip && b3Frames.frames > 5 && !!b3Frames.codec, JSON.stringify(b3Frames));
+        await a.evaluate(() => BattleManager.abort());
+        await waitFor(a, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'A back after B3 fight 2');
+        await waitFor(b, () => SceneManager._scene instanceof Scene_Map && !Coop.battle, 15000, 'B back after B3 fight 2');
         const part1Errs = [...a.errors, ...b.errors].filter((e) => !/VideoFrame was garbage collected/.test(e));
         check('part 1 players had no script errors', part1Errs.length === 0, part1Errs.slice(0, 3).join(' || '));
         await s.close();

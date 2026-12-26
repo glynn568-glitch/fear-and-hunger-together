@@ -241,6 +241,7 @@ const nameFocused = () => document.activeElement === document.querySelector('#co
                 await p.evaluate(() => { if (SceneManager._scene instanceof Scene_Battle) BattleManager.abort(); });
                 await waitFor(p, () => SceneManager._scene instanceof Scene_Map && !Coop.battle && !$gameMap.isEventRunning() && !$gameMessage.isBusy() && !$gamePlayer.isTransferring(), 40000, p.label + ' idle');
             }
+            await waitFor(fighter, () => Coop.peersHere().some((p) => p.st === 'map'), 15000, fighter.label + ' sees ' + watcher.label + ' on map');
             await fighter.evaluate(() => { BattleManager.setup(1, true, true); SceneManager.push(Scene_Battle); });
             await waitFor(fighter, () => SceneManager._scene instanceof Scene_Battle && SceneManager._scene.isActive() && ['start', 'input', 'turn'].includes(BattleManager._phase), 30000, fighter.label + ' battle');
             const watched = await watcher.waitForFunction(() => window.Scene_CoopSpectate && SceneManager._scene instanceof Scene_CoopSpectate && Coop.viewer && Coop.viewer.frames > 10, { timeout: 45000 }).then(() => true, () => false);

@@ -10,7 +10,7 @@
         if (!scene || !window.$gameMap || !Coop.world.live) return 'title';
         if (Coop.dead || scene instanceof Scene_Gameover) return 'dead';
         // A fight goes on with the window hidden (fixes.js keeps the game running).
-        if (scene instanceof Scene_Battle) return 'battle';
+        if (scene instanceof Scene_Battle || (window.Scene_CoopSpectate && scene instanceof Scene_CoopSpectate)) return 'battle';
         if (Coop.battle && Coop.battle.role === 'guest') return 'battle';
         // Otherwise a hidden window means nobody is looking; say so, so nobody waits on them.
         if (document.hidden && !navigator.webdriver) return 'away';

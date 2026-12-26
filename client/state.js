@@ -44,7 +44,8 @@
     // self switches. The rest of the world is.
     let myFiles = {};
     try { myFiles = JSON.parse(Coop.fetchSync('GET', 'coop/files.json').text) || {}; } catch (e) { /* an older server: nothing to compare */ }
-    const mapFile = (mapId) => 'Map' + String(mapId).padStart(3, '0') + '.json';
+    const mapFileNames = [];
+    const mapFile = (mapId) => mapFileNames[mapId] || (mapFileNames[mapId] = 'Map' + String(mapId).padStart(3, '0') + '.json');
     Coop.mapDiffersWith = function (peer, mapId) {
         if (!peer || !peer.files) return false;
         const name = mapFile(mapId);
@@ -348,15 +349,14 @@
             y = data.y;
             d = ev._originalDirection || ev.direction();
         }
-        const known = Coop.events && Coop.events._known;
         if (ev.x === x && ev.y === y && (!d || ev.direction() === d)) {
-            if (known) known.set(eventId, ev._x + ',' + ev._y + ',' + ev._direction);
+            if (Coop.events && Coop.events.markKnown) Coop.events.markKnown(ev);
             return false;
         }
         ev.setPosition(x, y);
         if (d) ev.setDirection(d);
         ev.refreshBushDepth();
-        if (known) known.set(eventId, ev._x + ',' + ev._y + ',' + ev._direction);
+        if (Coop.events && Coop.events.markKnown) Coop.events.markKnown(ev);
         return true;
     }
 
@@ -456,6 +456,11 @@
 
     //--- outgoing: watch every write ----------------------------------------
 
+    Coop.teammateHasActor = function (actorId) {
+        if (!World.live) return null;
+        return Coop.others().find((p) => !p.bot && p.st && p.st !== 'title' && p.st !== 'dead' && Array.isArray(p.pa) && p.pa.indexOf(actorId) >= 0) || null;
+    };
+
     function teammateHasLegarde() {
         if (!World.live) return null;
         return Coop.others().find((p) => p.st && p.st !== 'title' && p.st !== 'dead' && Array.isArray(p.pa) && p.pa.indexOf(6) >= 0) || null;
@@ -500,6 +505,24 @@
                 return;
             }
         }
+        // Map 142 EV25/27/29/30/31 set 1899 (Gro-goroth_scene, Ending B) if the stepping player
+        // does not carry The Girl (actor 2), overriding Ending A (1893). Keep 1899 off while a
+        // living teammate holds The Girl or 1893 is already on.
+        if (id === 1899 && value && World.live) {
+            if (this._data[1893]) return;
+            const holder = Coop.teammateHasActor(2);
+            if (holder) {
+                Coop.note('kept switch 1899 off: ' + holder.name + ' has the Girl');
+                if (Coop.toast) Coop.toast(holder.name + ' has the Girl. Let them step forward first.', 7000);
+                // EV25/27/29/30/31 already set 410/202, disabled the menu, and faded black
+                // before reaching sw 1899; undo those if the holder reconnected mid-fade.
+                if (this._data[410]) _swSet.call(this, 410, false);
+                if (this._data[202]) _swSet.call(this, 202, false);
+                if (window.$gameSystem && !$gameSystem.isMenuEnabled()) $gameSystem.enableMenu();
+                if (window.$gameScreen) $gameScreen.startTint([0, 0, 0, 0], 15);
+                return;
+            }
+        }
         const before = !!this._data[id];
         _swSet.call(this, id, value);
         const after = !!this._data[id];
@@ -511,6 +534,11 @@
                 _swSet.call(this, 2748, false);
                 World.mine.delete('sw2748');
                 queue('sw', 2748, 0);
+            }
+            if (id === 1893 && after && this._data[1899]) {
+                _swSet.call(this, 1899, false);
+                World.mine.delete('sw1899');
+                queue('sw', 1899, 0);
             }
             if (id === START && after) World.enter();
         } else if (after && byHand() && World.isShared('sw', id)) {
@@ -759,9 +787,11 @@
         if (kind === 'sw') {
             if (!swShared(key) || World.demoted.has('sw' + key)) return false;
             if (key === 2748 && value && $gameSwitches._data[1847]) return false;
+            if (key === 1899 && value && $gameSwitches._data[1893]) return false;
             if (!!$gameSwitches._data[key] === !!value) return false;
             $gameSwitches._data[key] = !!value;
             if (key === 1847 && value && $gameSwitches._data[2748]) $gameSwitches._data[2748] = false;
+            if (key === 1893 && value && $gameSwitches._data[1899]) $gameSwitches._data[1899] = false;
         } else if (kind === 'va') {
             if (!worldVa.has(key) || World.demoted.has('va' + key)) return false;
             if (($gameVariables._data[key] || 0) === value) return false;
@@ -837,7 +867,9 @@
             && !Coop.battle && !Coop.dead && !$gamePlayer.isTransferring() && !$gameMap.isEventRunning()
             && !$gamePlayer.isMoveRouteForcing()) {
             pendingNudgeMap = 0;
-            if (Coop.nudgeOutOfSolid) Coop.nudgeOutOfSolid(false);
+            if (Coop.nudgeOutOfSolid && !Coop.nudgeOutOfSolid(false) && Coop.playerTrappedInSolid && Coop.playerTrappedInSolid() && Coop.toast) {
+                Coop.toast('Blocked by a newly solid tile. Press Ctrl+Shift+U to get unstuck.', 7000);
+            }
         }
     };
 

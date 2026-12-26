@@ -256,6 +256,19 @@
         if ($gameScreen.brightness && $gameScreen.brightness() < 255) $gameScreen.startFadeIn(15);
     }
 
+    function preBattleHiddenFlags(interp, uptoIndex) {
+        let hide = false, menuOff = false;
+        if (!interp || !interp._list) return { hide, menuOff };
+        const end = Math.min(uptoIndex, interp._list.length);
+        for (let i = 0; i < end; i++) {
+            const c = interp._list[i];
+            if (!c) continue;
+            if (c.code === 211) hide = c.parameters[0] === 0;
+            else if (c.code === 135) menuOff = c.parameters[0] === 0;
+        }
+        return { hide, menuOff };
+    }
+
     function cleanupSkippedBattle(interp, fromIndex) {
         restorePreBattleScreen();
         if (!interp || !interp._list) return;
@@ -263,32 +276,46 @@
         const baseIndent = interp._indent;
         const start = fromIndex == null ? interp._index + 1 : fromIndex;
         let inCleanup = false;
+        let hasBranches = false;
         let needsCe66 = false;
+        let restoreVis = false;
+        let restoreMenu = false;
         for (let i = start; i < list.length; i++) {
             const c = list[i];
             if (!c || c.indent < baseIndent) break;
             if (c.indent === baseIndent) {
-                if (c.code === 601 || c.code === 602) { inCleanup = true; continue; }
-                if (c.code === 603 || c.code === 604) { inCleanup = false; if (c.code === 604) break; continue; }
+                if (c.code === 601 || c.code === 602) { inCleanup = true; hasBranches = true; continue; }
+                if (c.code === 603 || c.code === 604) { inCleanup = false; hasBranches = true; if (c.code === 604) break; continue; }
                 break;
             }
             if (!inCleanup || c.indent !== baseIndent + 1) continue;
             if (c.code === 117 && c.parameters[0] === 66) needsCe66 = true;
+            if (c.code === 211 && c.parameters[0] === 1) restoreVis = true;
+            if (c.code === 135 && c.parameters[0] === 1) restoreMenu = true;
             if (c.code === 121 && c.parameters[2] === 1) {
                 for (let id = c.parameters[0]; id <= c.parameters[1]; id++) {
                     if (!Coop.world.isShared('sw', id)) $gameSwitches.setValue(id, false);
                 }
             }
         }
+        if (hasBranches) {
+            const pre = preBattleHiddenFlags(interp, start);
+            if (pre.hide) restoreVis = true;
+            if (pre.menuOff) restoreMenu = true;
+        }
+        if (restoreVis && window.$gamePlayer && $gamePlayer.isTransparent()) $gamePlayer.setTransparent(false);
+        if (restoreMenu && window.$gameSystem && !$gameSystem.isMenuEnabled()) $gameSystem.enableMenu();
         if (needsCe66 && window.$gameTemp) $gameTemp.reserveCommonEvent(66);
     }
 
     let postSpectateCleanup = false;
+    let needMapPresence = false;
     function leaveSpectate() {
         showTurn('');
         Coop.battle = null;
         postSpectateCleanup = true;
-        Coop.reportPresence(true);
+        needMapPresence = true;
+        if (!(SceneManager._scene instanceof Scene_CoopSpectate)) Coop.reportPresence(true);
     }
 
     // Fights this player has had the last word on: a result for one of them
@@ -370,7 +397,7 @@
         stepOut(b, 'The fight ended while you were away. You carry the wounds of the rounds you were in.');
     });
 
-    // Runs once the guest is back on the map scene.
+    // Runs once the guest or battle owner is back on the map scene.
     const _mapStart = Scene_Map.prototype.start;
     Scene_Map.prototype.start = function () {
         _mapStart.call(this);
@@ -382,6 +409,10 @@
             const fn = Coop.afterSpectate;
             Coop.afterSpectate = null;
             fn();
+        }
+        if (needMapPresence) {
+            needMapPresence = false;
+            if (SceneManager._scene === this && !SceneManager.isSceneChanging()) Coop.reportPresence(true);
         }
     };
 
@@ -491,6 +522,8 @@
     // Owner side
     //=========================================================================
 
+    let pendingBattleEventId = 0;
+    let pendingBattleInterp = null;
     const _setup = BattleManager.setup;
     BattleManager.setup = function (troopId, canEscape, canLose) {
         _setup.call(this, troopId, canEscape, canLose);
@@ -506,10 +539,13 @@
             invOf: 0, // whose inventory $gameParty is holding right now (0 = mine)
             myInv: null,
             ctl: '',
-            eventId: $gameMap._interpreter.eventId(),
+            eventId: pendingBattleEventId || $gameMap._interpreter.eventId() || 0,
+            interp: pendingBattleInterp || $gameMap._interpreter,
             mapId: $gameMap.mapId(),
             troopId: troopId,
         };
+        pendingBattleEventId = 0;
+        pendingBattleInterp = null;
         b.offline = !Coop.world.live;
         b.scenery = !troopHasFoe(troopId);
         if (b.eventId) Coop.events.sendHold(b.eventId, 'battle', false, { troopId });
@@ -566,6 +602,9 @@
             // game that is an ending (the new gods, the Void): this scene waits to see how that fight ends.
             const next = this._list[this._index + 1];
             if (!next || [601, 602, 603].indexOf(next.code) < 0) {
+                const pre = preBattleHiddenFlags(this, this._index);
+                this._coopPreHide = pre.hide;
+                this._coopPreMenuOff = pre.menuOff;
                 this._coopFightSince = Date.now();
                 this._coopFightTroop = troopId;
                 this.setWaitMode('coopFight');
@@ -582,7 +621,13 @@
             cleanupSkippedBattle(this);
             return true;
         }
-        return _command301.call(this);
+        // Capture parallel-event battle IDs (Map 124 EV100 Black Witch dream room, Map 160 EV140 Blight)
+        // where $gameMap._interpreter.eventId() is 0, while excluding shared arrow_check bow triggers.
+        const srcEv = onMap ? $gameMap.event(this._eventId) : null;
+        const isArrow = !!(srcEv && srcEv.event && srcEv.event() && srcEv.event().name === 'arrow_check');
+        pendingBattleEventId = onMap && !isArrow ? this._eventId : 0;
+        pendingBattleInterp = onMap && !isArrow ? this : null;
+        try { return _command301.call(this); } finally { pendingBattleEventId = 0; pendingBattleInterp = null; }
     };
     const _updateWaitMode = Game_Interpreter.prototype.updateWaitMode;
     Game_Interpreter.prototype.updateWaitMode = function () {
@@ -591,7 +636,13 @@
         if (hold && hold.k === 'battle') return true;
         this._waitMode = '';
         // Not beaten after all: nothing of what comes after the fight is earned. The scene ends here.
-        if (Coop.events.beatenFor(this._eventId, this._coopFightTroop || 0) < this._coopFightSince) this.command115();
+        if (Coop.events.beatenFor(this._eventId, this._coopFightTroop || 0) < this._coopFightSince) {
+            if (this._coopPreHide && window.$gamePlayer && $gamePlayer.isTransparent()) $gamePlayer.setTransparent(false);
+            if (this._coopPreMenuOff && window.$gameSystem && !$gameSystem.isMenuEnabled()) $gameSystem.enableMenu();
+            this._coopPreHide = false;
+            this._coopPreMenuOff = false;
+            this.command115();
+        }
         return false;
     };
     // When each scene began, so a fight won meanwhile can be told apart. A
@@ -930,12 +981,19 @@
         return 0; // messages, choices, the party command: anyone may press
     }
 
+    function sameInput(a, b) {
+        let ka = 0, kb = 0;
+        for (const k in a) { ka++; if (a[k] !== b[k]) return false; }
+        for (const k in b) kb++;
+        return ka === kb;
+    }
+
     Coop.on('to:bin', function (msg) {
         const b = Coop.battle;
         const g = b && b.role === 'owner' ? b.guests.get(msg.from) : null;
         if (g) {
             const next = msg.s || {};
-            if (JSON.stringify(g.input) !== JSON.stringify(next)) {
+            if (!sameInput(g.input, next)) {
                 Stream._urgent = true;
                 g.touchedAt = Date.now();
                 if (!g.edges) g.edges = [];
@@ -1402,11 +1460,15 @@
     let lastEnded = null;
     const _winReserveTransfer = Game_Player.prototype.reserveTransfer;
     Game_Player.prototype.reserveTransfer = function (mapId, x, y, d, fadeType) {
+        const running = Coop.world && Coop.world._running;
+        const activeId = window.$gameMap
+            ? ((running && running._mapId === $gameMap.mapId() && running._eventId > 0 ? running._eventId : 0)
+                || ($gameMap.isEventRunning() && $gameMap._interpreter && $gameMap._interpreter.eventId ? $gameMap._interpreter.eventId() : 0))
+            : 0;
         if (postWinTransfer && Coop.world.live && Date.now() < postWinTransfer.until && window.$gameMap
             && $gameMap.mapId() === postWinTransfer.mapId && mapId > 0 && mapId !== postWinTransfer.mapId && mapId !== 86
-            && $gameMap.isEventRunning()) {
-            const activeId = $gameMap._interpreter && $gameMap._interpreter.eventId ? $gameMap._interpreter.eventId() : 0;
-            const activeEv = activeId ? $gameMap.event(activeId) : null;
+            && activeId > 0) {
+            const activeEv = $gameMap.event(activeId);
             const fromBattleOrAuto = activeId === postWinTransfer.eventId || (activeEv && activeEv._trigger === 3);
             if (fromBattleOrAuto) {
                 const pwt = postWinTransfer;
@@ -1473,12 +1535,15 @@
             // Merged into peer's fight: release our own colliding hold (never the winner's),
             // undo pre-battle tint/local flags, and wait on branchless events just like command301.
             if (b.eventId && b.mapId === $gameMap.mapId()) Coop.events.sendHold(b.eventId, null);
-            let interp = $gameMap && $gameMap._interpreter;
+            let interp = b.interp || ($gameMap && $gameMap._interpreter);
             while (interp && interp._childInterpreter) interp = interp._childInterpreter;
             if (interp && interp._list) {
                 cleanupSkippedBattle(interp, interp._index);
                 const next = interp._list[interp._index];
                 if (!next || [601, 602, 603].indexOf(next.code) < 0) {
+                    const pre = preBattleHiddenFlags(interp, interp._index);
+                    interp._coopPreHide = pre.hide;
+                    interp._coopPreMenuOff = pre.menuOff;
                     interp._coopFightSince = Date.now();
                     interp._coopFightTroop = b.troopId || 0;
                     interp.setWaitMode('coopFight');
@@ -1493,7 +1558,8 @@
         }
         Coop.battle = null;
         showTurn('');
-        Coop.reportPresence(true);
+        needMapPresence = true;
+        if (!(SceneManager._nextScene instanceof Scene_Map)) Coop.reportPresence(true);
     };
 
     const unsentOwed = [];

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -130,7 +130,8 @@ pub fn parse_target(input: &str, relay_url: &str) -> Result<JoinTarget, String> 
     if u.scheme() != "http" && u.scheme() != "https" {
         return Err("not a web link".to_string());
     }
-    let ip_re = Regex::new(r"^\d+\.\d+\.\d+\.\d+$").unwrap();
+    static IP_RE: OnceLock<Regex> = OnceLock::new();
+    let ip_re = IP_RE.get_or_init(|| Regex::new(r"^\d+\.\d+\.\d+\.\d+$").unwrap());
     if u.port().is_none() {
         if let Some(h) = u.host_str() {
             if ip_re.is_match(h) {
@@ -178,7 +179,7 @@ pub struct VirtualSocket {
 }
 
 impl VirtualSocket {
-    pub fn send_text(&self, s: String) {
+    pub fn send_text(&self, s: &str) {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -270,19 +271,25 @@ impl RelayHost {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayOut>();
         let (bin_tx, mut bin_rx) = mpsc::channel::<(Vec<u8>, usize)>(RELAY_BINARY_QUEUE);
         let bin_queued = Arc::new(AtomicUsize::new(0));
+        let bin_queued_w = bin_queued.clone();
+        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel();
+        let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<()>();
         let stop_tx = out_tx.clone();
 
-        tokio::spawn(async move {
-            let clients: Arc<Mutex<HashMap<u8, (mpsc::UnboundedSender<VirtualMsg>, Arc<AtomicBool>)>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let mut last_pong = Instant::now();
-            let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
-            ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ping_iv.tick().await;
-
+        // Dedicated writer task so a congested host->relay upload never stalls
+        // reading guest messages or relay _pong heartbeats.
+        let writer_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
+                    p = pong_rx.recv() => {
+                        match p {
+                            Some(payload) => {
+                                if ws_sink.send(TMsg::Pong(payload)).await.is_err() { break; }
+                            }
+                            None => break,
+                        }
+                    }
                     cmd = out_rx.recv() => {
                         match cmd {
                             Some(RelayOut::Binary(b)) => {
@@ -297,12 +304,36 @@ impl RelayHost {
                             }
                         }
                     }
+                    Some((b, sz)) = bin_rx.recv() => {
+                        let ok = ws_sink.send(TMsg::Binary(b.into())).await.is_ok();
+                        bin_queued_w.fetch_sub(sz, Ordering::Relaxed);
+                        if !ok { break; }
+                    }
+                }
+            }
+            let _ = writer_done_tx.send(());
+        });
+
+        tokio::spawn(async move {
+            let clients: Arc<Mutex<HashMap<u8, (mpsc::UnboundedSender<VirtualMsg>, Arc<AtomicBool>)>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let mut last_pong = Instant::now();
+            let mut ping_iv = tokio::time::interval(Duration::from_secs(15));
+            ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_iv.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut writer_done_rx => {
+                        break;
+                    }
                     _ = ping_iv.tick() => {
                         if last_pong.elapsed() > Duration::from_secs(45) {
                             break;
                         }
                         let msg = json!({ "t": "_ping", "at": chrono::Utc::now().timestamp_millis() }).to_string();
-                        if ws_sink.send(TMsg::Text(msg.into())).await.is_err() {
+                        if out_tx.send(RelayOut::Ctrl(msg)).is_err() {
                             break;
                         }
                     }
@@ -355,7 +386,7 @@ impl RelayHost {
                                 }
                             }
                             Some(Ok(TMsg::Ping(p))) => {
-                                let _ = ws_sink.send(TMsg::Pong(p)).await;
+                                let _ = pong_tx.send(p);
                             }
                             Some(Ok(TMsg::Pong(_))) => {
                                 last_pong = Instant::now();
@@ -366,12 +397,14 @@ impl RelayHost {
                             _ => {}
                         }
                     }
-                    Some((b, sz)) = bin_rx.recv() => {
-                        let ok = ws_sink.send(TMsg::Binary(b.into())).await.is_ok();
-                        bin_queued.fetch_sub(sz, Ordering::Relaxed);
-                        if !ok { break; }
-                    }
                 }
+            }
+
+            let _ = out_tx.send(RelayOut::Stop);
+            drop(pong_tx);
+            let writer_abort = writer_task.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), writer_task).await.is_err() {
+                writer_abort.abort();
             }
 
             let leftover: Vec<_> = clients.lock().unwrap().drain().collect();
@@ -837,7 +870,7 @@ mod tests {
         }
         assert_eq!(small_count, 100);
         // Control text always goes on the prioritized host_tx channel, never blocked by video.
-        vs.send_text("{\"t\":\"ping\"}".to_string());
+        vs.send_text("{\"t\":\"ping\"}");
         match out_rx.try_recv().unwrap() {
             RelayOut::Binary(b) => {
                 assert_eq!(b[0], TYPE_TEXT);

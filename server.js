@@ -722,6 +722,23 @@ const joinHeaders = (j = JOIN) => (j.key ? { cookie: 'fhk=' + j.key, 'x-fh-join'
 // to the host falls behind they are dropped, as the page itself does, so
 // nothing piles up here.
 const BEHIND = 512000;
+function binaryBuffered(ws) { return (ws && ws._fhBinBytes) || 0; }
+function sendBin(ws, data) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!ws._fhBinBound) {
+        ws._fhBinBound = true;
+        ws.once('close', () => { ws._fhBinBytes = 0; });
+    }
+    const n = Buffer.byteLength(data);
+    ws._fhBinBytes = (ws._fhBinBytes || 0) + n;
+    let done = false;
+    const finish = () => {
+        if (done) return;
+        done = true;
+        ws._fhBinBytes = Math.max(0, (ws._fhBinBytes || 0) - n);
+    };
+    try { ws.send(data, { binary: true }, finish); } catch (e) { finish(); throw e; }
+}
 // A line to the host can die without a word: through the Cloudflare tunnel a
 // dead line is often never closed (10/20: the host gave up on a friend at
 // 20:39:02, and his game played on alone for minutes). So the host is pinged,
@@ -744,8 +761,10 @@ function passOn(local, req) {
     local.on('message', (data, isBinary) => {
         if (!isBinary) keepNotes(data);
         if (up.readyState === WebSocket.OPEN) {
-            if (isBinary && up.bufferedAmount > BEHIND) return;
-            up.send(data, { binary: isBinary });
+            if (isBinary) {
+                if (binaryBuffered(up) > BEHIND) return;
+                sendBin(up, data);
+            } else up.send(data, { binary: false });
         } else if (!isBinary) waiting.push(data);
     });
     let socket = null, heard = 0;
@@ -768,8 +787,11 @@ function passOn(local, req) {
     });
     up.on('message', (data, isBinary) => {
         if (!isBinary && data.length > 16 && data.toString('utf8', 0, 16) === '{"t":"worldcopy"') { if (data.length <= 8 * 1024 * 1024) keepWorld(data); return; }
-        if (local.readyState !== WebSocket.OPEN || isBinary && local.bufferedAmount > BEHIND) return;
-        local.send(data, { binary: isBinary });
+        if (local.readyState !== WebSocket.OPEN) return;
+        if (isBinary) {
+            if (binaryBuffered(local) > BEHIND) return;
+            sendBin(local, data);
+        } else local.send(data, { binary: false });
     });
     up.on('unexpected-response', (r, res) => {
         failed = true;
